@@ -203,6 +203,7 @@ def replace_smali_method(text: str, sig_prefix: str, new_body: str) -> str:
 
 def patch_smali(base_dir: Path):
     # 1. UnityPlayerActivity.onCreate -> invoke OfflineBootstrap.onUnityActivityCreate(this) before UnityPlayer init
+    #    UnityPlayerActivity.onResume -> invoke OfflineBootstrap.onUnityActivityResume(this) to keep :core BIND_IMPORTANT alive
     upa = base_dir / "smali_classes2" / "com" / "unity3d" / "player" / "UnityPlayerActivity.smali"
     s = upa.read_text(encoding="utf-8")
     hook_call = "    invoke-static {p0}, Lcom/legeclo/offline/OfflineBootstrap;->onUnityActivityCreate(Landroid/content/Context;)V\n\n"
@@ -211,8 +212,14 @@ def patch_smali(base_dir: Path):
         if target not in s:
             raise RuntimeError("UnityPlayer instantiation not found in UnityPlayerActivity.smali")
         s = s.replace(target, hook_call + target, 1)
-        upa.write_text(s, encoding="utf-8")
-    print("[smali] Patched UnityPlayerActivity.smali", flush=True)
+    resume_hook = "    invoke-static {p0}, Lcom/legeclo/offline/OfflineBootstrap;->onUnityActivityResume(Landroid/content/Context;)V\n\n"
+    if "OfflineBootstrap;->onUnityActivityResume" not in s:
+        m_res = re.search(r"(\.method [^\n]* onResume\(\)V\n.*?invoke-super \{p0\}, Landroid/app/Activity;->onResume\(\)V\n)", s, re.DOTALL)
+        if not m_res:
+            raise RuntimeError("UnityPlayerActivity.onResume() super call not found in UnityPlayerActivity.smali")
+        s = s[: m_res.end()] + "\n" + resume_hook + s[m_res.end() :]
+    upa.write_text(s, encoding="utf-8")
+    print("[smali] Patched UnityPlayerActivity.smali (onCreate + onResume)", flush=True)
 
     # 2. DmmGamesSdkBasement -> always initialized offline adult account, no outbound telemetry
     base_sdk = base_dir / "smali" / "com" / "dmm" / "games" / "android" / "sdk" / "basement" / "DmmGamesSdkBasement.smali"
@@ -304,6 +311,25 @@ def inject_assets_and_libs(base_dir: Path):
         dst_gz = s_dst / f"master_load_{suffix}.json.gz"
         with open(src_json, "rb") as fin, gzip.open(dst_gz, "wb", compresslevel=6) as fout:
             shutil.copyfileobj(fin, fout)
+
+    ratios_src = REPO / "generated" / "seed" / "gacha_ratios_bundle.json"
+    if ratios_src.is_file():
+        with open(ratios_src, "rb") as fin, gzip.open(s_dst / "gacha_ratios_bundle.json.gz", "wb", compresslevel=6) as fout:
+            shutil.copyfileobj(fin, fout)
+
+    # Official rescued JP misc static pages (gacha_info, medal_info, 93 Help HTMLs + offline jQuery)
+    jp_misc_src = REPO / "assets_rescued" / "jp_misc"
+    if jp_misc_src.is_dir():
+        misc_dst = base_dir / "assets" / "offline_misc" / "jp_misc"
+        for fp in sorted(jp_misc_src.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(jp_misc_src)
+            if rel.as_posix().startswith("contents/fonts/"):
+                continue
+            dst_f = misc_dst / rel
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fp, dst_f)
 
     # Asset union dgs manifests + lcpack_manifest
     u_dst = base_dir / "assets" / "offline_asset_union"

@@ -1,6 +1,7 @@
 # Build outputs & generated binary assets (reproducible via tools/)
 out/
 generated/
+assets_rescued/
 __pycache__/
 *.pyc
 *.o

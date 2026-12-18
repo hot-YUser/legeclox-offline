@@ -21,6 +21,8 @@ static fn_domain_get_assemblies p_domain_get_assemblies = NULL;
 static fn_assembly_get_image p_assembly_get_image = NULL;
 static fn_image_get_name p_image_get_name = NULL;
 fn_class_from_name p_class_from_name = NULL;
+static fn_class_get_nested_types p_class_get_nested_types = NULL;
+static fn_class_get_name p_class_get_name = NULL;
 fn_class_get_method_from_name p_class_get_method_from_name = NULL;
 fn_class_get_field_from_name p_class_get_field_from_name = NULL;
 fn_field_get_offset p_field_get_offset = NULL;
@@ -88,7 +90,13 @@ static int ends_with_ci(const char* s, const char* suf) {
 }
 
 static int is_safe_overlay_rel(const char* r) {
-    if (strncmp(r, "font/", 5) == 0) return 0;
+    if (strncmp(r, "font/", 5) == 0) {
+        // Allow ONLY verified JP 5.1.0 native-skeleton transplanted TMP FontAsset bundles (.asset)
+        if (strncmp(r, "font/textmeshpro/fontasset/", 27) == 0 && ends_with_ci(r, ".asset")) {
+            return 1;
+        }
+        return 0;
+    }
     return ends_with_ci(r, ".spriteatlas") || ends_with_ci(r, ".png")
         || ends_with_ci(r, ".jpg") || ends_with_ci(r, ".jpeg")
         || ends_with_ci(r, ".bytes") || ends_with_ci(r, ".mat")
@@ -319,6 +327,33 @@ static void hook_AlterButton_SetBadgeVisible(void* self, uint8_t visible, void* 
     if (badge) {
         p_alterbadge_set_visible(badge, g_hcfg.hide_red_dots ? 0 : visible, NULL);
     }
+}
+
+// ---- 2c2. LegendMasteryUseCase.AnyCanLegendEnhance(int) NRE Guard (fixes Character Hub stuck header) ----
+typedef void* (*fn_lm_get_list)(int32_t group_id, void* method);
+typedef uint8_t (*fn_lm_is_max_group)(int32_t group_id, void* method);
+static fn_lm_get_list p_lm_get_list = NULL;
+static fn_lm_is_max_group p_lm_is_max_group = NULL;
+
+static uint8_t hook_LegendMastery_AnyCanLegendEnhance_1(int32_t group_id, void* method) {
+    (void)method;
+    if (g_hcfg.hide_red_dots) return 0;
+    if (group_id <= 0) return 0;
+    if (p_lm_get_list) {
+        void* lst = p_lm_get_list(group_id, NULL);
+        if (!lst) return 0;
+    }
+    if (p_lm_is_max_group) {
+        return p_lm_is_max_group(group_id, NULL) ? 0 : 1;
+    }
+    return 0;
+}
+
+// ---- 2c3. MenuPlatePageBehaviour menuSupportButton -> Open Offline Console ----
+static void hook_MenuSupportButton_Click(void* self, void* method) {
+    (void)self; (void)method;
+    plat_log("[v6hook] Menu Support button tapped -> opening offline console");
+    plat_open_console();
 }
 
 // ---- 2d. Localized Opening PV Movie Hook (Common.Resource.PathUtility.GetOpeningMoviePath) ----
@@ -562,6 +597,8 @@ void hook_common_install_all(void* il2cpp_lib) {
     p_assembly_get_image = (fn_assembly_get_image)plat_dlsym(il2cpp_lib, "il2cpp_assembly_get_image");
     p_image_get_name = (fn_image_get_name)plat_dlsym(il2cpp_lib, "il2cpp_image_get_name");
     p_class_from_name = (fn_class_from_name)plat_dlsym(il2cpp_lib, "il2cpp_class_from_name");
+    p_class_get_nested_types = (fn_class_get_nested_types)plat_dlsym(il2cpp_lib, "il2cpp_class_get_nested_types");
+    p_class_get_name = (fn_class_get_name)plat_dlsym(il2cpp_lib, "il2cpp_class_get_name");
     p_class_get_method_from_name = (fn_class_get_method_from_name)plat_dlsym(il2cpp_lib, "il2cpp_class_get_method_from_name");
     p_class_get_field_from_name = (fn_class_get_field_from_name)plat_dlsym(il2cpp_lib, "il2cpp_class_get_field_from_name");
     p_field_get_offset = (fn_field_get_offset)plat_dlsym(il2cpp_lib, "il2cpp_field_get_offset");
@@ -767,6 +804,44 @@ void hook_common_install_all(void* il2cpp_lib) {
         if (fcn_cls) {
             void* m = p_class_get_method_from_name(fcn_cls, "GetOpenMaster", 1);
             if (m && *(void**)m) plat_patch_ret_null(*(void**)m);
+        }
+    }
+
+    // C3) Guard LegendMasteryUseCase.AnyCanLegendEnhance(int) against NRE when all 3 groups are maxed
+    //     (prevents CharacterPageTopBehaviour.Setup from aborting before CommonHeaderViewModel.Build!)
+    void* lm_cls = p_class_from_name(img, "Domains.UseCase", "LegendMasteryUseCase");
+    if (lm_cls) {
+        void* m_gl = p_class_get_method_from_name(lm_cls, "GetLegendMasteryMasterModelList", 1);
+        void* m_im = p_class_get_method_from_name(lm_cls, "IsUserMaxNodeLevelGroup", 1);
+        void* m_ac1 = p_class_get_method_from_name(lm_cls, "AnyCanLegendEnhance", 1);
+        if (m_gl && *(void**)m_gl) p_lm_get_list = (fn_lm_get_list)(*(void**)m_gl);
+        if (m_im && *(void**)m_im) p_lm_is_max_group = (fn_lm_is_max_group)(*(void**)m_im);
+        if (m_ac1 && *(void**)m_ac1) {
+            int ok = plat_patch_jmp(*(void**)m_ac1, (void*)hook_LegendMastery_AnyCanLegendEnhance_1);
+            plat_log("[v6hook] Hooked LegendMasteryUseCase.AnyCanLegendEnhance(int) ok=%d", ok);
+        }
+    }
+
+    // C4) Repurpose Menu -> Contact Support button as unified in-game Offline Console launcher
+    void* mp_cls = p_class_from_name(img, "Alter.UI", "MenuPlatePageBehaviour");
+    if (mp_cls) {
+        void* m_sup = p_class_get_method_from_name(mp_cls, "<Setup>b__29_4", 0);
+        if (!m_sup && p_class_get_nested_types && p_class_get_name) {
+            void* iter = NULL;
+            void* nested = NULL;
+            while ((nested = p_class_get_nested_types(mp_cls, &iter)) != NULL) {
+                const char* nname = p_class_get_name(nested);
+                if (nname && strcmp(nname, "<>c") == 0) {
+                    m_sup = p_class_get_method_from_name(nested, "<Setup>b__29_4", 0);
+                    break;
+                }
+            }
+        }
+        if (m_sup && *(void**)m_sup) {
+            int ok = plat_patch_jmp(*(void**)m_sup, (void*)hook_MenuSupportButton_Click);
+            plat_log("[v6hook] Hooked MenuPlatePageBehaviour.<Setup>b__29_4 (Contact -> Console) ok=%d", ok);
+        } else {
+            plat_log("[v6hook] WARN MenuPlatePageBehaviour.<Setup>b__29_4 not found");
         }
     }
 

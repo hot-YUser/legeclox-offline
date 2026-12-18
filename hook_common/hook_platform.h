@@ -32,6 +32,8 @@ typedef void** (*fn_domain_get_assemblies)(void* domain, size_t* size);
 typedef void* (*fn_assembly_get_image)(void* assembly);
 typedef const char* (*fn_image_get_name)(void* image);
 typedef void* (*fn_class_from_name)(void* image, const char* ns, const char* name);
+typedef void* (*fn_class_get_nested_types)(void* klass, void** iter);
+typedef const char* (*fn_class_get_name)(void* klass);
 typedef void* (*fn_class_get_method_from_name)(void* klass, const char* name, int args_count);
 typedef void* (*fn_class_get_methods)(void* klass, void** iter);
 typedef const char* (*fn_method_get_name)(void* method);
@@ -72,6 +74,7 @@ int   plat_patch_ret_null(void* target);
 int   plat_patch_ret_void(void* target);
 int   plat_file_exists(const char* path);
 void  plat_delete_file(const char* path);
+void  plat_open_console(void);
 void  plat_install_os_hooks(void* app_img);
 
 #endif // LEGECLO_HOOK_PLATFORM_H

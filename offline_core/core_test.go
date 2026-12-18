@@ -288,6 +288,117 @@ func TestUnifiedCoreAPIWithRealSeed(t *testing.T) {
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != "{}" {
 		t.Fatalf("ui_dict should return {}, got code=%d body=%q", rec.Code, rec.Body.String())
 	}
+
+	// Verify SetSkillAPI camelCase contract (character/change_skill -> SkillIdList + main_character)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/character/change_skill",
+		bytes.NewBufferString(`{"characterId":"Ch000100101","skillIdList":["Sk_Test_01","Sk_Test_02"]}`)))
+	if rec.Code != 200 {
+		t.Fatalf("character/change_skill status %d", rec.Code)
+	}
+	var skResp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &skResp)
+	skRes := skResp["result"].(map[string]any)
+	if skList, ok := skRes["SkillIdList"].([]any); !ok || len(skList) != 2 {
+		t.Fatalf("expected SkillIdList len=2, got %v", skRes["SkillIdList"])
+	}
+	if skRes["main_character"] == nil {
+		t.Fatalf("expected main_character in character/change_skill response")
+	}
+
+	// Verify BoardGame (Legeroku) update -> roll -> reward_receipt_history exact IL2CPP contract
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/board_game/update",
+		bytes.NewBufferString(`{"master_board_game_id":"BoardGame_2026_10"}`)))
+	var bgUpd map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &bgUpd)
+	bgU := bgUpd["result"].(map[string]any)["boardGame"].(map[string]any)
+	if bgU["master_board_game_id"] != "BoardGame_2026_10" || int(bgU["now_position"].(float64)) != 1 {
+		t.Fatalf("unexpected board_game/update boardGame=%v", bgU)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/board_game/roll",
+		bytes.NewBufferString(`{"master_board_game_id":"BoardGame_2026_10","roll_type":2,"limited_dice_number":4}`)))
+	var bgRoll map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &bgRoll)
+	bgR := bgRoll["result"].(map[string]any)
+	if int(bgR["boardGame"].(map[string]any)["now_position"].(float64)) != 5 {
+		t.Fatalf("expected board_game/roll pos=5, got %v", bgR["boardGame"])
+	}
+	voList := bgR["boardGameResultValueObjectList"].([]any)
+	if len(voList) != 2 || int(voList[0].(map[string]any)["diceNumber"].(float64)) != 4 || int(voList[1].(map[string]any)["stopMassIndex"].(float64)) != 5 {
+		t.Fatalf("unexpected boardGameResultValueObjectList=%v", voList)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/board_game/reward_receipt_history",
+		bytes.NewBufferString(`{"master_board_game_id":"BoardGame_2026_10"}`)))
+	var bgHist map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &bgHist)
+	if hist := bgHist["result"].(map[string]any)["boardGameRewardReceiptHistoryList"].([]any); len(hist) != 1 {
+		t.Fatalf("expected 1 boardGameRewardReceiptHistory entry, got %d", len(hist))
+	}
+
+	// Verify /v1/master/load_gacha_providing_ratio?firstTableId=... (both captured & synthesized)
+	for _, ft := range []string{"First_NPick00214_01", "First_NPick00297_01"} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/master/load_gacha_providing_ratio?firstTableId="+ft, nil))
+		if rec.Code != 200 {
+			t.Fatalf("providing_ratio %s status %d", ft, rec.Code)
+		}
+		var pr map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &pr)
+		items := pr["result"].(map[string]any)["master_gacha"].(map[string]any)["providing_ratio_item"].([]any)
+		if len(items) < 20 {
+			t.Fatalf("expected >=20 providing_ratio_item for %s, got %d", ft, len(items))
+		}
+	}
+
+	// Verify /misc/gacha-info/gacha_info.html serves official rescued JP HTML with local offline jQuery
+	if _, err := os.Stat(filepath.Join(repoRoot, "assets_rescued", "jp_misc", "gacha-info", "gacha_info.html")); err == nil {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/misc/gacha-info/gacha_info.html", nil))
+		bodyStr := rec.Body.String()
+		if rec.Code != 200 || !strings.Contains(bodyStr, "/misc/contents/script/jquery.min.js") || strings.Contains(bodyStr, "googleapis.com") {
+			t.Fatalf("gacha_info.html offline rewrite failed: code=%d len=%d", rec.Code, len(bodyStr))
+		}
+	}
+}
+
+func TestFullMaxSaveAutoUpgradeCaps(t *testing.T) {
+	gs := &GameState{Cfg: Config{SaveMode: "full_max"}}
+	legacy := map[string]any{
+		"result": map[string]any{
+			"CharacterList": map[string]any{
+				"mainCharacterList":    []any{map[string]any{"master_character_id": "Ch1", "level": float64(120), "class_level": float64(3)}},
+				"supportCharacterList": []any{map[string]any{"master_character_id": "Ch2", "level": float64(120), "class_level": float64(3)}},
+			},
+			"memory_book": map[string]any{
+				"memory_book_node_list": []any{map[string]any{"master_node_id": "N1", "level": float64(5)}},
+			},
+			"ItemList": map[string]any{
+				"amulet_list":   []any{map[string]any{"id": float64(1), "max_level": float64(20), "current_level": float64(20), "max_exp": float64(4940), "current_exp": float64(4940)}},
+				"EquipmentList": []any{map[string]any{"Id": float64(1), "MaxLevel": float64(30), "CurrentLevel": float64(30), "MaxExp": float64(10000), "CurrentExp": float64(10000)}},
+			},
+		},
+	}
+	out := gs.normalizeImportedSaveLocked(legacy)
+	res := out["result"].(map[string]any)
+	mc := res["CharacterList"].(map[string]any)["mainCharacterList"].([]any)[0].(map[string]any)
+	sc := res["CharacterList"].(map[string]any)["supportCharacterList"].([]any)[0].(map[string]any)
+	mn := res["memory_book"].(map[string]any)["memory_book_node_list"].([]any)[0].(map[string]any)
+	am := res["ItemList"].(map[string]any)["amulet_list"].([]any)[0].(map[string]any)
+	eq := res["ItemList"].(map[string]any)["EquipmentList"].([]any)[0].(map[string]any)
+	if toInt(mc["class_level"], 0) != 4 || toInt(sc["class_level"], 0) != 4 {
+		t.Fatalf("expected class_level=4, got main=%v supp=%v", mc["class_level"], sc["class_level"])
+	}
+	if toInt(mn["level"], 0) != 10 {
+		t.Fatalf("expected memory_book node level=10, got %v", mn["level"])
+	}
+	if toInt(am["current_level"], 0) != 50 || toInt(eq["CurrentLevel"], 0) != 50 {
+		t.Fatalf("expected amulet=50 eq=50, got am=%v eq=%v", am["current_level"], eq["CurrentLevel"])
+	}
 }
 
 func mustWd(t *testing.T) string {

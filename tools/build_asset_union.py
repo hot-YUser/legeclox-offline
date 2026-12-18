@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import sys
+import zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -56,7 +57,7 @@ def load_fi_raw(path: Path):
 def stat_and_md5(job):
     rel, full_path, source_tag = job
     b = Path(full_path).read_bytes()
-    return rel, source_tag, len(b), hashlib.md5(b).hexdigest()
+    return rel, source_tag, len(b), hashlib.md5(b).hexdigest(), str(zlib.crc32(b) & 0xFFFFFFFF)
 
 
 def main():
@@ -76,6 +77,8 @@ def main():
     _, en_dgs = load_fi_raw(EN_DGS_FI)
 
     targets = bwo.collect_target_files(extra_diffs)
+    ex_banners = bwo.collect_exclusive_gacha_banners()
+    all_ex_banners = sorted(ex_banners["zh-TW"] | ex_banners["en"])
 
     dgs_overrides = {"zh-TW": {}, "en": {}}
     winr_overrides = {"zh-TW": {}, "en": {}}
@@ -89,30 +92,63 @@ def main():
         dgs_hash_jobs = []
         winr_hash_jobs = []
 
-        for rel in sorted(targets[lang]):
+        # Include transplanted external font AssetBundles + exclusive gacha banners
+        lang_rels = sorted(targets[lang] | set(bwo.EXTERNAL_FONT_TARGETS.get(lang, ())) | ex_banners[lang])
+        for rel in lang_rels:
             ext = os.path.splitext(rel)[1].lower()
+            is_excl = rel in ex_banners[lang]
             # --- Android (dgs) ---
             dgs_gen = DGS_OV_ROOT / sub / rel
             if dgs_gen.is_file() and dgs_gen.stat().st_size > 0:
                 dgs_hash_jobs.append((rel, str(dgs_gen), "dgs_overlay"))
-            elif ext not in (".spriteatlas", ".mat", ".prefab"):
+            elif ext not in (".spriteatlas", ".mat", ".prefab") and not rel.startswith("font/"):
                 # Pure official archive file (already MD5-verified against dgs_arc_fi)
                 if rel in dgs_arc_fi and (dgs_arc_root / rel).is_file():
                     ov = dgs_arc_fi[rel]
-                    dgs_overrides[lang][rel] = {"Size": ov["Size"], "Hash": ov["Hash"]}
+                    dgs_overrides[lang][rel] = {
+                        "Size": ov["Size"],
+                        "Hash": ov["Hash"],
+                        "Cksum": ov.get("Cksum", "0"),
+                        "AssetFileHash": ov.get("AssetFileHash", ""),
+                        "TypeTreeHash": ov.get("TypeTreeHash", ""),
+                    }
                     dgs_sources[lang][rel] = "dgs_archive"
+                elif is_excl and rel in tw_dgs and (TW_DGS_DATA / rel).is_file():
+                    ov = tw_dgs[rel]
+                    dgs_overrides[lang][rel] = {
+                        "Size": ov["Size"],
+                        "Hash": ov["Hash"],
+                        "Cksum": ov.get("Cksum", "0"),
+                        "AssetFileHash": ov.get("AssetFileHash", ""),
+                        "TypeTreeHash": ov.get("TypeTreeHash", ""),
+                    }
+                    dgs_sources[lang][rel] = "dgs_archive_tw"
 
             # --- Windows (winr) ---
             winr_gen = WINR_OV_ROOT / sub / rel
-            if rel in jp_winr and winr_gen.is_file() and winr_gen.stat().st_size > 0:
+            if (rel in jp_winr or is_excl) and winr_gen.is_file() and winr_gen.stat().st_size > 0:
                 winr_hash_jobs.append((rel, str(winr_gen), "winr_overlay"))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-            for rel, stag, sz, h in pool.map(stat_and_md5, dgs_hash_jobs):
-                dgs_overrides[lang][rel] = {"Size": sz, "Hash": h}
+            for rel, stag, sz, h, cksum in pool.map(stat_and_md5, dgs_hash_jobs):
+                base_meta = dgs_arc_fi.get(rel) or tw_dgs.get(rel) or jp_dgs.get(rel) or {}
+                dgs_overrides[lang][rel] = {
+                    "Size": sz,
+                    "Hash": h,
+                    "Cksum": cksum,
+                    "AssetFileHash": base_meta.get("AssetFileHash", ""),
+                    "TypeTreeHash": base_meta.get("TypeTreeHash", ""),
+                }
                 dgs_sources[lang][rel] = stag
-            for rel, stag, sz, h in pool.map(stat_and_md5, winr_hash_jobs):
-                winr_overrides[lang][rel] = {"Size": sz, "Hash": h}
+            for rel, stag, sz, h, cksum in pool.map(stat_and_md5, winr_hash_jobs):
+                base_meta = dgs_arc_fi.get(rel) or tw_dgs.get(rel) or jp_winr.get(rel) or {}
+                winr_overrides[lang][rel] = {
+                    "Size": sz,
+                    "Hash": h,
+                    "Cksum": cksum,
+                    "AssetFileHash": base_meta.get("AssetFileHash", ""),
+                    "TypeTreeHash": base_meta.get("TypeTreeHash", ""),
+                }
                 winr_sources[lang][rel] = stag
 
         print(
@@ -122,28 +158,52 @@ def main():
             flush=True,
         )
 
-    def build_variant_fi(base_raw, overrides_dict):
+    # Also prepare ja exclusive-banner fallback entries (using TW assets so Sp90001.. banners never show blank in ja)
+    ja_dgs_excl = {rel: dgs_overrides["zh-TW"][rel] for rel in all_ex_banners if rel in dgs_overrides["zh-TW"]}
+    ja_winr_excl = {rel: winr_overrides["zh-TW"][rel] for rel in all_ex_banners if rel in winr_overrides["zh-TW"]}
+
+    def build_variant_fi(base_raw, overrides_dict, append_excl_dict):
         out = copy.deepcopy(base_raw)
+        existing_names = set()
         swapped = 0
         for item in out["List"]:
-            ov = overrides_dict.get(item["Name"])
+            nm = item["Name"]
+            existing_names.add(nm)
+            ov = overrides_dict.get(nm)
             if ov:
                 item["Size"] = ov["Size"]
                 item["Hash"] = ov["Hash"]
+                if "Cksum" in ov and ov["Cksum"]:
+                    item["Cksum"] = ov["Cksum"]
                 swapped += 1
-        return out, swapped
+        appended = 0
+        for nm in sorted(append_excl_dict.keys()):
+            if nm in existing_names:
+                continue
+            ov = append_excl_dict[nm]
+            out["List"].append({
+                "Name": nm,
+                "Version": "0.0.0",
+                "Size": ov["Size"],
+                "Hash": ov["Hash"],
+                "Cksum": ov.get("Cksum", "0"),
+                "AssetFileHash": ov.get("AssetFileHash", ""),
+                "TypeTreeHash": ov.get("TypeTreeHash", ""),
+            })
+            appended += 1
+        return out, swapped, appended
 
     manifests_meta = {}
     configs = [
-        ("dgs", "ja", jp_dgs_raw, {}),
-        ("dgs", "zh-TW", jp_dgs_raw, dgs_overrides["zh-TW"]),
-        ("dgs", "en", jp_dgs_raw, dgs_overrides["en"]),
-        ("winr", "ja", jp_winr_raw, {}),
-        ("winr", "zh-TW", jp_winr_raw, winr_overrides["zh-TW"]),
-        ("winr", "en", jp_winr_raw, winr_overrides["en"]),
+        ("dgs", "ja", jp_dgs_raw, {}, ja_dgs_excl),
+        ("dgs", "zh-TW", jp_dgs_raw, dgs_overrides["zh-TW"], {k: v for k, v in dgs_overrides["zh-TW"].items() if k in ex_banners["zh-TW"]}),
+        ("dgs", "en", jp_dgs_raw, dgs_overrides["en"], {k: v for k, v in dgs_overrides["en"].items() if k in ex_banners["en"]}),
+        ("winr", "ja", jp_winr_raw, {}, ja_winr_excl),
+        ("winr", "zh-TW", jp_winr_raw, winr_overrides["zh-TW"], {k: v for k, v in winr_overrides["zh-TW"].items() if k in ex_banners["zh-TW"]}),
+        ("winr", "en", jp_winr_raw, winr_overrides["en"], {k: v for k, v in winr_overrides["en"].items() if k in ex_banners["en"]}),
     ]
-    for plat, lang, base_raw, ov_map in configs:
-        fi_obj, swapped = build_variant_fi(base_raw, ov_map)
+    for plat, lang, base_raw, ov_map, excl_map in configs:
+        fi_obj, swapped, appended = build_variant_fi(base_raw, ov_map, excl_map)
         fn = f"fileInfo_{plat}_{lang.lower().replace('-', '_')}.json"
         p = OUT_DIR / fn
         raw_b = json.dumps(fi_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -154,12 +214,14 @@ def main():
             "size": len(raw_b),
             "md5": md5,
             "swapped": swapped,
+            "appended": appended,
             "entries": len(fi_obj["List"]),
         }
-        print(f"  Wrote {fn:30s}: {len(raw_b):10,d} B, md5={md5}, swapped={swapped}", flush=True)
+        print(f"  Wrote {fn:30s}: {len(raw_b):10,d} B, md5={md5}, swapped={swapped}, appended={appended}", flush=True)
 
     overlay_index = {
         "manifests": manifests_meta,
+        "exclusive_banners": all_ex_banners,
         "dgs": {
             "zh-TW": sorted(dgs_overrides["zh-TW"].keys()),
             "en": sorted(dgs_overrides["en"].keys()),

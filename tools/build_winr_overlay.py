@@ -28,7 +28,9 @@ import concurrent.futures
 import json
 import os
 import sys
+import tempfile
 import time
+import zipfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -66,6 +68,127 @@ DX11_SAFE_TEX_FORMATS = {
 VERIFIED_TW_EQ_EN_DIFFS = {
     "ui/components/pages/masterrank/images/rank100_label.png",
 }
+
+# Verified external font AssetBundles transplanted onto JP 5.1.0 native platform skeletons
+EXTERNAL_FONT_TARGETS = {
+    "zh-TW": (
+        "font/textmeshpro/fontasset/fot-hummingstd-b/fot-hummingstd-b group1.asset",
+        "font/textmeshpro/fontasset/fot-hummingstd-b/fot-hummingstd-b group1_fallback.asset",
+        "font/textmeshpro/fontasset/a-otf-shinmgopro-bold/a-otf-shinmgopro-bold group1.asset",
+        "font/textmeshpro/fontasset/a-otf-shinmgopro-bold/a-otf-shinmgopro-bold group1_fallback.asset",
+    ),
+    "en": (
+        "font/textmeshpro/fontasset/a-otf-shinmgopro-bold/a-otf-shinmgopro-bold group1.asset",
+        "font/textmeshpro/fontasset/a-otf-shinmgopro-bold/a-otf-shinmgopro-bold group1_fallback.asset",
+    ),
+}
+
+
+def collect_exclusive_gacha_banners() -> dict[str, set[str]]:
+    """Collect TW/EN-exclusive ui/gacha/banner/* assets missing from JP 5.1.0 fileInfo."""
+    jp_dgs = load_fi(ARCHIVE / "android_jp_dmm" / "fileInfo.json")
+    tw_dgs = load_fi(ARCHIVE / "android_tw_union" / "manifests" / "fileInfo_apk2_asset_tw_dgs.json")
+    en_dgs = load_fi(ARCHIVE / "android_en" / "fileInfo.json")
+
+    jp_set = set(jp_dgs)
+    out = {"zh-TW": set(), "en": set()}
+    for n in sorted((set(tw_dgs) | set(en_dgs)) - jp_set):
+        if not n.startswith("ui/gacha/banner/"):
+            continue
+        if (TW_DGS_DATA / n).is_file():
+            out["zh-TW"].add(n)
+        if (EN_DGS_DATA / n).is_file() or (TW_DGS_DATA / n).is_file():
+            out["en"].add(n)
+    return out
+
+
+def build_external_font_overlays(force: bool = False) -> dict:
+    """Transplant official TW/EN fonts onto JP 5.1.0 native external font/textmeshpro/fontasset/ bundles
+    for BOTH Windows (BuildTarget=19) and Android (BuildTarget=13)."""
+    if UnityPy is None:
+        return {"skipped": "UnityPy unavailable"}
+
+    tw_apk = ARCHIVE / "server_data" / "apks" / "tw_erolabs_el_tw_4.3.0.apk"
+    en_apk = ARCHIVE / "server_data" / "apks" / "erolabs_1020_14_1_LegendCloverX.apk"
+
+    def extract_fonts_from_apk(apk_path: Path, want: set[str]) -> dict[str, bytes]:
+        out = {}
+        with tempfile.TemporaryDirectory(prefix="legeclo_extfont_") as td:
+            u3d = Path(td) / "data.unity3d"
+            with zipfile.ZipFile(apk_path) as z:
+                u3d.write_bytes(z.read("assets/bin/Data/data.unity3d"))
+            env = UnityPy.load(str(u3d))
+            for o in env.objects:
+                if o.type.name == "Font":
+                    d = o.read()
+                    if d.m_Name in want:
+                        b = bytes(d.m_FontData)
+                        if len(b) > 1000:
+                            out[d.m_Name] = b
+        return out
+
+    plan_specs = [
+        ("zh-TW", "tw_overlay", "font/textmeshpro/fontasset/fot-hummingstd-b/fot-hummingstd-b group1.asset", "clear_chars", None),
+        ("zh-TW", "tw_overlay", "font/textmeshpro/fontasset/fot-hummingstd-b/fot-hummingstd-b group1_fallback.asset", "swap_font", "ResourceHanRoundedTW-Bold"),
+        ("zh-TW", "tw_overlay", "font/textmeshpro/fontasset/a-otf-shinmgopro-bold/a-otf-shinmgopro-bold group1.asset", "clear_chars", None),
+        ("zh-TW", "tw_overlay", "font/textmeshpro/fontasset/a-otf-shinmgopro-bold/a-otf-shinmgopro-bold group1_fallback.asset", "swap_font", "SourceHanSansTW-Bold"),
+        ("en", "en_overlay", "font/textmeshpro/fontasset/a-otf-shinmgopro-bold/a-otf-shinmgopro-bold group1.asset", "clear_chars", None),
+        ("en", "en_overlay", "font/textmeshpro/fontasset/a-otf-shinmgopro-bold/a-otf-shinmgopro-bold group1_fallback.asset", "swap_font", "FOT-UDMarugo_LargePr6N-B"),
+    ]
+    stats = {"built": 0, "cached": 0, "bytes": 0}
+    # Check if all target external font files already exist when not forced
+    if not force:
+        all_cached = True
+        for lang, sub, rel, _act, _fk in plan_specs:
+            for out_root in (WINR_OUT_ROOT, DGS_OUT_ROOT):
+                p = out_root / sub / rel
+                if not (p.is_file() and p.stat().st_size > 100_000):
+                    all_cached = False
+                    break
+        if all_cached:
+            stats["cached"] = len(plan_specs) * 2
+            print(f"  [ext-font] All {stats['cached']} external font bundles cached", flush=True)
+            return stats
+
+    tw_fonts = extract_fonts_from_apk(tw_apk, {"ResourceHanRoundedTW-Bold", "SourceHanSansTW-Bold"})
+    en_fonts = extract_fonts_from_apk(en_apk, {"FOT-UDMarugo_LargePr6N-B"})
+    assert len(tw_fonts) == 2, f"Missing TW official fonts: {list(tw_fonts)}"
+    assert len(en_fonts) == 1, f"Missing EN official font: {list(en_fonts)}"
+    all_fonts = {**tw_fonts, **en_fonts}
+
+    for lang, sub, rel, action, font_key in plan_specs:
+        font_bytes = all_fonts[font_key] if font_key else None
+        for plat_tag, jp_root, out_root, target_plat in (
+            ("winr", JP_WINR_DATA, WINR_OUT_ROOT, 19),
+            ("dgs", JP_DGS_DATA, DGS_OUT_ROOT, 13),
+        ):
+            src_p = jp_root / rel
+            dst_p = out_root / sub / rel
+            if not src_p.is_file():
+                continue
+            env = UnityPy.load(str(src_p))
+            modified = False
+            for o in env.objects:
+                if action == "clear_chars" and o.type.name == "MonoBehaviour":
+                    tt = o.read_typetree()
+                    if "m_CharacterTable" in tt:
+                        tt["m_CharacterTable"] = []
+                        o.save_typetree(tt)
+                        modified = True
+                elif action == "swap_font" and o.type.name == "Font":
+                    d = o.read()
+                    d.m_FontData = font_bytes
+                    d.save()
+                    modified = True
+            assert modified, f"Failed to apply {action} on {plat_tag}/{rel}"
+            set_target_platform(env, target_plat)
+            out_b = env.file.save(packer="lz4")
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            dst_p.write_bytes(out_b)
+            stats["built"] += 1
+            stats["bytes"] += len(out_b)
+            print(f"  [ext-font] {plat_tag}/{sub}/{rel} ({len(out_b):,} B, {action})", flush=True)
+    return stats
 
 
 def load_fi(path: Path) -> dict[str, dict]:
@@ -354,7 +477,14 @@ def main():
 
     t0 = time.time()
     targets = collect_target_files(extra_diffs)
-    print(f"Target localized files: zh-TW={len(targets['zh-TW'])}, en={len(targets['en'])}", flush=True)
+    ex_banners = collect_exclusive_gacha_banners()
+    for lg in ("zh-TW", "en"):
+        targets[lg] |= ex_banners[lg]
+    print(
+        f"Target localized files: zh-TW={len(targets['zh-TW'])} (+{len(ex_banners['zh-TW'])} excl banners), "
+        f"en={len(targets['en'])} (+{len(ex_banners['en'])} excl banners)",
+        flush=True,
+    )
 
     summary = {}
     for lang, sub, dgs_src_root, pcr_src_root in (
@@ -365,12 +495,20 @@ def main():
         dgs_jobs = []
         for rel in sorted(targets[lang]):
             ext = os.path.splitext(rel)[1].lower()
+            dst_w = str(WINR_OUT_ROOT / sub / rel)
+            dst_d = str(DGS_OUT_ROOT / sub / rel)
+            is_complex = ext in (".spriteatlas", ".mat", ".prefab")
+            if not args.force:
+                w_ok = os.path.isfile(dst_w) and os.path.getsize(dst_w) > 0
+                d_ok = (not is_complex) or (os.path.isfile(dst_d) and os.path.getsize(dst_d) > 0)
+                if w_ok and d_ok:
+                    continue
             jp_d = str(JP_DGS_DATA / rel)
             jp_w = str(JP_WINR_DATA / rel)
             oth_d = str(dgs_src_root / rel)
+            if not os.path.isfile(oth_d) and lang == "en":
+                oth_d = str(TW_DGS_DATA / rel)
             pcr_f = str(pcr_src_root / rel)
-            dst_w = str(WINR_OUT_ROOT / sub / rel)
-            dst_d = str(DGS_OUT_ROOT / sub / rel)
 
             if not os.path.isfile(oth_d):
                 continue
@@ -407,6 +545,7 @@ def main():
             print(f"[{label}] done in {dt}s: {counts} ({total_b / 1e6:.1f} MB written)", flush=True)
             summary[label] = {"queued": len(jobs), "counts": counts, "written_bytes": total_b, "sec": dt}
 
+    summary["external_fonts"] = build_external_font_overlays(force=args.force)
     WINR_OUT_ROOT.mkdir(parents=True, exist_ok=True)
     (WINR_OUT_ROOT / "build_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"ALL OVERLAYS BUILT in {time.time() - t0:.1f}s", flush=True)

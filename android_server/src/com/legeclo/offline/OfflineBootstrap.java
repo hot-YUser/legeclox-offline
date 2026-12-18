@@ -1,9 +1,14 @@
 package com.legeclo.offline;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -17,6 +22,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -25,6 +31,73 @@ import java.util.concurrent.TimeUnit;
 public final class OfflineBootstrap {
     private static final String TAG = "LegecloOffline";
     private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
+    private static volatile WeakReference<Activity> sUnityActivity = new WeakReference<>(null);
+    private static volatile Context sAppContext = null;
+    private static volatile boolean sCoreBound = false;
+
+    private static final ServiceConnection sCoreConn = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            sCoreBound = true;
+            Log.i(TAG, "Bound to OfflineCoreService (:core foreground priority active)");
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            sCoreBound = false;
+            Log.w(TAG, "OfflineCoreService disconnected; will rebind on resume");
+        }
+    };
+
+    public static void bindCoreService(Context ctx) {
+        if (ctx == null) return;
+        Context app = ctx.getApplicationContext();
+        sAppContext = app;
+        if (sCoreBound) return;
+        try {
+            Intent it = new Intent(app, OfflineCoreService.class);
+            boolean ok = app.bindService(it, sCoreConn, Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
+            Log.i(TAG, "bindCoreService(BIND_IMPORTANT) ok=" + ok);
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to bind OfflineCoreService", t);
+        }
+    }
+
+    public static void onUnityActivityResume(Context ctx) {
+        try {
+            if (ctx instanceof Activity) {
+                sUnityActivity = new WeakReference<>((Activity) ctx);
+            }
+            Context app = ctx.getApplicationContext();
+            sAppContext = app;
+            startCoreService(app, false);
+            bindCoreService(app);
+        } catch (Throwable t) {
+            Log.e(TAG, "onUnityActivityResume failed", t);
+        }
+    }
+
+    public static void openConsoleFromNative() {
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                Activity act = sUnityActivity != null ? sUnityActivity.get() : null;
+                if (act != null && !act.isFinishing()) {
+                    Intent it = new Intent(act, OfflineConsoleActivity.class);
+                    it.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                    act.startActivity(it);
+                    return;
+                }
+                Context app = sAppContext;
+                if (app != null) {
+                    Intent it = new Intent(app, OfflineConsoleActivity.class);
+                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                    app.startActivity(it);
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "openConsoleFromNative failed", t);
+            }
+        });
+    }
 
     public static void startCoreService(Context ctx, boolean forceRestart) {
         Context app = ctx.getApplicationContext();
@@ -67,13 +140,18 @@ public final class OfflineBootstrap {
 
     public static void onUnityActivityCreate(Context ctx) {
         try {
+            if (ctx instanceof Activity) {
+                sUnityActivity = new WeakReference<>((Activity) ctx);
+            }
             Context app = ctx.getApplicationContext();
+            sAppContext = app;
+            bindCoreService(app);
             int port = OfflineConfig.resolvePort(app);
             JSONObject cfg = ensureStartedAndFetchConfig(app);
             String rawLang = cfg != null ? cfg.optString("language", OfflineConfig.detectSystemGameLang()) : OfflineConfig.detectSystemGameLang();
             String lang = OfflineConfig.normalizeGameLang(rawLang);
             boolean hideDots = cfg == null || cfg.optBoolean("hide_red_dots", true);
-            boolean showShortcut = cfg == null || cfg.optBoolean("show_console_shortcut", true);
+            boolean showShortcut = cfg != null && cfg.optBoolean("show_console_shortcut", false);
 
             File sharedRoot = OfflineConfig.resolveSharedRoot(app);
             String nativeDir = app.getApplicationInfo().nativeLibraryDir;

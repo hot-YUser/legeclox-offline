@@ -2,6 +2,7 @@
 // Thin Win64 platform adapter over hook_common/il2cpp_hooks.c + localized core IAT VFS redirect.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -134,6 +135,12 @@ int plat_file_exists(const char* path) {
 
 void plat_delete_file(const char* path) {
     DeleteFileA(path);
+}
+
+void plat_open_console(void) {
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/", g_hcfg.port);
+    ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
 }
 
 // ---- 3. Windows-Specific Hook: DmmGamesPlayerCommandLineArgs.Parse ----

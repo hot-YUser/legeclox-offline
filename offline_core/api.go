@@ -168,7 +168,7 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		gs.handleLoadMasterData(w, r)
 		return
 
-	case strings.HasPrefix(p, "master/load_gacha_providing_ratio"):
+	case strings.HasPrefix(p, "master/load_gacha_providing_ratio") || strings.Contains(p, "providing_ratio"):
 		gs.handleGachaProvidingRatioV2(w, r)
 		return
 

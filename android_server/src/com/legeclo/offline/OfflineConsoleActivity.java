@@ -566,7 +566,7 @@ public final class OfflineConsoleActivity extends Activity {
         swCard.addView(ui.divider(this));
         addToggle(swCard, t("toggle_unlimited_stamina", "無限體力"), "unlimited_stamina", true);
         swCard.addView(ui.divider(this));
-        addToggle(swCard, t("toggle_console_shortcut", "遊戲內控制台捷徑"), "show_console_shortcut", true);
+        addToggle(swCard, t("toggle_console_shortcut", "浮動控制台捷徑 (≡)"), "show_console_shortcut", false);
         swCard.addView(ui.divider(this));
         addToggle(swCard, "按需自動下載語音／影片", "auto_download", true);
         body.addView(swCard);

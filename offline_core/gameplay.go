@@ -231,6 +231,15 @@ func (gs *GameState) resolveBannerPoolsLocked(groupID, gachaID string) (pickups,
 				groupID = g
 			}
 		}
+		if groupID == "" {
+			if m, ok := gs.Catalog["first_table_to_group"].(map[string]any); ok {
+				if g, ok := m[gachaID].(string); ok {
+					groupID = g
+				} else if g, ok := m[strings.TrimPrefix(gachaID, "First_")].(string); ok {
+					groupID = g
+				}
+			}
+		}
 	}
 	if gp, ok := gs.Catalog["gacha_pools"].(map[string]any); ok {
 		if entry, ok := gp[groupID].(map[string]any); ok {
@@ -281,6 +290,135 @@ func (gs *GameState) resolveBannerPoolsLocked(groupID, gachaID string) (pickups,
 	return
 }
 
+type rateEntry struct {
+	CharID   string
+	Rarity   int // 4=SSR, 3=SR, 2=R
+	IsPickup bool
+	Pct      float64 // percentage 0..100
+}
+
+// computeBannerRateTableLocked computes exact per-character probability percentages shared between
+// /v1/master/load_gacha_providing_ratio* and /v1/gacha/roll so displayed rates match real roll odds.
+func (gs *GameState) computeBannerRateTableLocked(groupID, gachaOrTableID string) []rateEntry {
+	// 1. If an exact live-captured ratio table exists for this firstTableId, derive weights directly from it
+	if gs.GachaRatios != nil && gachaOrTableID != "" {
+		for _, candKey := range []string{gachaOrTableID, "First_" + gachaOrTableID, strings.TrimPrefix(gachaOrTableID, "First_")} {
+			if rawEntry, ok := gs.GachaRatios[candKey].(map[string]any); ok {
+				if arr, ok := rawEntry["items"].([]any); ok && len(arr) > 0 {
+					out := make([]rateEntry, 0, len(arr))
+					for _, it := range arr {
+						m, ok := it.(map[string]any)
+						if !ok {
+							continue
+						}
+						fmtM, _ := m["item_format"].(map[string]any)
+						cid, _ := fmtM["master_id"].(string)
+						if cid == "" {
+							continue
+						}
+						pct := 0.0
+						if s, ok := m["providing_ratio"].(string); ok {
+							if v, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
+								pct = v
+							}
+						}
+						pt := toInt(m["gacha_display_parts_type"], 31)
+						rar := 2
+						if pt == 31 || pt == 41 || pt == 1 || pt == 11 {
+							rar = 4
+						} else if pt == 32 || pt == 42 || pt == 2 || pt == 12 {
+							rar = 3
+						}
+						isPu, _ := m["is_pickup"].(bool)
+						out = append(out, rateEntry{CharID: cid, Rarity: rar, IsPickup: isPu, Pct: pct})
+					}
+					if len(out) > 0 {
+						return out
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Unified formula for historical & JP 4.5-4.23 banners: 3.0% SSR (55% of SSR to pickups), 18.0% SR, 79.0% R
+	pickups, ssr, sr, rPool := gs.resolveBannerPoolsLocked(groupID, gachaOrTableID)
+	puSet := make(map[string]bool, len(pickups))
+	for _, c := range pickups {
+		puSet[c] = true
+	}
+	var out []rateEntry
+	// SSR tier (3.0%)
+	if len(ssr) > 0 {
+		var puSSR, nonPuSSR []string
+		for _, c := range ssr {
+			if puSet[c] {
+				puSSR = append(puSSR, c)
+			} else {
+				nonPuSSR = append(nonPuSSR, c)
+			}
+		}
+		if len(puSSR) > 0 && len(nonPuSSR) > 0 {
+			puPct := 1.65 / float64(len(puSSR))     // 55% of 3.0%
+			remPct := 1.35 / float64(len(nonPuSSR)) // 45% of 3.0%
+			for _, c := range puSSR {
+				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: true, Pct: puPct})
+			}
+			for _, c := range nonPuSSR {
+				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: false, Pct: remPct})
+			}
+		} else {
+			each := 3.0 / float64(len(ssr))
+			for _, c := range ssr {
+				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: puSet[c], Pct: each})
+			}
+		}
+	}
+	// SR tier (18.0%)
+	if len(sr) > 0 {
+		each := 18.0 / float64(len(sr))
+		for _, c := range sr {
+			out = append(out, rateEntry{CharID: c, Rarity: 3, IsPickup: puSet[c], Pct: each})
+		}
+	}
+	// R tier (79.0%)
+	if len(rPool) > 0 {
+		each := 79.0 / float64(len(rPool))
+		for _, c := range rPool {
+			out = append(out, rateEntry{CharID: c, Rarity: 2, IsPickup: puSet[c], Pct: each})
+		}
+	}
+	return out
+}
+
+func sampleRateTable(entries []rateEntry, minRarity int) (string, bool) {
+	total := 0.0
+	for _, e := range entries {
+		if e.Rarity >= minRarity && e.Pct > 0 {
+			total += e.Pct
+		}
+	}
+	if total <= 0 {
+		if minRarity > 0 {
+			return sampleRateTable(entries, 0)
+		}
+		return "Ch002700103", false
+	}
+	r := rand.Float64() * total
+	acc := 0.0
+	last := entries[0]
+	for _, e := range entries {
+		if e.Rarity < minRarity || e.Pct <= 0 {
+			continue
+		}
+		last = e
+		acc += e.Pct
+		if r <= acc {
+			return e.CharID, e.IsPickup
+		}
+	}
+	return last.CharID, last.IsPickup
+}
+
 func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 	body := readJSONBody(r)
 	groupID := strField(body, "gachaGroupId", "gacha_group_id", "GachaGroupId")
@@ -295,11 +433,11 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 
 	gs.mu.Lock()
 	suppMap, _ := gs.Catalog["support_chars"].(map[string]any)
-	pickups, ssrPool, srPool, rPool := gs.resolveBannerPoolsLocked(groupID, gachaID)
-	pickupSet := make(map[string]bool, len(pickups))
-	for _, p := range pickups {
-		pickupSet[p] = true
+	tableKey := gachaID
+	if tableKey == "" {
+		tableKey = groupID
 	}
+	rateTable := gs.computeBannerRateTableLocked(groupID, tableKey)
 
 	ownedMain := map[string]bool{}
 	ownedSupp := map[string]bool{}
@@ -330,30 +468,12 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 	emissions := make([]map[string]any, 0, count)
 	hasPickup := false
 	for i := 0; i < count; i++ {
-		roll := rand.Intn(1000)
-		var cid string
-		if roll < 30 { // 3.0% SSR
-			if len(pickups) > 0 && rand.Intn(100) < 55 {
-				cid = pickups[rand.Intn(len(pickups))]
-			} else if len(ssrPool) > 0 {
-				cid = ssrPool[rand.Intn(len(ssrPool))]
-			}
-		} else if roll < 210 || (count >= 10 && i == count-1) { // 18% SR (10th pull guaranteed SR+)
-			if len(srPool) > 0 {
-				cid = srPool[rand.Intn(len(srPool))]
-			}
-		} else {
-			if len(rPool) > 0 {
-				cid = rPool[rand.Intn(len(rPool))]
-			}
+		minRar := 0
+		if count >= 10 && i == count-1 {
+			minRar = 3 // 10th pull guaranteed SR+
 		}
-		if cid == "" && len(ssrPool) > 0 {
-			cid = ssrPool[rand.Intn(len(ssrPool))]
-		}
-		if cid == "" {
-			cid = "Ch002700103"
-		}
-		if pickupSet[cid] {
+		cid, isPu := sampleRateTable(rateTable, minRar)
+		if isPu {
 			hasPickup = true
 		}
 
@@ -458,58 +578,97 @@ func (gs *GameState) handleGachaSelectCharacter(w http.ResponseWriter, r *http.R
 
 func (gs *GameState) handleGachaProvidingRatioV2(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	tid := q.Get("first_table_id")
-	gid := q.Get("gacha_group_id")
+	// Client uses camelCase firstTableId=First_... (verified from IL2CPP string literal #17743)
+	tid := q.Get("firstTableId")
+	if tid == "" {
+		tid = q.Get("first_table_id")
+	}
+	gid := q.Get("gachaGroupId")
+	if gid == "" {
+		gid = q.Get("gacha_group_id")
+	}
 	if tid == "" {
 		tid = gid
 	}
-	if tid != "" {
+
+	isSelectPick := strings.Contains(strings.ToLower(r.URL.Path), "select_pick")
+
+	// 1. Check bundled 92 official live-captured providing ratio tables (available identically on Android & Windows!)
+	gs.mu.RLock()
+	if gs.GachaRatios != nil && tid != "" {
+		for _, key := range []string{tid, strings.TrimPrefix(tid, "First_"), "First_" + strings.TrimPrefix(tid, "First_")} {
+			if rawEntry, ok := gs.GachaRatios[key].(map[string]any); ok {
+				items, _ := rawEntry["items"].([]any)
+				selItems, _ := rawEntry["select_pick_items"].([]any)
+				if len(items) > 0 || len(selItems) > 0 {
+					gs.mu.RUnlock()
+					mgOut := map[string]any{
+						"providing_ratio_item": items,
+					}
+					if len(selItems) > 0 {
+						mgOut["select_pick_providing_ratio_item"] = selItems
+					} else if isSelectPick {
+						mgOut["select_pick_providing_ratio_item"] = items
+					}
+					writeJSON(w, 200, map[string]any{"result": map[string]any{
+						"master_gacha":         mgOut,
+						"providing_ratio_list": items,
+					}})
+					gs.addLog(r.Method, r.URL.Path, 200)
+					return
+				}
+			}
+		}
+	}
+
+	// 2. Fallback to disk archive capture (keeping First_ prefix intact!)
+	if tid != "" && gs.ArchiveDir != "" {
 		baseTid := strings.TrimPrefix(tid, "First_")
 		cands := []string{
+			filepath.Join(gs.ArchiveDir, "server_data", "live_api_captures", "gacha_ratios", "ratio_"+tid+".json"),
 			filepath.Join(gs.ArchiveDir, "server_data", "live_api_captures", "gacha_ratios", "ratio_"+baseTid+".json"),
-			filepath.Join(gs.ArchiveDir, "server_data", "live_api_captures", "gacha_ratios", tid+".json"),
+			filepath.Join(gs.ArchiveDir, "server_data", "live_api_captures", "gacha_ratios", "select_pick_"+tid+".json"),
 			filepath.Join(gs.ArchiveDir, "server_data", "live_api_captures", "gacha_ratios", "select_"+baseTid+".json"),
+			filepath.Join(gs.ArchiveDir, "server_data", "live_api_captures", "gacha_ratios", tid+".json"),
 		}
 		for _, c := range cands {
 			if b, err := os.ReadFile(c); err == nil {
+				gs.mu.RUnlock()
 				writeRawJSON(w, 200, b)
 				gs.addLog(r.Method, r.URL.Path, 200)
 				return
 			}
 		}
 	}
-	// Synthesize accurate providing_ratio_item list from game_catalog.json
-	gs.mu.RLock()
-	pickups, ssr, sr, rPool := gs.resolveBannerPoolsLocked(gid, strings.TrimPrefix(tid, "First_"))
+
+	// 3. Unified synthesized table matching computeBannerRateTableLocked (identical odds to handleGachaRollV2)
+	entries := gs.computeBannerRateTableLocked(gid, tid)
 	gs.mu.RUnlock()
-	puSet := map[string]bool{}
-	for _, c := range pickups {
-		puSet[c] = true
-	}
-	items := make([]map[string]any, 0, len(ssr)+len(sr)+len(rPool))
-	addTier := func(list []string, totalPct float64, partType int) {
-		if len(list) == 0 {
-			return
+
+	items := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		partType := 33
+		if e.Rarity >= 4 {
+			partType = 31
+		} else if e.Rarity == 3 {
+			partType = 32
 		}
-		each := totalPct / float64(len(list))
-		ratioStr := fmt.Sprintf("%.5f", each)
-		for _, cid := range list {
-			items = append(items, map[string]any{
-				"gacha_type":               1,
-				"first_table_id":           tid,
-				"gacha_display_parts_type": partType,
-				"is_pickup":                puSet[cid],
-				"item_format":              map[string]any{"sheet_type": 2, "master_id": cid, "amount": 1},
-				"providing_ratio":          ratioStr,
-				"valid_date":               "",
-			})
-		}
+		items = append(items, map[string]any{
+			"gacha_type":               1,
+			"first_table_id":           tid,
+			"gacha_display_parts_type": partType,
+			"is_pickup":                e.IsPickup,
+			"item_format":              map[string]any{"sheet_type": 2, "master_id": e.CharID, "amount": 1},
+			"providing_ratio":          fmt.Sprintf("%.5f", e.Pct),
+			"valid_date":               "",
+		})
 	}
-	addTier(ssr, 3.0, 31)
-	addTier(sr, 18.0, 32)
-	addTier(rPool, 79.0, 33)
+	mgOut := map[string]any{"providing_ratio_item": items}
+	if isSelectPick {
+		mgOut["select_pick_providing_ratio_item"] = items
+	}
 	writeJSON(w, 200, map[string]any{"result": map[string]any{
-		"master_gacha":         map[string]any{"providing_ratio_item": items},
+		"master_gacha":         mgOut,
 		"providing_ratio_list": items,
 	}})
 	gs.addLog(r.Method, r.URL.Path, 200)
@@ -570,13 +729,40 @@ func (gs *GameState) unlockStoriesForCharLocked(cid string) {
 	res["UserCharacterStoryList"] = arr
 }
 
+func int64SliceFromAny(v any) []int64 {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]int64, 0, len(arr))
+	for _, it := range arr {
+		if n := toInt64(it, 0); n > 0 {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Request, p string) {
 	body := readJSONBody(r)
-	cid := strField(body, "master_character_id", "character_id", "characterId", "MasterCharacterId")
+	cid := strField(body, "characterId", "master_character_id", "character_id", "MasterCharacterId")
 	uid := intField(body, 0, "userCharacterId", "user_character_id", "id")
 
 	gs.mu.Lock()
 	res := gs.resultMapLocked()
+	extraRes := map[string]any{}
+
+	setModifiedChar := func(ch map[string]any, isSupp bool) {
+		if ch == nil {
+			return
+		}
+		if isSupp {
+			extraRes["support_character"] = ch
+		} else {
+			extraRes["main_character"] = ch
+		}
+	}
+
 	switch p {
 	case "character/favorite":
 		if cid != "" {
@@ -621,6 +807,7 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 				ch["level"] = lv
 				ch["exp"] = lv * lv * 650
 				gs.recalcCharStatusLocked(ch, isSupp)
+				setModifiedChar(ch, isSupp)
 			}
 		}
 		if bulk, ok := body["bulkInfoList"].([]any); ok && len(bulk) > 0 {
@@ -642,15 +829,17 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 			}
 			ch["break_limit"] = bl
 			gs.recalcCharStatusLocked(ch, isSupp)
+			setModifiedChar(ch, isSupp)
 		}
 	case "character/class_up":
 		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
 			clv := toInt(ch["class_level"], 0) + 1
-			if clv > 3 {
-				clv = 3
+			if clv > 4 {
+				clv = 4
 			}
 			ch["class_level"] = clv
 			gs.recalcCharStatusLocked(ch, isSupp)
+			setModifiedChar(ch, isSupp)
 		}
 	case "character/favorability":
 		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
@@ -662,46 +851,111 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 			ch["favorability_exp"] = flv * 4500
 			gs.recalcCharStatusLocked(ch, isSupp)
 			gs.unlockStoriesForCharLocked(strField(ch, "master_character_id"))
+			setModifiedChar(ch, isSupp)
 		}
 	case "character/equip_equipment":
-		eqID := toInt64(body["equipment_user_asset_id"], toInt64(body["equipmentUserAssetId"], toInt64(body["targetEquipmentUserId"], 0)))
+		attachIDs := int64SliceFromAny(body["attachingEquipmentIdList"])
+		detachIDs := int64SliceFromAny(body["detachingEquipmentIdList"])
+		if single := toInt64(body["equipment_user_asset_id"], toInt64(body["equipmentUserAssetId"], toInt64(body["targetEquipmentUserId"], 0))); single > 0 {
+			if cid == "" {
+				detachIDs = append(detachIDs, single)
+			} else {
+				attachIDs = append(attachIDs, single)
+			}
+		}
 		cat := intField(body, 1, "owner_character_category", "characterCategory", "type")
+		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil && isSupp {
+			cat = 2
+		}
+		attachSet := map[int64]bool{}
+		for _, id := range attachIDs {
+			attachSet[id] = true
+		}
+		detachSet := map[int64]bool{}
+		for _, id := range detachIDs {
+			detachSet[id] = true
+		}
+		attachedList := []any{}
+		detachedList := []any{}
+		changeList := []any{}
 		if il, ok := res["ItemList"].(map[string]any); ok {
 			if arr, ok := il["EquipmentList"].([]any); ok {
 				for _, it := range arr {
-					if em, ok := it.(map[string]any); ok && toInt64(em["Id"], -1) == eqID {
-						if cid == "" {
-							em["OwnerCharacterId"] = nil
-							em["OwnerCharacterCategory"] = 0
-						} else {
-							em["OwnerCharacterId"] = cid
-							em["OwnerCharacterCategory"] = cat
-						}
+					em, ok := it.(map[string]any)
+					if !ok {
+						continue
+					}
+					eid := toInt64(em["Id"], -1)
+					if detachSet[eid] {
+						em["OwnerCharacterId"] = nil
+						em["OwnerCharacterCategory"] = 0
+						detachedList = append(detachedList, em)
+						changeList = append(changeList, em)
+					} else if attachSet[eid] {
+						em["OwnerCharacterId"] = cid
+						em["OwnerCharacterCategory"] = cat
+						attachedList = append(attachedList, em)
+						changeList = append(changeList, em)
 					}
 				}
 			}
 		}
+		extraRes["attachingEquipmentList"] = attachedList
+		extraRes["detachingEquipmentList"] = detachedList
+		extraRes["change_equipment_data_list"] = changeList
+		extraRes["invalidated_character_list"] = []any{}
 	case "character/equip_amulet":
-		amID := toInt64(body["amulet_user_asset_id"], toInt64(body["amuletUserAssetId"], toInt64(body["targetAmuletUserId"], 0)))
+		attachIDs := int64SliceFromAny(body["attaching_amulet_id_list"])
+		detachIDs := int64SliceFromAny(body["detaching_amulet_id_list"])
+		if single := toInt64(body["amulet_user_asset_id"], toInt64(body["amuletUserAssetId"], toInt64(body["targetAmuletUserId"], 0))); single > 0 {
+			if cid == "" {
+				detachIDs = append(detachIDs, single)
+			} else {
+				attachIDs = append(attachIDs, single)
+			}
+		}
 		cat := intField(body, 1, "owner_character_category", "characterCategory", "type")
+		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil && isSupp {
+			cat = 2
+		}
+		attachSet := map[int64]bool{}
+		for _, id := range attachIDs {
+			attachSet[id] = true
+		}
+		detachSet := map[int64]bool{}
+		for _, id := range detachIDs {
+			detachSet[id] = true
+		}
+		attachedList := []any{}
+		detachedList := []any{}
 		if il, ok := res["ItemList"].(map[string]any); ok {
 			if arr, ok := il["amulet_list"].([]any); ok {
 				for _, it := range arr {
-					if am, ok := it.(map[string]any); ok && toInt64(am["id"], -1) == amID {
-						if cid == "" {
-							am["owner_character_id"] = nil
-							am["owner_character_category"] = 0
-						} else {
-							am["owner_character_id"] = cid
-							am["owner_character_category"] = cat
-						}
+					am, ok := it.(map[string]any)
+					if !ok {
+						continue
+					}
+					aid := toInt64(am["id"], -1)
+					if detachSet[aid] {
+						am["owner_character_id"] = nil
+						am["owner_character_category"] = 0
+						detachedList = append(detachedList, am)
+					} else if attachSet[aid] {
+						am["owner_character_id"] = cid
+						am["owner_character_category"] = cat
+						attachedList = append(attachedList, am)
 					}
 				}
 			}
 		}
+		extraRes["attaching_amulet_list"] = attachedList
+		extraRes["detaching_amulet_list"] = detachedList
+		extraRes["invalidated_character_list"] = []any{}
+		extraRes["invalidated_linked_character_list"] = []any{}
 	case "character/link_support":
-		suppCID := strField(body, "support_character_id", "supportCharacterId", "master_character_id")
-		mainCID := strField(body, "main_character_id", "mainCharacterId", "linked_character_id")
+		suppCID := strField(body, "supportCharacterMasterId", "support_character_id", "supportCharacterId", "master_character_id")
+		mainCID := strField(body, "mainCharacterMasterId", "main_character_id", "mainCharacterId", "linked_character_id")
+		var linkedMain, linkedSupp any
 		if ch, _ := gs.findCharLocked(suppCID, 0); ch != nil {
 			ch["LinkedCharacterId"] = mainCID
 			if mainCID != "" {
@@ -709,10 +963,25 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 			} else {
 				ch["LinkedCharacterType"] = 0
 			}
+			linkedSupp = ch
 		}
+		if mc, _ := gs.findCharLocked(mainCID, 0); mc != nil {
+			linkedMain = mc
+		}
+		extraRes["linkedMainCharacter"] = linkedMain
+		extraRes["forcedMainCharacter"] = nil
+		extraRes["linkedSupportCharacter"] = linkedSupp
+		extraRes["forcedSupportCharacter"] = nil
+		extraRes["link_change_list"] = []any{}
 	case "character/change_skill":
+		// Exact IL2CPP SetSkillAPI contract: Param {characterId, skillIdList} -> Result {SkillIdList, main_character}
+		skRaw := body["skillIdList"]
+		if skRaw == nil {
+			skRaw = body["skill_id_list"]
+		}
+		newSkills := []string{}
 		if cid != "" {
-			if skList, ok := body["skill_id_list"].([]any); ok {
+			if skList, ok := skRaw.([]any); ok {
 				arr, _ := res["SetSkillList"].([]any)
 				kept := make([]any, 0, len(arr))
 				for _, it := range arr {
@@ -722,6 +991,7 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 				}
 				for i, sk := range skList {
 					if s, ok := sk.(string); ok && s != "" {
+						newSkills = append(newSkills, s)
 						kept = append(kept, map[string]any{
 							"id":                  60000 + len(kept) + i,
 							"player_account_id":   100001,
@@ -732,7 +1002,11 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 				}
 				res["SetSkillList"] = kept
 			}
+			if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
+				setModifiedChar(ch, isSupp)
+			}
 		}
+		extraRes["SkillIdList"] = newSkills
 	}
 	_ = gs.saveUserDataLocked()
 	pa := gs.buildPlayerAllAssetLocked()
@@ -741,14 +1015,18 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 	stories := res["UserCharacterStoryList"]
 	gs.mu.Unlock()
 
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	outRes := map[string]any{
 		"player_all_asset":              pa,
 		"FavoriteUserCharacter":         fav,
 		"engaged_character_id_list":     eng,
 		"UserCharacterStoryList":        stories,
 		"MissionProgressList":           []any{},
 		"limited_mission_progress_list": []any{},
-	}})
+	}
+	for k, v := range extraRes {
+		outRes[k] = v
+	}
+	writeJSON(w, 200, map[string]any{"result": outRes})
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
@@ -809,9 +1087,13 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 						if am, ok := it.(map[string]any); ok && toInt64(am["id"], -1) == amID {
 							lp := strings.ToLower(p)
 							if strings.Contains(lp, "enhance") {
+								maxLv := toInt(am["max_level"], 50)
+								if maxLv < 50 {
+									maxLv = 50
+								}
 								cur := toInt(am["current_level"], 1) + 5
-								if cur > 20 {
-									cur = 20
+								if cur > maxLv {
+									cur = maxLv
 								}
 								am["current_level"] = cur
 							} else if strings.Contains(lp, "break") {
@@ -1034,7 +1316,200 @@ func (gs *GameState) handleShopV2(w http.ResponseWriter, r *http.Request, p stri
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
+func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p string) {
+	body := readJSONBody(r)
+	bgID := strField(body, "master_board_game_id", "board_game_id", "boardGameId")
+	if bgID == "" {
+		bgID = "BoardGame_2026_10"
+	}
+
+	gs.mu.Lock()
+	res := gs.resultMapLocked()
+	bgs, _ := res["board_game_state"].(map[string]any)
+	if bgs == nil {
+		bgs = map[string]any{
+			"master_board_game_id": bgID,
+			"total_dice_num":       0,
+			"daily_dice_num":       0,
+			"total_rolled_count":   0,
+			"daily_rolled_count":   0,
+			"now_position":         1,
+			"history":              []any{},
+		}
+		res["board_game_state"] = bgs
+	}
+	bgs["master_board_game_id"] = bgID
+	nowPos := toInt(bgs["now_position"], 1)
+	if nowPos < 1 || nowPos > 24 {
+		nowPos = 1
+		bgs["now_position"] = 1
+	}
+
+	makeBoardGameObj := func() map[string]any {
+		return map[string]any{
+			"master_board_game_id": bgID,
+			"total_dice_num":       toInt(bgs["total_dice_num"], 0),
+			"daily_dice_num":       toInt(bgs["daily_dice_num"], 0),
+			"total_rolled_count":   toInt(bgs["total_rolled_count"], 0),
+			"daily_rolled_count":   toInt(bgs["daily_rolled_count"], 0),
+			"now_position":         toInt(bgs["now_position"], 1),
+		}
+	}
+
+	switch p {
+	case "board_game/reward_receipt_history":
+		hist, _ := bgs["history"].([]any)
+		if hist == nil {
+			hist = []any{}
+		}
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"boardGameRewardReceiptHistoryList": hist,
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "board_game/roll":
+		rollType := intField(body, 1, "roll_type", "rollType")
+		limNum := intField(body, 0, "limited_dice_number", "limitedDiceNumber")
+		dice := limNum
+		if dice < 1 || dice > 6 {
+			dice = rand.Intn(6) + 1
+		}
+		nextPos := ((nowPos - 1 + dice) % 24) + 1
+		bgs["now_position"] = nextPos
+		bgs["total_dice_num"] = toInt(bgs["total_dice_num"], 0) + dice
+		bgs["daily_dice_num"] = toInt(bgs["daily_dice_num"], 0) + dice
+		bgs["total_rolled_count"] = toInt(bgs["total_rolled_count"], 0) + 1
+		dailyCnt := toInt(bgs["daily_rolled_count"], 0) + 1
+		bgs["daily_rolled_count"] = dailyCnt
+
+		// Look up space event from catalog board_game_2026_10
+		evID := 0
+		evType := 0
+		rewardItemID := ""
+		rewardAmt := 10
+		if spaces, ok := gs.Catalog["board_game_2026_10"].([]any); ok {
+			for _, sp := range spaces {
+				if sm, ok := sp.(map[string]any); ok && toInt(sm["index"], 0) == nextPos {
+					evID = toInt(sm["event_id"], 0)
+					evType = toInt(sm["event_type"], 0)
+					if iid, ok := sm["item_id"].(string); ok && iid != "" {
+						rewardItemID = iid
+					}
+					break
+				}
+			}
+		}
+		// Resolve display-only placeholder IDs (*_Display) to real reward items
+		switch {
+		case strings.Contains(rewardItemID, "StoneFree150"):
+			rewardItemID, rewardAmt = "Item_Stone_Free", 150
+		case strings.Contains(rewardItemID, "StaminaSR"):
+			rewardItemID, rewardAmt = "Item_Tool_Stamina_SR", 3
+		case strings.HasSuffix(rewardItemID, "_Display"):
+			rewardItemID, rewardAmt = "Item_Stone_Free", 100
+		case evType == 6: // Gold space
+			rewardItemID, rewardAmt = "Item_Currency_Gold", 10000
+		case evType == 1: // Start space
+			rewardItemID, rewardAmt = "Item_Currency_Gold", 5000
+		case evType == 2 && rewardItemID == "":
+			rewardItemID, rewardAmt = "Item_Material_Main_Exp_SSR", 10
+		}
+
+		rewardFmt := []any{}
+		histOut := []any{}
+		if rewardItemID != "" {
+			gs.addOrIncrementItemLocked(rewardItemID, rewardAmt)
+			rewardFmt = append(rewardFmt, map[string]any{
+				"sheet_type": 1,
+				"master_id":  rewardItemID,
+				"amount":     rewardAmt,
+			})
+			nowSec := time.Now().Unix()
+			histEntry := map[string]any{
+				"master_board_game_id": bgID,
+				"sheet_type":           1,
+				"master_content_id":    rewardItemID,
+				"amount":               rewardAmt,
+				"message":              "",
+				"received_at":          nowSec,
+			}
+			histOut = append(histOut, histEntry)
+			hist, _ := bgs["history"].([]any)
+			hist = append([]any{histEntry}, hist...)
+			if len(hist) > 100 {
+				hist = hist[:100]
+			}
+			bgs["history"] = hist
+		}
+
+		_ = gs.saveUserDataLocked()
+		bgObj := makeBoardGameObj()
+		pa := gs.buildPlayerAllAssetLocked()
+		gs.mu.Unlock()
+
+		// LegerokuPageBehaviour dequeues entry[0] in Roll callback (b__38_20/24) for dice animation/movement,
+		// then dequeues entry[1] in OnUpdateState(+0d60) after landing to trigger space event & reward popup.
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"boardGame": bgObj,
+			"boardGameDailyRolledCount": map[string]any{
+				"roll_type":          rollType,
+				"daily_rolled_count": dailyCnt,
+			},
+			"fragmentReceiveCountIncrease": 0,
+			"boardGameResultValueObjectList": []any{
+				map[string]any{
+					"stopMassIndex":     0,
+					"invokeEventId":     0,
+					"invokeEventType":   0,
+					"diceNumber":        dice,
+					"receiveMassReward": []any{},
+				},
+				map[string]any{
+					"stopMassIndex":     nextPos,
+					"invokeEventId":     evID,
+					"invokeEventType":   evType,
+					"diceNumber":        0,
+					"receiveMassReward": rewardFmt,
+				},
+			},
+			"boardGameRewardReceiptHistoryList": histOut,
+			"player_all_asset":                  pa,
+			"newReceiveGaugeRewardList":         []any{},
+			"boardGameEffectEventList":          []any{},
+			"auto_sell_item_list":               []any{},
+			"MissionProgressList":               []any{},
+			"limited_mission_progress_list":     []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	default:
+		// board_game/update
+		bgObj := makeBoardGameObj()
+		dailyCnt := toInt(bgs["daily_rolled_count"], 0)
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"boardGame": bgObj,
+			"boardGameDailyRolledCountList": []any{
+				map[string]any{"roll_type": 1, "daily_rolled_count": dailyCnt},
+				map[string]any{"roll_type": 2, "daily_rolled_count": 0},
+			},
+			"fragmentReceiveCountIncrease": 0,
+			"boardGameEffectEventList":     []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+	}
+}
+
 func (gs *GameState) handleSubModes(w http.ResponseWriter, r *http.Request, p string) {
+	if strings.HasPrefix(p, "board_game/") {
+		gs.handleBoardGame(w, r, p)
+		return
+	}
+
 	gs.mu.RLock()
 	pa := gs.buildPlayerAllAssetLocked()
 	ud := gs.resultMapLocked()["UserData"]
@@ -1050,20 +1525,6 @@ func (gs *GameState) handleSubModes(w http.ResponseWriter, r *http.Request, p st
 			"ranking_list":                        []any{},
 			"player_all_asset":                    pa,
 			"userData":                            ud,
-		}})
-	case strings.HasPrefix(p, "board_game/"):
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
-			"board_game_info": map[string]any{"current_mass_index": 0, "lap_count": 1},
-			"board_game_result": map[string]any{
-				"stopMassIndex":     1,
-				"invokeEventId":     0,
-				"invokeEventType":   0,
-				"diceNumber":        rand.Intn(6) + 1,
-				"receiveMassReward": []any{},
-			},
-			"reward_history_list": []any{},
-			"player_all_asset":    pa,
-			"userData":            ud,
 		}})
 	case strings.HasPrefix(p, "slot/"):
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
@@ -1183,6 +1644,70 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 		ud["lastLoginTime"] = time.Now().Format("2006-01-02 15:04:05")
 		if ud["isDeleted"] == true {
 			ud["isDeleted"] = false
+		}
+	}
+
+	// Auto-upgrade existing full_max saves to true JP 5.1.0 progression caps:
+	// 1. class_level -> 4 (Master IV)
+	// 2. memory_book_node_list -> Lv 10 across all 144 nodes
+	// 3. amulet_list -> Lv 50 across all rarities
+	// 4. EquipmentList -> Lv 50 across all rarities (N/R/SR/SSR)
+	if gs.Cfg.SaveMode == "full_max" {
+		if cl, ok := res["CharacterList"].(map[string]any); ok {
+			for _, key := range []string{"mainCharacterList", "supportCharacterList"} {
+				if arr, ok := cl[key].([]any); ok {
+					for _, it := range arr {
+						if ch, ok := it.(map[string]any); ok {
+							if toInt(ch["level"], 1) >= 120 && toInt(ch["class_level"], 0) < 4 {
+								ch["class_level"] = 4
+							}
+						}
+					}
+				}
+			}
+		}
+		if mb, ok := res["memory_book"].(map[string]any); ok {
+			if arr, ok := mb["memory_book_node_list"].([]any); ok {
+				for _, it := range arr {
+					if m, ok := it.(map[string]any); ok && toInt(m["level"], 0) < 10 {
+						m["level"] = 10
+					}
+				}
+			}
+		}
+		if il, ok := res["ItemList"].(map[string]any); ok {
+			if arr, ok := il["amulet_list"].([]any); ok {
+				for _, it := range arr {
+					if am, ok := it.(map[string]any); ok {
+						if toInt(am["max_level"], 0) < 50 {
+							am["max_level"] = 50
+						}
+						if toInt(am["current_level"], 0) < 50 {
+							am["current_level"] = 50
+						}
+						if toInt(am["max_exp"], 0) < 50000 {
+							am["max_exp"] = 50000
+							am["current_exp"] = 50000
+						}
+					}
+				}
+			}
+			if arr, ok := il["EquipmentList"].([]any); ok {
+				for _, it := range arr {
+					if eq, ok := it.(map[string]any); ok {
+						if toInt(eq["MaxLevel"], 0) < 50 {
+							eq["MaxLevel"] = 50
+						}
+						if toInt(eq["CurrentLevel"], 0) < 50 {
+							eq["CurrentLevel"] = 50
+						}
+						if toInt(eq["MaxExp"], 0) < 50000 {
+							eq["MaxExp"] = 50000
+							eq["CurrentExp"] = 50000
+						}
+					}
+				}
+			}
 		}
 	}
 	return parsed

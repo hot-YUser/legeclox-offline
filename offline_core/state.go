@@ -41,7 +41,7 @@ func DefaultConfig(sysLang, sysConsoleLang string) Config {
 		ShowAllGachas:       true,
 		UiI18n:              true,
 		UnlimitedStamina:    true,
-		ShowConsoleShortcut: true,
+		ShowConsoleShortcut: false,
 		AutoDownload:        true,
 	}
 }
@@ -122,6 +122,7 @@ type GameState struct {
 	UserData    map[string]any // root object matching {"result": { ... }}
 	GachaHist   []any
 	Catalog     map[string]any
+	GachaRatios map[string]any // bundled 92 live-captured official gacha providing ratios
 	ActiveBtl   map[string]string // battleId -> questId
 	LogBuf      []RequestLogEntry
 	MasterCache map[string][]byte // cacheKey -> raw master_load_{lang}.json bytes
@@ -187,9 +188,12 @@ func NewGameState(opts Options) (*GameState, error) {
 		}
 	}
 
-	// Load game_catalog.json
+	// Load game_catalog.json & gacha_ratios_bundle.json
 	if b, err := coreFS.ReadFile("seed", "game_catalog.json"); err == nil {
 		_ = json.Unmarshal(b, &gs.Catalog)
+	}
+	if b, err := coreFS.ReadFile("seed", "gacha_ratios_bundle.json"); err == nil {
+		_ = json.Unmarshal(b, &gs.GachaRatios)
 	}
 
 	// Load config.json if exists
@@ -213,6 +217,7 @@ func NewGameState(opts Options) (*GameState, error) {
 				parsed = map[string]any{"result": parsed}
 			}
 			gs.UserData = gs.normalizeImportedSaveLocked(parsed)
+			_ = gs.saveUserDataLocked()
 		} else {
 			if err2 := gs.loadSeedLocked(gs.Cfg.SaveMode); err2 != nil {
 				_ = coreFS.Close()

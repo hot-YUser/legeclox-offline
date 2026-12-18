@@ -196,6 +196,59 @@ def is_start_date_col(col):
 # Clean official overlapping QuestCampaign rows (modern UI_Campaign_Plate_* with official JP/TW/EN text)
 OFFICIAL_ACTIVE_QUEST_CAMPAIGN_IDS = ("417", "418", "419")
 OFFICIAL_ACTIVE_FRAGMENT_CAMPAIGN_ID = "15"
+OFFICIAL_ACTIVE_BOARD_GAME_ID = "BoardGame_2026_10"
+
+
+def curate_board_game_data(rows):
+    """Extend ONLY the latest BoardGame_2026_10 schedule to 9999 so 27 historical periods never collide."""
+    if len(rows) < 3:
+        return 0
+    hdr = rows[1]
+    if "BoardGameId" not in hdr or "End" not in hdr:
+        return 0
+    c_id = hdr.index("BoardGameId")
+    c_end = hdr.index("End")
+    for idx in range(2, len(rows)):
+        r = rows[idx]
+        if c_id < len(r) and r[c_id].strip() == OFFICIAL_ACTIVE_BOARD_GAME_ID:
+            if c_end < len(r):
+                r[c_end] = make_9999_like(r[c_end]) if r[c_end].strip() else "9999-12-30 23:59:59"
+                return 1
+    return 0
+
+
+def append_exclusive_items(jp_rows, loc_rows_primary, loc_rows_fallback=None):
+    """Append TW/EN-exclusive ItemIds (missing from JP 5.1.0, e.g. Item_Free_Gacha_R_Global_01)
+    without ever overwriting existing JP 5.1.0 rows."""
+    if len(jp_rows) < 3 or not loc_rows_primary or len(loc_rows_primary) < 3:
+        return 0
+    h_jp = jp_rows[1]
+    if "ItemId" not in h_jp:
+        return 0
+    cid_jp = h_jp.index("ItemId")
+    existing = {r[cid_jp].strip() for r in jp_rows[2:] if cid_jp < len(r) and r[cid_jp].strip()}
+
+    # Build ordered exclusive rows from primary, then fallback
+    added = 0
+    for src_rows in (loc_rows_primary, loc_rows_fallback):
+        if not src_rows or len(src_rows) < 3:
+            continue
+        h_src = src_rows[1]
+        if "ItemId" not in h_src:
+            continue
+        cid_src = h_src.index("ItemId")
+        col_map = [h_src.index(c) if c in h_src else -1 for c in h_jp]
+        for r in src_rows[2:]:
+            if cid_src >= len(r):
+                continue
+            iid = r[cid_src].strip()
+            if not iid or iid in existing:
+                continue
+            new_row = [r[si] if (si >= 0 and si < len(r)) else "" for si in col_map]
+            jp_rows.append(new_row)
+            existing.add(iid)
+            added += 1
+    return added
 
 
 def curate_fragment_campaigns(rows):
@@ -539,11 +592,19 @@ def main():
                     if nrep > 0:
                         total_cells_loc += nrep
                         tables_loc += 1
+                # 1b. Append TW/EN-exclusive ItemIds (e.g. Sp90001 global free gacha tickets) so gacha UI never throws
+                if name == "Item/ItemList.csv":
+                    if lang == "en":
+                        append_exclusive_items(rows, loc_cache["en"].get(name), loc_cache["zh-TW"].get(name))
+                    else:
+                        append_exclusive_items(rows, loc_cache["zh-TW"].get(name), loc_cache["en"].get(name))
                 # 2. Extend active End dates to 9999-12-30 (curate campaign strips & preserve retired QuestDailyReward rows)
                 if name == "QuestCampaign/QuestCampaign.csv":
                     total_dates_ext += curate_quest_campaigns(rows)
                 elif name == "ReceiveFragmentCampaign/ReceiveFragmentCampaign.csv":
                     total_dates_ext += curate_fragment_campaigns(rows)
+                elif name == "BoardGame/BoardGameData.csv":
+                    total_dates_ext += curate_board_game_data(rows)
                 elif name == "BoardGame/BoardGameCampaign.csv":
                     pass  # Keep historical cam_content_005 rows expired; board game is unlocked offline without overlapping strip banners
                 elif name == "Quest/QuestDailyReward.csv":

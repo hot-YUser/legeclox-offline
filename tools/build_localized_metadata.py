@@ -374,15 +374,234 @@ def build_translation_map(jp_lits, jp_body, jp_tbls, oth_lits, oth_body, oth_tbl
     # Resolve votes conservatively
     mapping = {}
     conflicts = []
+    synonym_resolved = []
     for js, cand in votes.items():
-        ranked = sorted(cand.items(), key=lambda x: (-x[1], x[0]))
+        ranked = sorted(cand.items(), key=lambda x: (-x[1], len(x[0]), x[0]))
         top_s, top_w = ranked[0]
         total_w = sum(cand.values())
         if len(ranked) == 1 or (top_w / total_w >= 0.8 and top_w >= 2):
             mapping[js] = top_s
+        elif len(js.strip()) >= 2 and top_w >= 2:
+            # All candidates in votes[js] already passed is_safe_pair (matching placeholders,
+            # no stray kana, verified method-body alignment); differences are minor official
+            # phrasing variants (e.g. "Ch. {0}" vs "Chapter {0}", "Blocked." vs "Blocked").
+            mapping[js] = top_s
+            synonym_resolved.append({"jp": js, "chosen": top_s, "candidates": ranked[:3]})
         else:
             conflicts.append({"jp": js, "candidates": ranked[:3]})
-    return mapping, conflicts, evidence
+
+    # Method-verified official EN structural differences where JP uses 2 literals ("第"+"話")
+    # and official EN collapses them into a single prefix ("Ch. " + "") or drops suffix ("まで" -> "").
+    if lang_code == "en":
+        ch_sig = "Assembly-CSharp.dll|Domains.Accessor.Quest.MainQuestAccessor::get_ChapterText/0"
+        pch_sig = "Assembly-CSharp.dll|Domains.Accessor.Quest.MainQuestAccessor::get_PartChapterText/0"
+        en_ch_lits = [oth_lits[i] for i in oth_body.get(ch_sig, [])]
+        en_pch_lits = [oth_lits[i] for i in oth_body.get(pch_sig, [])]
+        if any(s.strip() == "Ch." for s in en_ch_lits):
+            mapping["第"] = "Ch. "
+            mapping["話"] = ""
+        if any("Ch." in s for s in en_pch_lits):
+            mapping["部  第"] = " Pt. Ch. "
+        lm_sig = "Assembly-CSharp.dll|UI.Components.SubPages.Mission.LimitedMissionPageBehaviour::DispBackGround/0"
+        if lm_sig in jp_body and lm_sig in oth_body:
+            jp_lm = [jp_lits[i] for i in jp_body[lm_sig]]
+            en_lm = [oth_lits[i] for i in oth_body[lm_sig]]
+            if "まで" in jp_lm and not any("まで" in s for s in en_lm):
+                mapping["まで"] = ""
+
+    return mapping, conflicts, evidence, synonym_resolved
+
+
+def _read_ci32_u(buf: bytes, pos: int) -> tuple[int, int]:
+    b0 = buf[pos]
+    if (b0 & 0x80) == 0:
+        return b0, pos + 1
+    if (b0 & 0xC0) == 0x80:
+        return ((b0 & 0x3F) << 8) | buf[pos + 1], pos + 2
+    if (b0 & 0xE0) == 0xC0:
+        return ((b0 & 0x1F) << 24) | (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3], pos + 4
+    if b0 == 0xF0:
+        return struct.unpack_from("<I", buf, pos + 1)[0], pos + 5
+    if b0 == 0xFE:
+        return 0xFFFFFFFE, pos + 1
+    if b0 == 0xFF:
+        return 0xFFFFFFFF, pos + 1
+    raise ValueError(f"Invalid compressed uint32 tag: {hex(b0)}")
+
+
+def _read_ci32_s(buf: bytes, pos: int) -> tuple[int, int]:
+    u, np = _read_ci32_u(buf, pos)
+    if u == 0xFFFFFFFF:
+        return -1, np
+    return (-(u >> 1) - 1) if (u & 1) else (u >> 1), np
+
+
+def _write_ci32_nonneg(val: int) -> bytes:
+    assert val >= 0
+    u = val << 1
+    if u < 0x80:
+        return bytes([u])
+    if u < 0x4000:
+        return bytes([0x80 | (u >> 8), u & 0xFF])
+    if u < 0x20000000:
+        return bytes([0xC0 | (u >> 24), (u >> 16) & 0xFF, (u >> 8) & 0xFF, u & 0xFF])
+    return b"\xF0" + struct.pack("<I", u)
+
+
+def _parse_single_string_attr_blob(blob: bytes):
+    """Parse an IL2CPP v31 CustomAttribute blob containing 1 attribute with 1 string arg/field/property.
+    Returns (decoded_str, str_len_pos, str_end_pos) or None."""
+    if len(blob) < 9:
+        return None
+    try:
+        attr_cnt, pos = _read_ci32_u(blob, 0)
+        if attr_cnt != 1 or pos + 4 > len(blob):
+            return None
+        pos += 4  # skip ctorIndex (uint32)
+        arg_cnt, pos = _read_ci32_u(blob, pos)
+        fld_cnt, pos = _read_ci32_u(blob, pos)
+        prop_cnt, pos = _read_ci32_u(blob, pos)
+        if arg_cnt + fld_cnt + prop_cnt != 1:
+            return None
+        if pos >= len(blob) or blob[pos] != 0x0E:  # IL2CPP_TYPE_STRING
+            return None
+        str_len_pos = pos + 1
+        slen, s_start = _read_ci32_s(blob, str_len_pos)
+        if slen < 0 or s_start + slen > len(blob):
+            return None
+        s_end = s_start + slen
+        if arg_cnt == 1:
+            if s_end != len(blob):
+                return None
+        else:
+            _, tail_end = _read_ci32_s(blob, s_end)
+            if tail_end != len(blob):
+                return None
+        s_val = blob[s_start:s_end].decode("utf-8")
+        return s_val, str_len_pos, s_end
+    except Exception:
+        return None
+
+
+def extract_field_custom_attr_strings(md: bytes) -> dict[tuple[str, str], tuple[int, str]]:
+    """Map (TypeFullName, FieldName) -> (field_token, attr_string) for all single-string field CustomAttributes."""
+    fields = struct.unpack_from("<64i", md, 0)
+    str_off = fields[6]
+    fld_off = fields[24]
+    td_off, td_sz = fields[40], fields[41]
+    ad_off = fields[50]
+    adr_off, adr_sz = fields[52], fields[53]
+
+    def get_cstr(idx: int) -> str:
+        p = str_off + idx
+        return md[p : md.find(b"\x00", p)].decode("utf-8", "replace")
+
+    total_types = td_sz // 88
+    td_info = {}
+    for ti in range(total_types):
+        base = td_off + ti * 88
+        n_idx, ns_idx = struct.unpack_from("<2i", md, base)
+        decl_t = struct.unpack_from("<i", md, base + 12)[0]
+        f_start = struct.unpack_from("<i", md, base + 32)[0]
+        f_cnt = struct.unpack_from("<H", md, base + 68)[0]
+        td_info[ti] = (get_cstr(ns_idx), get_cstr(n_idx), decl_t, f_start, f_cnt)
+
+    def full_type_name(ti: int) -> str:
+        parts, cur, seen = [], ti, set()
+        while cur in td_info and cur not in seen:
+            seen.add(cur)
+            ns, nm, decl, _, _ = td_info[cur]
+            parts.append(nm)
+            if decl < 0:
+                return (ns + "." if ns else "") + "+".join(reversed(parts))
+            cur = decl
+        return "+".join(reversed(parts))
+
+    tok_to_blob = {}
+    n_ranges = adr_sz // 8 - 1
+    for i in range(n_ranges):
+        tok, s_off = struct.unpack_from("<2I", md, adr_off + i * 8)
+        _, e_off = struct.unpack_from("<2I", md, adr_off + (i + 1) * 8)
+        if (tok >> 24) == 0x04:
+            tok_to_blob[tok] = md[ad_off + s_off : ad_off + e_off]
+
+    out = {}
+    for ti in range(total_types):
+        _, _, _, f_start, f_cnt = td_info[ti]
+        if f_start < 0 or f_cnt <= 0:
+            continue
+        tname = None
+        for k in range(f_cnt):
+            fni, _, ftok = struct.unpack_from("<3I", md, fld_off + (f_start + k) * 12)
+            blob = tok_to_blob.get(ftok)
+            if blob is None:
+                continue
+            parsed = _parse_single_string_attr_blob(blob)
+            if parsed is None:
+                continue
+            if tname is None:
+                tname = full_type_name(ti)
+            out[(tname, get_cstr(fni))] = (ftok, parsed[0])
+    return out
+
+
+def patch_custom_attribute_strings(md: bytes, oth_attr_map: dict[tuple[str, str], tuple[int, str]], lang_code: str) -> tuple[bytes, int]:
+    """Transplant official (TypeFullName, FieldName) CustomAttribute strings into md's attributeData."""
+    jp_attrs = extract_field_custom_attr_strings(md)
+    tok_replace = {}
+    for key, (jp_tok, jp_str) in jp_attrs.items():
+        oth = oth_attr_map.get(key)
+        if not oth:
+            continue
+        _, oth_str = oth
+        if not oth_str or oth_str == jp_str:
+            continue
+        if lang_code == "en" and re.search(r"[\u3040-\u30ff]", oth_str):
+            continue
+        tok_replace[jp_tok] = oth_str
+
+    if not tok_replace:
+        return md, 0
+
+    fields = struct.unpack_from("<64i", md, 0)
+    ad_off = fields[50]
+    adr_off, adr_sz = fields[52], fields[53]
+    n_ranges = adr_sz // 8 - 1
+
+    out = bytearray(md)
+    while len(out) % 4 != 0:
+        out.append(0)
+    new_ad_off = len(out)
+    new_ad = bytearray()
+    replaced = 0
+
+    for i in range(n_ranges):
+        tok, s_off = struct.unpack_from("<2I", md, adr_off + i * 8)
+        _, e_off = struct.unpack_from("<2I", md, adr_off + (i + 1) * 8)
+        blob = md[ad_off + s_off : ad_off + e_off]
+        new_start = len(new_ad)
+        struct.pack_into("<2I", out, adr_off + i * 8, tok, new_start)
+        if tok in tok_replace:
+            parsed = _parse_single_string_attr_blob(blob)
+            if parsed is not None:
+                _, str_len_pos, s_end = parsed
+                nb = tok_replace[tok].encode("utf-8")
+                blob = blob[:str_len_pos] + _write_ci32_nonneg(len(nb)) + nb + blob[s_end:]
+                replaced += 1
+        new_ad.extend(blob)
+
+    # Trailing sentinel range entry
+    sent_tok = struct.unpack_from("<I", md, adr_off + n_ranges * 8)[0]
+    struct.pack_into("<2I", out, adr_off + n_ranges * 8, sent_tok, len(new_ad))
+
+    new_ad_sz = len(new_ad)
+    out.extend(new_ad)
+    while len(out) % 4 != 0:
+        out.append(0)
+
+    # Update header attributeDataOffset (field 50 -> byte 200) & attributeDataSize (field 51 -> byte 204)
+    struct.pack_into("<ii", out, 50 * 4, new_ad_off, new_ad_sz)
+    return bytes(out), replaced
 
 
 def patch_metadata_bytes(orig_md: bytes, mapping: dict[str, str]) -> tuple[bytes, int]:
@@ -429,41 +648,57 @@ def patch_metadata_bytes(orig_md: bytes, mapping: dict[str, str]) -> tuple[bytes
 
 def main():
     jp_and_md, jp_lits, jp_body, jp_tbls = load_apk_method_usages("JP_5.1.0", JP_APK)
-    _, tw_lits, tw_body, tw_tbls = load_apk_method_usages("TW_4.3.0", TW_APK)
-    _, en_lits, en_body, en_tbls = load_apk_method_usages("EN_4.3.0", EN_APK)
+    tw_and_md, tw_lits, tw_body, tw_tbls = load_apk_method_usages("TW_4.3.0", TW_APK)
+    en_and_md, en_lits, en_body, en_tbls = load_apk_method_usages("EN_4.3.0", EN_APK)
 
     jp_pc_md = JP_PC_META.read_bytes()
     jp_pc_lits = parse_metadata_literals(jp_pc_md)
     print(f"[JP_PC_5.1.0] literals={len(jp_pc_lits)}", flush=True)
 
-    tw_map, tw_conf, tw_ev = build_translation_map(jp_lits, jp_body, jp_tbls, tw_lits, tw_body, tw_tbls, "zh-TW")
-    en_map, en_conf, en_ev = build_translation_map(jp_lits, jp_body, jp_tbls, en_lits, en_body, en_tbls, "en")
+    tw_map, tw_conf, tw_ev, tw_syn = build_translation_map(jp_lits, jp_body, jp_tbls, tw_lits, tw_body, tw_tbls, "zh-TW")
+    en_map, en_conf, en_ev, en_syn = build_translation_map(jp_lits, jp_body, jp_tbls, en_lits, en_body, en_tbls, "en")
+
+    tw_attr_map = extract_field_custom_attr_strings(tw_and_md)
+    en_attr_map = extract_field_custom_attr_strings(en_and_md)
 
     print(f"\n=== Pairing Summary ===", flush=True)
-    print(f"  JP->TW official pairs: {len(tw_map)} (conflicts skipped: {len(tw_conf)})", flush=True)
-    print(f"  JP->EN official pairs: {len(en_map)} (conflicts skipped: {len(en_conf)})", flush=True)
+    print(f"  JP->TW official pairs: {len(tw_map)} (synonyms resolved: {len(tw_syn)}, conflicts skipped: {len(tw_conf)}, field attrs avail: {len(tw_attr_map)})", flush=True)
+    print(f"  JP->EN official pairs: {len(en_map)} (synonyms resolved: {len(en_syn)}, conflicts skipped: {len(en_conf)}, field attrs avail: {len(en_attr_map)})", flush=True)
 
     # Emit Android & PC x 3 languages
     summary = {"android": {}, "pc": {}, "tw_conflicts": len(tw_conf), "en_conflicts": len(en_conf)}
     for plat, base_md in [("android", jp_and_md), ("pc", jp_pc_md)]:
-        for lang, mp in [("ja", None), ("zh-TW", tw_map), ("en", en_map)]:
+        for lang, mp, amap in [("ja", None, None), ("zh-TW", tw_map, tw_attr_map), ("en", en_map, en_attr_map)]:
             dst_dir = OUT_ROOT / plat / lang
             dst_dir.mkdir(parents=True, exist_ok=True)
             dst_file = dst_dir / "global-metadata.dat"
             if mp is None:
                 dst_file.write_bytes(base_md)
-                rep = 0
+                rep, attr_rep = 0, 0
             else:
                 patched, rep = patch_metadata_bytes(base_md, mp)
+                patched, attr_rep = patch_custom_attribute_strings(patched, amap, lang)
+                # Round-trip verification of Enum DisplayName attributes & EN chapter labels
+                chk_attrs = extract_field_custom_attr_strings(patched)
+                c_key = ("Common.Enum.CommonParameterIconType", "attack")
+                if c_key in chk_attrs:
+                    got_atk = chk_attrs[c_key][1]
+                    exp_atk = "物攻" if lang == "zh-TW" else "Attack"
+                    assert got_atk == exp_atk, f"Expected {c_key}=={exp_atk!r}, got {got_atk!r}"
+                if lang == "en":
+                    chk_lits = parse_metadata_literals(patched)
+                    assert "Ch. " in chk_lits and "第" not in chk_lits, "EN MainQuest chapter literal check failed!"
                 dst_file.write_bytes(patched)
-            summary[plat][lang] = {"size": dst_file.stat().st_size, "replaced": rep}
-            print(f"  Wrote {dst_file.relative_to(REPO)} ({dst_file.stat().st_size:,} B, replaced={rep})", flush=True)
+            summary[plat][lang] = {"size": dst_file.stat().st_size, "replaced": rep, "attrs_replaced": attr_rep}
+            print(f"  Wrote {dst_file.relative_to(REPO)} ({dst_file.stat().st_size:,} B, replaced={rep}, attrs={attr_rep})", flush=True)
 
     # Save audit report
     audit = {
         "summary": summary,
         "tw_sample": list(tw_map.items())[:25],
         "en_sample": list(en_map.items())[:25],
+        "tw_synonym_resolved": tw_syn,
+        "en_synonym_resolved": en_syn,
         "tw_conflicts": tw_conf[:20],
         "en_conflicts": en_conf[:20],
         "tw_map_count": len(tw_map),

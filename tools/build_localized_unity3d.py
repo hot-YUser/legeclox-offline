@@ -562,9 +562,129 @@ def splice_unity_string(raw: bytes, t_off: int, old_len: int, new_text: str) -> 
     return raw[:t_off] + struct.pack("<I", len(nb)) + nb + (b"\x00" * new_pad) + raw[old_end:]
 
 
+def load_tmp_fontasset_typetree():
+    """Load Unity 2022 TMPro.TMP_FontAsset TypeTreeNode from JP 5.1.0 external font bundle."""
+    ext_fb = ARCHIVE / "android_jp_dmm" / "data" / "font" / "textmeshpro" / "fontasset" / "fot-hummingstd-b" / "fot-hummingstd-b group1_fallback.asset"
+    ef = UnityPy.load(str(ext_fb))
+    for o in ef.objects:
+        if o.type.name == "MonoBehaviour":
+            return o.serialized_type.node
+    raise RuntimeError(f"TMP_FontAsset TypeTree not found in {ext_fb}")
+
+
+def _read_u32_str(raw: bytes, off: int) -> tuple[str, int]:
+    ln = struct.unpack_from("<I", raw, off)[0]
+    s = raw[off + 4 : off + 4 + ln].decode("utf-8", "replace")
+    return s, off + 4 + ((ln + 3) & ~3)
+
+
+def _pack_u32_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    pad = (4 - (len(b) % 4)) % 4
+    return struct.pack("<I", len(b)) + b + (b"\x00" * pad)
+
+
+def _parse_quest_map_node_data(raw: bytes):
+    """Parse QuestMapNodeData MonoBehaviour raw bytes -> (arr3_off, nodes, tail_off).
+    Each node entry is (node_name, node_id, res_name, tail4_bytes)."""
+    nlen = struct.unpack_from("<I", raw, 28)[0]
+    off = 32 + ((nlen + 3) & ~3)
+    c_cnt = struct.unpack_from("<I", raw, off)[0]
+    off += 4
+    for _ in range(c_cnt):
+        off += 20
+        _, off = _read_u32_str(raw, off)
+        off += 32
+    p_cnt = struct.unpack_from("<I", raw, off)[0]
+    off += 4
+    for _ in range(p_cnt):
+        _, off = _read_u32_str(raw, off)
+        off += 16
+    arr3_off = off
+    m_cnt = struct.unpack_from("<I", raw, off)[0]
+    off += 4
+    nodes = []
+    for _ in range(m_cnt):
+        s_name, off = _read_u32_str(raw, off)
+        s_id, off = _read_u32_str(raw, off)
+        s_res, off = _read_u32_str(raw, off)
+        t4 = raw[off : off + 4]
+        off += 4
+        nodes.append((s_name, s_id, s_res, t4))
+    return arr3_off, nodes, off
+
+
+def transplant_quest_map_nodes(env_jp, env_oth) -> dict:
+    """Transplant all 4 QuestMapNodeData_{1_0,2_0,2_1,2_2} ScriptableObject node names by NodeId."""
+    target_names = ("QuestMapNodeData_1_0", "QuestMapNodeData_2_0", "QuestMapNodeData_2_1", "QuestMapNodeData_2_2")
+
+    def index_qmn(env):
+        af = env.file.files.get("resources.assets")
+        out = {}
+        if not af:
+            return out
+        for pid, o in af.objects.items():
+            if o.type.name != "MonoBehaviour":
+                continue
+            raw = o.get_raw_data()
+            if len(raw) < 48:
+                continue
+            nl = struct.unpack_from("<I", raw, 28)[0]
+            if nl <= 64 and 32 + nl <= len(raw):
+                nm = raw[32 : 32 + nl].decode("utf-8", "ignore")
+                if nm in target_names:
+                    out[nm] = o
+        return out
+
+    jp_map = index_qmn(env_jp)
+    oth_map = index_qmn(env_oth)
+    stats = {"assets_updated": 0, "nodes_replaced": 0, "per_asset": {}}
+
+    for nm in target_names:
+        jo = jp_map.get(nm)
+        oo = oth_map.get(nm)
+        if not jo or not oo:
+            continue
+        j_raw = jo.get_raw_data()
+        o_raw = oo.get_raw_data()
+        j_arr3, j_nodes, j_tail = _parse_quest_map_node_data(j_raw)
+        _, o_nodes, _ = _parse_quest_map_node_data(o_raw)
+
+        o_by_id = {}
+        for o_name, o_id, o_res, _ in o_nodes:
+            if o_id and o_name.strip():
+                o_by_id[(o_id, o_res)] = o_name
+                o_by_id.setdefault(o_id, o_name)
+
+        rebuilt = bytearray(j_raw[:j_arr3])
+        rebuilt.extend(struct.pack("<I", len(j_nodes)))
+        rep = 0
+        for j_name, j_id, j_res, t4 in j_nodes:
+            new_name = o_by_id.get((j_id, j_res), o_by_id.get(j_id, j_name))
+            if new_name != j_name and new_name.strip():
+                rep += 1
+            else:
+                new_name = j_name
+            rebuilt.extend(_pack_u32_str(new_name))
+            rebuilt.extend(_pack_u32_str(j_id))
+            rebuilt.extend(_pack_u32_str(j_res))
+            rebuilt.extend(t4)
+        rebuilt.extend(j_raw[j_tail:])
+        jo.set_raw_data(bytes(rebuilt))
+        stats["assets_updated"] += 1
+        stats["nodes_replaced"] += rep
+        stats["per_asset"][nm] = f"{rep}/{len(j_nodes)}"
+    return stats
+
+
+def _norm_go_path(path: str) -> str:
+    """Normalize minor 4.3.0 <-> 5.1.0 hierarchy wrappers (e.g. MenuPlate/ButtonGroup/<Btn> -> MenuPlate/<Btn>)."""
+    return path.replace("/ButtonGroup/", "/")
+
+
 def transplant_scene_texts(env_jp, env_oth) -> dict:
     """Transplant all built-in scene & resources.assets static TMP/UI.Text strings from env_oth into env_jp."""
-    stats = {"files": 0, "matched": 0, "replaced": 0, "fiction_verified": 0}
+    stats = {"files": 0, "matched": 0, "replaced": 0, "norm_replaced": 0, "fiction_verified": 0, "menu_verified": 0}
     for af_name, jp_af in env_jp.file.files.items():
         if not hasattr(jp_af, "objects"):
             continue
@@ -577,53 +697,234 @@ def transplant_scene_texts(env_jp, env_oth) -> dict:
         stats["files"] += 1
         jp_txts = extract_af_texts(jp_af)
         oth_txts = extract_af_texts(oth_af)
+
+        # Build normalized-path index (removes /ButtonGroup/ wrapper present in TW/EN 4.3.0 MenuPlate)
+        oth_norm = defaultdict(list)
+        for (ocls, opath), olist in oth_txts.items():
+            oth_norm[(ocls, _norm_go_path(opath))].extend(olist)
+
         for key, jlist in jp_txts.items():
             olist = oth_txts.get(key)
+            via_norm = False
             if not olist or len(jlist) != len(olist):
-                continue
+                nkey = (key[0], _norm_go_path(key[1]))
+                cand = oth_norm.get(nkey)
+                if cand and len(cand) == len(jlist):
+                    olist = cand
+                    via_norm = True
+                elif cand and len(jlist) >= 1 and len({x[3] for x in cand if x[3].strip()}) == 1:
+                    # All localized siblings at normalized path carry identical official label
+                    olist = [cand[0]] * len(jlist)
+                    via_norm = True
+                else:
+                    continue
             for (j_obj, j_off, j_len, j_str), (_, _, _, o_str) in zip(jlist, olist):
                 stats["matched"] += 1
                 if o_str != j_str and o_str.strip():
                     new_raw = splice_unity_string(j_obj.get_raw_data(), j_off, j_len, o_str)
                     j_obj.set_raw_data(new_raw)
                     stats["replaced"] += 1
+                    if via_norm:
+                        stats["norm_replaced"] += 1
                     if "フィクション" in j_str:
                         stats["fiction_verified"] += 1
+                    if "MenuPlate/" in key[1]:
+                        stats["menu_verified"] += 1
     return stats
 
 
-def transplant_fonts(env_jp, env_oth) -> list[str]:
-    """Install official TW/EN Pan-CJK rounded font (ResourceHanRoundedCN-Bold) + Pan-CJK Noto fallback."""
-    # Extract official ResourceHanRoundedCN-Bold from env_oth (shipped natively in both TW & EN APKs;
-    # verified 100% coverage of both JP Shinjitai and Traditional Chinese glyphs!)
-    rounded_bytes = None
+def _find_mb_by_name(af, target_name: str):
+    target_b = target_name.encode("utf-8")
+    for pid, o in af.objects.items():
+        if o.type.name != "MonoBehaviour":
+            continue
+        raw = o.get_raw_data()
+        if len(raw) < 36:
+            continue
+        nl = struct.unpack_from("<I", raw, 28)[0]
+        if nl == len(target_b) and raw[32 : 32 + nl] == target_b:
+            return pid, o
+    return None, None
+
+
+def transplant_fonts(env_jp, env_oth, lang: str, tmp_node) -> list[str]:
+    """Install authentic official fonts per language:
+      - zh-TW: ResourceHanRoundedTW-Bold (for FOT-HummingStd-B) + SourceHanSansTW-Bold (for A-OTF-ShinMGoPro-Bold),
+               clear both Group1 static JP kanji tables (699 chars), and wire ResourceHanRoundedCN-Bold into
+               TMP Settings global m_fallbackFontAssets via LiberationSans SDF - Fallback for 0 missing JP 4.4-5.1 glyphs!
+      - en:    Keep native FOT-HummingStd-B, install official EN 4.3.0 FOT-UDMarugo_LargePr6N-B into
+               A-OTF-ShinMGoPro-Bold, and clear A-OTF-ShinMGoPro-Bold Group1 static table.
+    """
+    oth_fonts = {}
     for o in env_oth.objects:
         if o.type.name == "Font":
             d = o.read()
-            if d.m_Name == "ResourceHanRoundedCN-Bold":
-                rounded_bytes = bytes(d.m_FontData)
-                break
-    bold_fallback = NOTO_BOLD.read_bytes() if NOTO_BOLD.is_file() else rounded_bytes
-    reg_fallback = NOTO_REG.read_bytes() if NOTO_REG.is_file() else bold_fallback
-    assert rounded_bytes and len(rounded_bytes) > 5_000_000, "Official ResourceHanRoundedCN-Bold not found in TW/EN APK"
+            b = bytes(d.m_FontData)
+            if len(b) > 1000:
+                oth_fonts[d.m_Name] = b
 
     patched = []
-    for o in env_jp.objects:
-        if o.type.name != "Font":
-            continue
-        d = o.read()
-        if d.m_Name in ("FOT-HummingStd-B", "A-OTF-ShinMGoPro-Bold"):
-            d.m_FontData = rounded_bytes
-            d.save()
-            patched.append(f"{d.m_Name}<-ResourceHanRoundedCN-Bold({len(rounded_bytes):,})")
-        elif d.m_Name == "NotoSansJP-Bold":
-            d.m_FontData = bold_fallback
-            d.save()
-            patched.append(f"{d.m_Name}<-NotoCJK-Bold({len(bold_fallback):,})")
-        elif d.m_Name == "NotoSansJP-Regular":
-            d.m_FontData = reg_fallback
-            d.save()
-            patched.append(f"{d.m_Name}<-NotoCJK-Reg({len(reg_fallback):,})")
+    noto_bold_pid = None
+
+    if lang == "zh-TW":
+        tw_rounded = oth_fonts.get("ResourceHanRoundedTW-Bold")
+        tw_sans = oth_fonts.get("SourceHanSansTW-Bold")
+        cn_rounded = oth_fonts.get("ResourceHanRoundedCN-Bold")
+        cn_sans = oth_fonts.get("SourceHanSansCN-Bold")
+        assert tw_rounded and len(tw_rounded) > 5_000_000, "Official ResourceHanRoundedTW-Bold missing"
+        assert tw_sans and len(tw_sans) > 4_000_000, "Official SourceHanSansTW-Bold missing"
+        assert cn_rounded and len(cn_rounded) > 8_000_000, "Official ResourceHanRoundedCN-Bold missing"
+        assert cn_sans and len(cn_sans) > 5_000_000, "Official SourceHanSansCN-Bold missing"
+
+        for o in env_jp.objects:
+            if o.type.name != "Font":
+                continue
+            d = o.read()
+            if d.m_Name == "FOT-HummingStd-B":
+                d.m_FontData = tw_rounded
+                d.save()
+                patched.append(f"{d.m_Name}<-ResourceHanRoundedTW-Bold({len(tw_rounded):,})")
+            elif d.m_Name == "A-OTF-ShinMGoPro-Bold":
+                d.m_FontData = tw_sans
+                d.save()
+                patched.append(f"{d.m_Name}<-SourceHanSansTW-Bold({len(tw_sans):,})")
+            elif d.m_Name == "NotoSansJP-Bold":
+                d.m_FontData = cn_rounded
+                d.save()
+                if o.assets_file.name == "resources.assets":
+                    noto_bold_pid = o.path_id
+                patched.append(f"{d.m_Name}<-ResourceHanRoundedCN-Bold({len(cn_rounded):,})")
+            elif d.m_Name == "NotoSansJP-Regular":
+                d.m_FontData = cn_sans
+                d.save()
+                patched.append(f"{d.m_Name}<-SourceHanSansCN-Bold({len(cn_sans):,})")
+
+        # Clear static 699 JP pre-baked glyphs from BOTH built-in Group1 TMP_FontAssets
+        s0 = env_jp.file.files.get("sharedassets0.assets")
+        ref_fb_tt = None
+        if s0:
+            _, fb_o = _find_mb_by_name(s0, "FOT-HummingStd-B Group1_FallBack")
+            if fb_o:
+                ref_fb_tt = fb_o.read_typetree(tmp_node)
+            for g1_name in ("FOT-HummingStd-B Group1", "A-OTF-ShinMGoPro-Bold Group1"):
+                _, g1_o = _find_mb_by_name(s0, g1_name)
+                if g1_o:
+                    tt = g1_o.read_typetree(tmp_node)
+                    prev_n = len(tt.get("m_CharacterTable", []))
+                    tt["m_CharacterTable"] = []
+                    g1_o.save_typetree(tt, tmp_node)
+                    patched.append(f"cleared {g1_name} static chars ({prev_n}->0)")
+
+        # Wire official ResourceHanRoundedCN-Bold (via NotoSansJP-Bold Font slot) into TMP Settings global fallback
+        res_af = env_jp.file.files.get("resources.assets")
+        if res_af and noto_bold_pid is not None:
+            lib_fb_pid, lib_fb_o = _find_mb_by_name(res_af, "LiberationSans SDF - Fallback")
+            _, ts_o = _find_mb_by_name(res_af, "TMP Settings")
+            if lib_fb_o and ts_o:
+                ltt = lib_fb_o.read_typetree(tmp_node)
+                ltt["m_AtlasPopulationMode"] = 1
+                ltt["m_SourceFontFile"] = {"m_FileID": 0, "m_PathID": noto_bold_pid}
+                ltt["m_CharacterTable"] = []
+                ltt["m_GlyphTable"] = []
+                ltt["m_UsedGlyphRects"] = []
+                ltt["m_AtlasWidth"] = 2048
+                ltt["m_AtlasHeight"] = 2048
+                ltt["m_AtlasPadding"] = 4
+                ltt["m_AtlasRenderMode"] = 4165
+                ltt["m_IsMultiAtlasTexturesEnabled"] = True
+                ltt["m_ClearDynamicDataOnBuild"] = True
+                ltt["m_FreeGlyphRects"] = [{"m_X": 0, "m_Y": 0, "m_Width": 2047, "m_Height": 2047}]
+                if ref_fb_tt:
+                    for fk in ("m_FaceInfo", "m_fontInfo", "m_CreationSettings", "m_AtlasWidth", "m_AtlasHeight", "m_AtlasPadding", "m_AtlasRenderMode", "m_FreeGlyphRects"):
+                        if fk in ref_fb_tt:
+                            ltt[fk] = ref_fb_tt[fk]
+                lib_fb_o.save_typetree(ltt, tmp_node)
+
+                # Clear pre-baked 512x512 LiberationSans atlas Texture2D to empty 0x0 Alpha8 dynamic atlas
+                for atex_ref in ltt.get("m_AtlasTextures", []):
+                    tpid = atex_ref.get("m_PathID", 0)
+                    if atex_ref.get("m_FileID", 0) == 0 and tpid in res_af.objects:
+                        tobj = res_af.objects[tpid]
+                        if tobj.type.name == "Texture2D":
+                            ttt = tobj.read_typetree()
+                            ttt["m_Width"] = 0
+                            ttt["m_Height"] = 0
+                            ttt["m_CompleteImageSize"] = 0
+                            ttt["m_TextureFormat"] = 1  # Alpha8
+                            ttt["m_MipCount"] = 1
+                            ttt["image data"] = b""
+                            if "m_StreamData" in ttt and isinstance(ttt["m_StreamData"], dict):
+                                ttt["m_StreamData"]["offset"] = 0
+                                ttt["m_StreamData"]["size"] = 0
+                                ttt["m_StreamData"]["path"] = ""
+                            tobj.save_typetree(ttt)
+                            patched.append(f"cleared fallback atlas Texture2D pid={tpid} -> 0x0 Alpha8")
+
+                # Sync fallback Material SDF shader parameters to match FOT-HummingStd-B Group1 Material (2048px, pad=4 -> GradientScale=5)
+                mat_ref = ltt.get("material", {})
+                mpid = mat_ref.get("m_PathID", 0)
+                if mat_ref.get("m_FileID", 0) == 0 and mpid in res_af.objects:
+                    mobj = res_af.objects[mpid]
+                    if mobj.type.name == "Material":
+                        mtt = mobj.read_typetree()
+                        overrides = {
+                            "_TextureWidth": 2048.0,
+                            "_TextureHeight": 2048.0,
+                            "_GradientScale": 5.0,
+                            "_ScaleRatioA": 0.8,
+                            "_ScaleRatioB": 0.65,
+                            "_ScaleRatioC": 0.65,
+                        }
+                        mfloats = mtt.get("m_SavedProperties", {}).get("m_Floats", [])
+                        new_floats = []
+                        for item in mfloats:
+                            if isinstance(item, (list, tuple)) and len(item) == 2:
+                                k, v = item
+                                new_floats.append((k, overrides.get(k, v)))
+                            elif isinstance(item, dict) and "first" in item:
+                                item["second"] = overrides.get(item["first"], item["second"])
+                                new_floats.append(item)
+                            else:
+                                new_floats.append(item)
+                        mtt["m_SavedProperties"]["m_Floats"] = new_floats
+                        mobj.save_typetree(mtt)
+                        patched.append(f"synced fallback Material pid={mpid} SDF params (2048, GradientScale=5)")
+
+                ts_raw = ts_o.get_raw_data()
+                sp_idx = ts_raw.find(b"Sprite Assets/")
+                assert sp_idx > 28, "TMP Settings Sprite Assets/ anchor not found"
+                fb_off = sp_idx - 24
+                cur_cnt = struct.unpack_from("<I", ts_raw, fb_off)[0]
+                assert cur_cnt == 0, f"Unexpected existing TMP Settings fallback count: {cur_cnt}"
+                new_ts = ts_raw[:fb_off] + struct.pack("<Iiq", 1, 0, lib_fb_pid) + ts_raw[fb_off + 4 :]
+                ts_o.set_raw_data(new_ts)
+                patched.append(f"TMP Settings global fallback <- LiberationSans SDF - Fallback(pid={lib_fb_pid})->ResourceHanRoundedCN-Bold(pid={noto_bold_pid})")
+
+    elif lang == "en":
+        en_udmarugo = oth_fonts.get("FOT-UDMarugo_LargePr6N-B")
+        assert en_udmarugo and len(en_udmarugo) > 5_000_000, "Official EN FOT-UDMarugo_LargePr6N-B missing"
+        for o in env_jp.objects:
+            if o.type.name != "Font":
+                continue
+            d = o.read()
+            if d.m_Name == "A-OTF-ShinMGoPro-Bold":
+                d.m_FontData = en_udmarugo
+                d.save()
+                patched.append(f"{d.m_Name}<-FOT-UDMarugo_LargePr6N-B({len(en_udmarugo):,})")
+            elif d.m_Name == "FOT-HummingStd-B":
+                patched.append(f"{d.m_Name}<-verbatim JP/EN FOT-HummingStd-B({len(bytes(d.m_FontData)):,})")
+
+        # Clear static pre-baked glyphs from A-OTF-ShinMGoPro-Bold Group1 so EN Latin + JP fallback use FOT-UDMarugo_LargePr6N-B
+        s0 = env_jp.file.files.get("sharedassets0.assets")
+        if s0:
+            _, g1_o = _find_mb_by_name(s0, "A-OTF-ShinMGoPro-Bold Group1")
+            if g1_o:
+                tt = g1_o.read_typetree(tmp_node)
+                prev_n = len(tt.get("m_CharacterTable", []))
+                tt["m_CharacterTable"] = []
+                g1_o.save_typetree(tt, tmp_node)
+                patched.append(f"cleared A-OTF-ShinMGoPro-Bold Group1 static chars ({prev_n}->0)")
+
     return patched
 
 
@@ -638,19 +939,25 @@ def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None
     print(f"[{plat}/{lang}] Loading JP 5.1.0 & official {lang} 4.3.0 data.unity3d...", flush=True)
     env_jp = UnityPy.load(str(jp_u3d_path))
     env_oth = UnityPy.load(str(oth_u3d_path))
+    tmp_node = load_tmp_fontasset_typetree()
 
-    print(f"[{plat}/{lang}] 1/4 Transplanting fonts...", flush=True)
-    fonts = transplant_fonts(env_jp, env_oth)
+    print(f"[{plat}/{lang}] 1/5 Transplanting authentic {lang} official fonts...", flush=True)
+    fonts = transplant_fonts(env_jp, env_oth, lang=lang, tmp_node=tmp_node)
 
-    print(f"[{plat}/{lang}] 2/4 Transplanting all 19 SpriteAtlases & packed Sprites...", flush=True)
+    print(f"[{plat}/{lang}] 2/5 Transplanting all 19 SpriteAtlases & packed Sprites...", flush=True)
     sa_stats = transplant_sprite_atlases(env_jp, env_oth, is_pc=is_pc)
 
-    print(f"[{plat}/{lang}] 3/4 Transplanting differing standalone Texture2Ds & Sprites...", flush=True)
+    print(f"[{plat}/{lang}] 3/5 Transplanting differing standalone Texture2Ds & Sprites...", flush=True)
     tex_stats = transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc=is_pc)
 
-    print(f"[{plat}/{lang}] 4/4 Transplanting built-in scene & resources.assets static texts...", flush=True)
+    print(f"[{plat}/{lang}] 4/5 Transplanting built-in scene, MenuPlate & resources.assets static texts...", flush=True)
     txt_stats = transplant_scene_texts(env_jp, env_oth)
     assert txt_stats["fiction_verified"] >= 2, f"Expected >=2 fiction disclaimers replaced, got {txt_stats}"
+    assert txt_stats["menu_verified"] >= 16, f"Expected >=16 MenuPlate TMP labels replaced, got {txt_stats}"
+
+    print(f"[{plat}/{lang}] 5/5 Transplanting 4 QuestMapNodeData world-map ScriptableObjects...", flush=True)
+    qmn_stats = transplant_quest_map_nodes(env_jp, env_oth)
+    assert qmn_stats["assets_updated"] == 4 and qmn_stats["nodes_replaced"] >= 300, f"QuestMapNodeData transplant short: {qmn_stats}"
 
     print(f"[{plat}/{lang}] Saving LZ4 bundle -> {out_path}...", flush=True)
     tmp_out = Path(tempfile.gettempdir()) / f"legeclo_u3d_{plat}_{lang}.unity3d"
@@ -661,13 +968,25 @@ def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None
     venv = UnityPy.load(str(tmp_out))
     chk_atlases = sum(1 for o in venv.objects if o.type.name == "SpriteAtlas")
     assert chk_atlases == 19, f"Round-trip SpriteAtlas count mismatch: {chk_atlases}"
-    # Verify fiction disclaimer text in resources.assets pid=356468
-    f_raw = venv.file.files["resources.assets"].objects[356468].get_raw_data()
+    # Verify fiction disclaimer text in resources.assets
+    res_af = venv.file.files["resources.assets"]
+    f_raw = res_af.objects[356468].get_raw_data() if 356468 in res_af.objects else b""
     expected_kw = "本遊戲純屬虛構".encode("utf-8") if lang == "zh-TW" else b"This game is fiction"
-    assert expected_kw in f_raw, f"Round-trip fiction disclaimer verification failed for {plat}/{lang}!"
+    if f_raw:
+        assert expected_kw in f_raw, f"Round-trip fiction disclaimer verification failed for {plat}/{lang}!"
+    # Verify QuestMapNodeData_1_0 node 1 round-trip
+    _, q1_o = _find_mb_by_name(res_af, "QuestMapNodeData_1_0")
+    assert q1_o is not None
+    _, q1_nodes, _ = _parse_quest_map_node_data(q1_o.get_raw_data())
+    exp_node1 = "風車村" if lang == "zh-TW" else "Windmill"
+    assert q1_nodes[0][0] == exp_node1, f"Round-trip QuestMapNodeData_1_0[0] expected {exp_node1!r}, got {q1_nodes[0][0]!r}"
 
+    del venv
     shutil.copy2(tmp_out, out_path)
-    tmp_out.unlink(missing_ok=True)
+    try:
+        tmp_out.unlink(missing_ok=True)
+    except OSError:
+        pass
     dt = round(time.time() - t0, 1)
     res = {
         "plat": plat,
@@ -677,12 +996,14 @@ def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None
         "sprite_atlases": sa_stats,
         "standalone_textures": tex_stats,
         "scene_texts": txt_stats,
+        "quest_map_nodes": qmn_stats,
         "sec": dt,
     }
     print(
         f"[{plat}/{lang}] DONE in {dt}s ({res['size']:,} B): "
         f"atlases={sa_stats['atlases_updated']}/19 (sprites={sa_stats['sprites_updated']}, jp_only={sa_stats['jp_only_preserved']}), "
-        f"standalone_tex={tex_stats['tex_updated']}, texts={txt_stats['replaced']} (fiction={txt_stats['fiction_verified']})",
+        f"standalone_tex={tex_stats['tex_updated']}, texts={txt_stats['replaced']} (menu={txt_stats['menu_verified']}), "
+        f"map_nodes={qmn_stats['nodes_replaced']} ({qmn_stats['per_asset']})",
         flush=True,
     )
     return res

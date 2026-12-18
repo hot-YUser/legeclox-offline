@@ -2,6 +2,7 @@ package com.legeclo.offline;
 
 import android.app.Service;
 import android.content.Intent;
+import android.os.Binder;
 import android.os.IBinder;
 import android.util.Log;
 
@@ -11,20 +12,20 @@ public final class OfflineCoreService extends Service {
     public static final String EXTRA_RESTART = "legeclo_restart";
     private static final String TAG = "LegecloCoreService";
 
+    public final class LocalBinder extends Binder {
+        public OfflineCoreService getService() {
+            return OfflineCoreService.this;
+        }
+    }
+
+    private final IBinder binder = new LocalBinder();
     private volatile boolean startedWithPerm = false;
     private volatile boolean running = false;
 
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
-
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        boolean forceRestart = intent != null && intent.getBooleanExtra(EXTRA_RESTART, false);
+    private synchronized void ensureCoreStarted(boolean forceRestart) {
         boolean curPerm = OfflineConfig.hasStorageAccess();
         if (running && !forceRestart && curPerm == startedWithPerm) {
-            return START_STICKY;
+            return;
         }
         if (running) {
             CoreBridge.stop();
@@ -50,6 +51,18 @@ public final class OfflineCoreService extends Service {
         running = ok;
         startedWithPerm = curPerm;
         Log.i(TAG, "Core service start ok=" + ok + " port=" + port + " perm=" + curPerm + " save=" + saveDir);
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        ensureCoreStarted(false);
+        return binder;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        boolean forceRestart = intent != null && intent.getBooleanExtra(EXTRA_RESTART, false);
+        ensureCoreStarted(forceRestart);
         return START_STICKY;
     }
 

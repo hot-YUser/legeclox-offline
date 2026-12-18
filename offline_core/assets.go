@@ -147,6 +147,34 @@ func (gs *GameState) resolveAssetOnDisk(platform, lang, relSlash string) string 
 			}
 		}
 	}
+
+	// 4. Fallback for TW/EN-exclusive gacha banners when running in ja
+	if strings.HasPrefix(relSlash, "ui/gacha/banner/") {
+		if gs.AssetsRoot != "" {
+			if cand := filepath.Join(gs.AssetsRoot, platKey, "tw_overlay", relFS); isFile(cand) {
+				return cand
+			}
+		}
+		if dir := gs.CoreFS.DirRoot(); dir != "" {
+			ovDir := "winr_overlay"
+			if platKey == "dgs" {
+				ovDir = "dgs_overlay"
+			}
+			if cand := filepath.Join(dir, "generated", ovDir, "tw_overlay", relFS); isFile(cand) {
+				return cand
+			}
+		}
+		if platKey == "dgs" && gs.ArchiveDir != "" {
+			for _, cand := range []string{
+				filepath.Join(gs.ArchiveDir, "tw_overlay", relFS),
+				filepath.Join(gs.ArchiveDir, "android_tw_union", "data", relFS),
+			} {
+				if isFile(cand) {
+					return cand
+				}
+			}
+		}
+	}
 	return ""
 }
 
@@ -200,39 +228,111 @@ func (gs *GameState) serveAssets(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
+func rewriteOfflineMiscHTML(raw []byte) []byte {
+	s := string(raw)
+	if !strings.Contains(s, "googleapis.com") {
+		return raw
+	}
+	s = strings.ReplaceAll(s, "https://ajax.googleapis.com/ajax/libs/jquery/1.12.4/jquery.min.js", "/misc/contents/script/jquery.min.js")
+	s = strings.ReplaceAll(s, "http://ajax.googleapis.com/ajax/libs/jquery/1.12.4/jquery.min.js", "/misc/contents/script/jquery.min.js")
+	return []byte(s)
+}
+
+func miscContentType(rel string) string {
+	low := strings.ToLower(rel)
+	switch {
+	case strings.HasSuffix(low, ".html") || strings.HasSuffix(low, ".htm"):
+		return "text/html; charset=utf-8"
+	case strings.HasSuffix(low, ".css"):
+		return "text/css; charset=utf-8"
+	case strings.HasSuffix(low, ".js"):
+		return "application/javascript; charset=utf-8"
+	case strings.HasSuffix(low, ".json"):
+		return "application/json; charset=utf-8"
+	case strings.HasSuffix(low, ".png"):
+		return "image/png"
+	case strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg"):
+		return "image/jpeg"
+	case strings.HasSuffix(low, ".gif"):
+		return "image/gif"
+	case strings.HasSuffix(low, ".svg"):
+		return "image/svg+xml"
+	case strings.HasSuffix(low, ".woff"):
+		return "font/woff"
+	case strings.HasSuffix(low, ".woff2"):
+		return "font/woff2"
+	case strings.HasSuffix(low, ".ttf"):
+		return "font/ttf"
+	case strings.HasSuffix(low, ".eot"):
+		return "application/vnd.ms-fontobject"
+	default:
+		return "application/octet-stream"
+	}
+}
+
 func (gs *GameState) serveMisc(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(filepath.Clean("/"+strings.TrimPrefix(r.URL.Path, "/misc/")), "/")
-	relFS := filepath.FromSlash(rel)
+	relSlash := filepath.ToSlash(rel)
+	relFS := filepath.FromSlash(relSlash)
 	gs.mu.RLock()
 	lang := gs.langKey(gs.Cfg.Language)
 	gs.mu.RUnlock()
 
-	sub := "el_tw_misc"
-	if lang == "en" {
-		sub = "el_en_misc"
+	// Priority: localized official misc (el_tw_misc / el_en_misc) -> verbatim rescued official jp_misc
+	subs := []string{"jp_misc"}
+	if lang == "zh-TW" {
+		subs = []string{"el_tw_misc", "jp_misc"}
+	} else if lang == "en" {
+		subs = []string{"el_en_misc", "jp_misc"}
 	}
+
+	isHTML := strings.HasSuffix(strings.ToLower(relSlash), ".html") || strings.HasSuffix(strings.ToLower(relSlash), ".htm")
+
+	serveBytes := func(raw []byte) {
+		if isHTML {
+			raw = rewriteOfflineMiscHTML(raw)
+		}
+		w.Header().Set("Content-Type", miscContentType(relSlash))
+		gs.addLog(r.Method, r.URL.Path, 200)
+		http.ServeContent(w, r, filepath.Base(relSlash), time.Time{}, bytes.NewReader(raw))
+	}
+
 	cands := []string{}
-	if gs.AssetsRoot != "" {
-		cands = append(cands,
-			filepath.Join(gs.AssetsRoot, "common", "misc", sub, relFS),
-			filepath.Join(gs.AssetsRoot, "misc", sub, relFS),
-		)
-	}
-	if gs.ArchiveDir != "" {
-		cands = append(cands,
-			filepath.Join(gs.ArchiveDir, "server_data", "misc_static", sub, relFS),
-			filepath.Join(gs.ArchiveDir, "misc", sub, relFS),
-		)
+	for _, sub := range subs {
+		if gs.AssetsRoot != "" {
+			cands = append(cands,
+				filepath.Join(gs.AssetsRoot, "common", "misc", sub, relFS),
+				filepath.Join(gs.AssetsRoot, "misc", sub, relFS),
+			)
+		}
+		if gs.ArchiveDir != "" {
+			cands = append(cands,
+				filepath.Join(gs.ArchiveDir, "server_data", "misc_static", sub, relFS),
+				filepath.Join(gs.ArchiveDir, "misc", sub, relFS),
+			)
+		}
+		if sub == "jp_misc" {
+			if dir := gs.CoreFS.DirRoot(); dir != "" {
+				cands = append(cands, filepath.Join(dir, "assets_rescued", "jp_misc", relFS))
+			}
+		}
 	}
 	for _, c := range cands {
 		if isFile(c) {
-			gs.addLog(r.Method, r.URL.Path, 200)
-			http.ServeFile(w, r, c)
-			return
+			if raw, err := os.ReadFile(c); err == nil {
+				serveBytes(raw)
+				return
+			}
 		}
 	}
-	low := strings.ToLower(rel)
-	if strings.HasSuffix(low, ".png") || strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg") || strings.HasSuffix(low, ".webp") {
+	// CoreDataFS embedded fallback (jp_misc bundled in core_data.zip & APK assets/offline_misc/jp_misc/)
+	if raw, err := gs.CoreFS.ReadFile("misc", "jp_misc/"+relSlash); err == nil {
+		serveBytes(raw)
+		return
+	}
+
+	low := strings.ToLower(relSlash)
+	if strings.HasSuffix(low, ".png") || strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg") || strings.HasSuffix(low, ".webp") || strings.HasSuffix(low, ".ico") {
 		gs.addLog(r.Method, r.URL.Path, 404)
 		http.NotFound(w, r)
 		return

@@ -295,7 +295,12 @@ def build_pack_plan():
                 )
             else:
                 src_tag = dgs_src_tags.get(rel, "dgs_archive")
-                d_src = (DGS_OV_DIR / ov_sub / rel) if src_tag == "dgs_overlay" else (dgs_src_root / rel)
+                if src_tag == "dgs_overlay":
+                    d_src = DGS_OV_DIR / ov_sub / rel
+                elif src_tag == "dgs_archive_tw":
+                    d_src = tw_dgs_res / rel
+                else:
+                    d_src = dgs_src_root / rel
                 packs[f"lang-{lslug}-dgs"]["items"].append(
                     (f"{ov_sub}/{rel}", d_src, d_fi.get(rel, 0), "dgs", False)
                 )
@@ -307,7 +312,14 @@ def build_pack_plan():
                 (f"{ov_sub}/{rel}", w_src, w_fi.get(rel, 0), "winr", False)
             )
 
-    # Static misc & notification into common-core
+    # Static misc (official rescued jp_misc + archived el_tw_misc / el_en_misc) & notification into common-core
+    jp_misc_dir = REPO / "assets_rescued" / "jp_misc"
+    if jp_misc_dir.is_dir():
+        for fp in sorted(jp_misc_dir.rglob("*")):
+            if fp.is_file():
+                rel = f"misc/jp_misc/{fp.relative_to(jp_misc_dir).as_posix()}"
+                packs["common-core"]["items"].append((rel, fp, fp.stat().st_size, "common", False))
+
     misc_root = ARCHIVE / "server_data" / "misc_static"
     for sub in ("el_tw_misc", "el_en_misc"):
         sd = misc_root / sub

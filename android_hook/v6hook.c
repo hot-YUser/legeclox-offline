@@ -86,6 +86,35 @@ void plat_delete_file(const char* path) {
     unlink(path);
 }
 
+static JavaVM* g_jvm = NULL;
+static jclass g_bootstrap_cls = NULL;
+static jmethodID g_open_console_mid = NULL;
+
+void plat_open_console(void) {
+    if (!g_jvm || !g_bootstrap_cls || !g_open_console_mid) {
+        plat_log("[v6hook] WARN plat_open_console: JNI bridge not initialized");
+        return;
+    }
+    JNIEnv* env = NULL;
+    int attached = 0;
+    jint st = (*g_jvm)->GetEnv(g_jvm, (void**)&env, JNI_VERSION_1_6);
+    if (st == JNI_EDETACHED) {
+        if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK && env) {
+            attached = 1;
+        }
+    }
+    if (env) {
+        (*env)->CallStaticVoidMethod(env, g_bootstrap_cls, g_open_console_mid);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            plat_log("[v6hook] WARN openConsoleFromNative threw Java exception");
+        }
+    }
+    if (attached) {
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+    }
+}
+
 // ---- 2. Android-Specific Hook: Hide DMM Floating 'D' NavigationDrawer ----
 static void hook_NavigationDrawer_SetSlidAnimation(void* self, void* btn, void* method) {
     (void)self; (void)method;
@@ -341,6 +370,22 @@ JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_armUnityInit(
         JNIEnv* env, jclass cls, jint port, jstring lang, jstring extDir,
         jint hideRedDots, jstring il2cppPath, jstring unityPath, jstring apkPath, jstring langCoreZip) {
     (void)cls;
+    if (!g_jvm && env) {
+        (*env)->GetJavaVM(env, &g_jvm);
+    }
+    if (env && !g_bootstrap_cls) {
+        jclass local = (*env)->FindClass(env, "com/legeclo/offline/OfflineBootstrap");
+        if (local) {
+            g_bootstrap_cls = (jclass)(*env)->NewGlobalRef(env, local);
+            (*env)->DeleteLocalRef(env, local);
+            if (g_bootstrap_cls) {
+                g_open_console_mid = (*env)->GetStaticMethodID(env, g_bootstrap_cls, "openConsoleFromNative", "()V");
+            }
+        }
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+    }
     snprintf(g_hcfg.platform, sizeof(g_hcfg.platform), "dgs");
     if (port > 0 && port < 65536) g_hcfg.port = (int)port;
     apply_str_arg(env, lang, g_hcfg.lang, sizeof(g_hcfg.lang), 0);

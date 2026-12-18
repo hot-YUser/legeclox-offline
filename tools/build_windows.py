@@ -36,7 +36,7 @@ def build_version_dll():
         r"gcc -shared -O2 -Wall -Wextra -Werror "
         r"-o windows_hook\version.dll "
         r"windows_hook\version.c hook_common\il2cpp_hooks.c "
-        r"windows_hook\version.def -lkernel32 -s"
+        r"windows_hook\version.def -lkernel32 -lshell32 -s"
     )
     run(["cmd.exe", "/c", cmd], timeout=90)
     dll = REPO / "windows_hook" / "version.dll"
@@ -94,6 +94,25 @@ def build_core_data_zip(out_zip: Path):
                 gz,
                 compress_type=zipfile.ZIP_STORED,
             )
+        ratios_p = s_dir / "gacha_ratios_bundle.json"
+        if ratios_p.is_file():
+            gz = gzip.compress(ratios_p.read_bytes(), compresslevel=6)
+            zf.writestr(
+                zipfile.ZipInfo("offline_seed/gacha_ratios_bundle.json.gz"),
+                gz,
+                compress_type=zipfile.ZIP_STORED,
+            )
+
+        # Official rescued JP misc static pages (gacha_info, medal_info, 93 Help HTMLs + offline jQuery)
+        jp_misc_dir = REPO / "assets_rescued" / "jp_misc"
+        if jp_misc_dir.is_dir():
+            for fp in sorted(jp_misc_dir.rglob("*")):
+                if not fp.is_file():
+                    continue
+                rel = fp.relative_to(jp_misc_dir).as_posix()
+                if rel.startswith("contents/fonts/"):
+                    continue  # Large webfonts live in common-core.lcpack
+                zf.write(fp, f"offline_misc/jp_misc/{rel}")
 
         # Asset union manifests + lcpack_manifest
         u_dir = REPO / "generated" / "asset_union"

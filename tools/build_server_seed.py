@@ -18,6 +18,7 @@ Outputs in $LEGECLO_OFFLINE_DIR\generated\seed\:
   - announcements_en.json
 """
 import csv
+import html
 import io
 import json
 import os
@@ -83,7 +84,7 @@ def make_main_char(uid, cid, init_row, maxed=True):
     base_dex = max(15, safe_int(init_row.get("DEX"), 25))
 
     if maxed:
-        lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 3
+        lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 4
         lv_s = build_status_block(base_hp * 18, base_atk * 14, base_def * 12, base_matk * 14, base_mdef * 12, base_dex * 10)
         bl_s = build_status_block(base_hp * 3, base_atk * 3, base_def * 2, base_matk * 3, base_mdef * 2, base_dex * 2)
         cls_s = build_status_block(1200, 80, 50, 80, 50, 30)
@@ -155,7 +156,7 @@ def make_support_char(uid, cid, init_row, maxed=True):
     base_dex = max(15, safe_int(init_row.get("DEX"), 25))
 
     if maxed:
-        lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 3
+        lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 4
         lv_s = build_status_block(base_hp * 18, base_atk * 14, base_def * 12, base_matk * 14, base_mdef * 12, base_dex * 10)
         bl_s = build_status_block(base_hp * 3, base_atk * 3, base_def * 2, base_matk * 3, base_mdef * 2, base_dex * 2)
         cls_s = build_status_block(1200, 80, 50, 80, 50, 30)
@@ -297,9 +298,79 @@ JP_45_TO_51_OFFICIAL_GACHAS = [
 ]
 
 
-def build_master_load_for_lang(src_path, lang, all_main_ids, all_supp_ids, char_names_jp):
+# 11 abnormal / assetless gacha groups that have zero banner or main visual assets across JP/TW/EN archives
+ASSETLESS_GACHA_GROUPS = {
+    "Sp10001", "Sp10002", "Sp90006", "Sp90008",
+    "NPick00080", "Sp90026", "Sp90046",
+    "Other_Ticket_Gacha_SR_01", "Other_Ticket_Gacha_SR_03",
+    "Other_Ticket_Gacha_SR_04", "Other_Ticket_Gacha_SSR10_04",
+}
+
+
+def load_official_jp_news_descriptions(char_names_jp):
+    """Extract official verbatim JP gacha intro sentences from archived web/news/post_214..261.html."""
+    news_dir = os.path.join(ARCHIVE, "web", "news")
+    posts = []
+    if os.path.isdir(news_dir):
+        for fn in sorted(os.listdir(news_dir)):
+            m = re.match(r"^post_(\d+)\.html$", fn)
+            if not m or int(m.group(1)) < 210:
+                continue
+            raw = open(os.path.join(news_dir, fn), "r", encoding="utf-8", errors="replace").read()
+            body_m = re.search(r"<main[^>]*>(.*?)</main>", raw, re.S | re.I) or re.search(r"<article[^>]*>(.*?)</article>", raw, re.S | re.I)
+            body = body_m.group(1) if body_m else raw
+            body = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", body, flags=re.S | re.I)
+            chunks = [
+                re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", x))).strip()
+                for x in re.findall(r"<(?:h[1-4]|p)[^>]*>.*?</(?:h[1-4]|p)>", body, re.S | re.I)
+            ]
+            chunks = [c for c in chunks if len(c) >= 12]
+            posts.append((int(m.group(1)), "\n".join(chunks), chunks))
+
+    desc_by_ggid = {}
+    for _bnum, ggid, jp_name, _tab, pickups, _medal, _start in JP_45_TO_51_OFFICIAL_GACHAS:
+        base_title = jp_name.split("（")[0].strip()
+        p_names = [char_names_jp.get(c, "").split("（")[0].strip() for c in pickups if char_names_jp.get(c)]
+        p_names = [n for n in p_names if len(n) >= 2]
+        best = ""
+        # 1. Exact banner title match in official JP post
+        for _pnum, full_txt, chunks in posts:
+            if base_title in full_txt or (p_names and all(pn in full_txt for pn in p_names)):
+                for c in chunks:
+                    if ("登場" in c or "開催" in c or "出現率がアップ" in c) and (
+                        base_title in c or any(pn in c for pn in p_names)
+                    ):
+                        if len(c) <= 220:
+                            best = c
+                            break
+                if best:
+                    break
+        if not best:
+            # Official standard JP pickup banner wording using official JP banner title & character names
+            pu_str = "・".join(f"「{char_names_jp.get(c, c)}」" for c in pickups)
+            best = f"{jp_name}\nピックアップ対象：{pu_str}\n開催期間中はピックアップ対象キャラの出現率がアップします。"
+        desc_by_ggid[ggid] = best
+    return desc_by_ggid
+
+
+def build_master_load_for_lang(
+    src_path,
+    lang,
+    all_main_ids,
+    all_supp_ids,
+    char_names_jp,
+    jp_news_descs,
+    gacha_pools,
+    ratios_bundle,
+):
     data = json.load(open(src_path, "r", encoding="utf-8"))
     mg = data["result"]["master_gacha"]
+
+    # 0. Filter out 11 abnormal assetless gacha pools (missing artwork across all regions)
+    mg["gacha_group"] = [
+        gg for gg in mg.get("gacha_group", [])
+        if gg.get("gacha_group_id", "") not in ASSETLESS_GACHA_GROUPS
+    ]
 
     # 1. Extend all gacha schedule dates to 9999/12/30 (preserving / vs -) and remove buy limits
     for gg in mg.get("gacha_group", []):
@@ -320,6 +391,7 @@ def build_master_load_for_lang(src_path, lang, all_main_ids, all_supp_ids, char_
     # 2. Import official JP 4.5-4.23 NPick gachas verbatim in Japanese (regular update; ZERO invention/translation)
     existing_gids = {g.get("gacha_group_id") for g in mg.get("gacha_group", [])}
     main_set = set(all_main_ids)
+    supp_set = set(all_supp_ids)
     # Order ascending chronologically (latest 4.23 Flamel highest order so newest banners appear first)
     base_order = 10440
     for idx, (bnum, ggid, jp_name, tab_name, pickups, medal_id, start_dt) in enumerate(JP_45_TO_51_OFFICIAL_GACHAS):
@@ -338,7 +410,7 @@ def build_master_load_for_lang(src_path, lang, all_main_ids, all_supp_ids, char_
             "gacha_group_id": ggid,
             "order": base_order + idx,
             "name": jp_name,
-            "description": "",
+            "description": jp_news_descs.get(ggid, ""),
             "banner_resource_id": banner_id,
             "gacha_type": 1,
             "reset_setting": 0,
@@ -399,6 +471,80 @@ def build_master_load_for_lang(src_path, lang, all_main_ids, all_supp_ids, char_
                 "first_table_id": ft_id,
             })
 
+    # 3. Synthesize missing providing_ratio_display_parts so EVERY active gacha's probability summary tab renders!
+    dp_list = mg.setdefault("providing_ratio_display_parts", [])
+    existing_dp_fts = {x.get("first_table_id", "") for x in dp_list if x.get("first_table_id")}
+    gid_to_group = {gs.get("gacha_id", ""): gs.get("gacha_group_id", "") for gs in mg.get("gacha_group_setting", [])}
+    gtype_by_group = {gg.get("gacha_group_id", ""): gg.get("gacha_type", 1) for gg in mg.get("gacha_group", [])}
+
+    # Global fallback counts for split
+    glob_ssr_m = sum(1 for c in all_main_ids)
+    glob_ssr_s = sum(1 for c in all_supp_ids)
+
+    synthesized_dp = 0
+    seen_ft = set()
+    for bi in mg.get("gacha_base_info", []):
+        ft = bi.get("first_table_id", "")
+        gid = bi.get("gacha_id", "")
+        if not ft or ft in existing_dp_fts or ft in seen_ft:
+            continue
+        seen_ft.add(ft)
+        ggid = gid_to_group.get(gid, "")
+        gtype = gtype_by_group.get(ggid, 1)
+
+        # If we have an exact captured ratio JSON for this first_table_id, sum its exact rates!
+        cap = ratios_bundle.get(ft) or ratios_bundle.get(ft[6:] if ft.startswith("First_") else ft)
+        if cap and cap.get("items"):
+            # Group captured providing_ratio by (rarity, is_main)
+            sums = {4: [0.0, 0.0], 3: [0.0, 0.0], 2: [0.0, 0.0]}
+            for it in cap["items"]:
+                mid = (it.get("item_format") or {}).get("master_id", "")
+                try:
+                    rv = float(it.get("providing_ratio", "0"))
+                except Exception:
+                    rv = 0.0
+                pt = it.get("gacha_display_parts_type", 31)
+                rar = 4 if pt in (31, 41, 1, 11) else (3 if pt in (32, 42, 2, 12) else 2)
+                idx_ms = 0 if mid in main_set else 1
+                sums[rar][idx_ms] += rv
+            for rar in (4, 3, 2):
+                if sums[rar][0] > 0 or sums[rar][1] > 0:
+                    dp_list.append({
+                        "gacha_type": gtype,
+                        "first_table_id": ft,
+                        "rarity_type": rar,
+                        "gacha_display_type": 1,
+                        "main_providing_ratio": f"{sums[rar][0]:.5f}",
+                        "support_providing_ratio": f"{sums[rar][1]:.5f}",
+                        "equipment_providing_ratio": "0.00000",
+                        "item_providing_ratio": "0.00000",
+                    })
+            synthesized_dp += 1
+            continue
+
+        # Otherwise split standard official 3.0% SSR / 18.0% SR / 79.0% R by pool main vs support proportion
+        pool = gacha_pools.get(ggid, {})
+        for rar, tot_pct, pkey in ((4, 3.0, "ssr"), (3, 18.0, "sr"), (2, 79.0, "r")):
+            plist = pool.get(pkey) or []
+            n_m = sum(1 for c in plist if c in main_set)
+            n_s = sum(1 for c in plist if c in supp_set)
+            if n_m + n_s == 0:
+                n_m, n_s = max(1, glob_ssr_m), max(1, glob_ssr_s)
+            m_pct = round(tot_pct * (n_m / (n_m + n_s)), 5)
+            s_pct = round(tot_pct - m_pct, 5)
+            dp_list.append({
+                "gacha_type": gtype,
+                "first_table_id": ft,
+                "rarity_type": rar,
+                "gacha_display_type": 1,
+                "main_providing_ratio": f"{m_pct:.5f}",
+                "support_providing_ratio": f"{s_pct:.5f}",
+                "equipment_providing_ratio": "0.00000",
+                "item_providing_ratio": "0.00000",
+            })
+        synthesized_dp += 1
+
+    print(f"  [master_load/{lang}] groups={len(mg['gacha_group'])}, synthesized_display_parts={synthesized_dp}")
     return data
 
 
@@ -435,6 +581,11 @@ def main():
     mem_books = read_csv_dicts(zf, "MemoryBook/MemoryBook.csv")
     mem_pages = read_csv_dicts(zf, "MemoryBook/MemoryBookPage.csv")
     mem_nodes = read_csv_dicts(zf, "MemoryBook/MemoryBookNode.csv")
+    mem_node_up = read_csv_dicts(zf, "MemoryBook/MemoryBookNodeUpStatus.csv")
+    eq_lv_up = read_csv_dicts(zf, "Fusion/EquipmentLevelUp.csv")
+    am_lv_up = read_csv_dicts(zf, "Fusion/AmuletLevelUp.csv")
+    bg_detail_csv = read_csv_dicts(zf, "BoardGame/BoardGameDetailData.csv")
+    bg_event_csv = read_csv_dicts(zf, "BoardGame/BoardGameEventData.csv")
     norm_missions = read_csv_dicts(zf, "Mission/NormalMissionContent.csv")
     beg_missions = read_csv_dicts(zf, "Mission/BeginnerMissionContent.csv")
     lim_missions = read_csv_dicts(zf, "Mission/LimitedMissionContent.csv")
@@ -520,14 +671,29 @@ def main():
     eq_uid = 300000
     am_uid = 400000
 
+    # Compute true Lv 50 cumulative max_exp per rarity from EquipmentLevelUp.csv & AmuletLevelUp.csv
+    eq_max_exp_by_rarity = {}
+    for r in eq_lv_up:
+        rar = safe_int(r.get("Rarity"), 0)
+        lv = safe_int(r.get("Lv"), 0)
+        if rar > 0 and 1 <= lv <= 50:
+            eq_max_exp_by_rarity[rar] = eq_max_exp_by_rarity.get(rar, 0) + safe_int(r.get("NeedExp"), 0)
+    am_max_exp_by_rarity = {}
+    for r in am_lv_up:
+        rar = safe_int(r.get("Rarity"), 0)
+        lv = safe_int(r.get("Lv"), 0)
+        if rar > 0 and 1 <= lv <= 50:
+            am_max_exp_by_rarity[rar] = am_max_exp_by_rarity.get(rar, 0) + safe_int(r.get("NeedExp"), 0)
+
     for it in items:
         iid = it.get("ItemId", "").strip()
         cat = it.get("ItemCategory", "").strip()
         if not iid:
             continue
-        if cat == "2":  # Equipment
+        if cat == "2":  # Equipment (all rarities cap at Lv 50 at break_limit 5 per EquipmentBreakLimit.csv)
             rarity = safe_int(it.get("Rarity"), 3)
-            max_lv = 50 if rarity >= 4 else 30
+            max_lv = 50
+            max_exp = eq_max_exp_by_rarity.get(rarity, 50000)
             st1 = {"type": 1, "Hp": 500 * rarity, "PhysicalAttack": 60 * rarity, "PhysicalDefence": 40 * rarity, "MagicalAttack": 60 * rarity, "MagicalDefence": 40 * rarity, "Technique": 30 * rarity, "PhysicalAndMagicalAttack": 0}
             stz = {"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0, "PhysicalAndMagicalAttack": 0}
             st3 = dict(stz, type=3)
@@ -536,8 +702,8 @@ def main():
                 "MasterEquipmentId": iid,
                 "MaxLevel": max_lv,
                 "CurrentLevel": max_lv,
-                "MaxExp": 50000,
-                "CurrentExp": 50000,
+                "MaxExp": max_exp,
+                "CurrentExp": max_exp,
                 "MaxBreakLimitCount": 5,
                 "break_limit": 5,
                 "OwnerCharacterCategory": 0,
@@ -555,18 +721,19 @@ def main():
             })
             all_eq_max_status.append({"item_id": iid, "max_status": {k: v for k, v in st1.items() if k != "type"}})
             eq_uid += 1
-        elif cat == "16":  # Amulet
+        elif cat == "16":  # Amulet (all rarities cap at Lv 50 at break_limit 5 per AmuletBreakLimit.csv)
             rarity = safe_int(it.get("Rarity"), 3)
+            am_max_exp = am_max_exp_by_rarity.get(rarity, 50000)
             st1 = {"type": 1, "Hp": 400 * rarity, "PhysicalAttack": 40 * rarity, "PhysicalDefence": 30 * rarity, "MagicalAttack": 40 * rarity, "MagicalDefence": 30 * rarity, "Technique": 20 * rarity}
             st2 = {"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0}
             st3 = dict(st2, type=3)
             amulet_list.append({
                 "id": am_uid,
                 "master_amulet_id": iid,
-                "max_level": 20,
-                "current_level": 20,
-                "max_exp": 4940,
-                "current_exp": 4940,
+                "max_level": 50,
+                "current_level": 50,
+                "max_exp": am_max_exp,
+                "current_exp": am_max_exp,
                 "max_break_limit_count": 5,
                 "break_limit": 5,
                 "owner_character_category": 0,
@@ -686,7 +853,13 @@ def main():
                 "MissionType": mtype,
             })
 
-    # MemoryBook maxed
+    # MemoryBook maxed (true max NodeLv from MemoryBookNodeUpStatus.csv -> Lv 10 across all 144 nodes!)
+    mb_max_lv_by_node = {}
+    for r in mem_node_up:
+        nid = r.get("NodeId", "").strip()
+        nlv = safe_int(r.get("NodeLv"), 0)
+        if nid and nlv > mb_max_lv_by_node.get(nid, 0):
+            mb_max_lv_by_node[nid] = nlv
     mb_pages = []
     for r in mem_pages:
         bid = r.get("BookId", "").strip()
@@ -697,7 +870,7 @@ def main():
     for r in mem_nodes:
         nid = r.get("NodeId", "").strip()
         if nid:
-            mb_nodes.append({"master_node_id": nid, "level": max(1, safe_int(r.get("MaxLevel"), 5))})
+            mb_nodes.append({"master_node_id": nid, "level": max(1, mb_max_lv_by_node.get(nid, 10))})
 
     # MasterRank maxed
     jewel_list = []
@@ -990,8 +1163,9 @@ def main():
             if ft:
                 group_to_first_tables.setdefault(ggid, set()).add(ft)
 
-    # Index 215 captured providing_ratio_item tables by first_table_id
+    # Index & bundle all 92 non-empty captured providing_ratio_item tables for BOTH Android & Windows
     ratios_by_ft = {}
+    ratios_bundle = {}
     ratios_dir = os.path.join(ARCHIVE, "live_api_captures", "gacha_ratios")
     if os.path.isdir(ratios_dir):
         for fn in sorted(os.listdir(ratios_dir)):
@@ -999,7 +1173,23 @@ def main():
                 continue
             try:
                 rd = json.load(open(os.path.join(ratios_dir, fn), "r", encoding="utf-8"))
-                items_r = rd.get("result", {}).get("master_gacha", {}).get("providing_ratio_item", [])
+                mg_r = rd.get("result", {}).get("master_gacha", {})
+                items_r = mg_r.get("providing_ratio_item") or []
+                sel_items_r = mg_r.get("select_pick_providing_ratio_item") or []
+                if items_r or sel_items_r:
+                    ft_key = (items_r[0].get("first_table_id", "") if items_r else "") or (
+                        sel_items_r[0].get("first_table_id", "") if sel_items_r else ""
+                    )
+                    if not ft_key:
+                        ft_key = re.sub(r"^(?:ratio_|select_pick_|select_)", "", fn[:-5])
+                    entry_b = {"items": items_r}
+                    if sel_items_r:
+                        entry_b["select_pick_items"] = sel_items_r
+                    ratios_bundle[ft_key] = entry_b
+                    if ft_key.startswith("First_"):
+                        ratios_bundle.setdefault(ft_key[6:], entry_b)
+                    else:
+                        ratios_bundle.setdefault("First_" + ft_key, entry_b)
                 for it in items_r:
                     ft = it.get("first_table_id", "")
                     fmt = it.get("item_format") or {}
@@ -1015,6 +1205,7 @@ def main():
                         slot[bucket].append(mid)
             except Exception:
                 continue
+    dump_json("gacha_ratios_bundle.json", ratios_bundle)
 
     # Index first_basic_table & select_pick_character_list direct character entries
     fbt_by_ft = {}
@@ -1098,21 +1289,61 @@ def main():
         f"tenmei={len(tenmei_enh_full)}, gacha_pools={len(gacha_pools)} (ratio_tables={len(ratios_by_ft)})"
     )
 
-    # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation)
+    # Build BoardGame_2026_10 24-space catalog from BoardGameDetailData.csv & BoardGameEventData.csv
+    bg_event_by_id = {safe_int(r.get("InvokedEventId"), 0): r for r in bg_event_csv if safe_int(r.get("InvokedEventId"), 0) > 0}
+    bg_2026_10_spaces = []
+    for r in bg_detail_csv:
+        if r.get("BoardGameId", "").strip() != "BoardGame_2026_10":
+            continue
+        eid = safe_int(r.get("InvokedEventId"), 0)
+        ev = bg_event_by_id.get(eid, {})
+        bg_2026_10_spaces.append({
+            "index": safe_int(r.get("Index"), 0),
+            "block_id": r.get("BlockId", "").strip(),
+            "event_id": eid,
+            "event_type": safe_int(ev.get("InvokedEventType"), 0),
+            "item_id": ev.get("DisplayItemId", "").strip(),
+            "unique_value": ev.get("UniqueValue", "").strip(),
+        })
+    bg_2026_10_spaces.sort(key=lambda x: x["index"])
+
+    # Build first_table_id -> gacha_group_id map (incl. JP 4.5-4.23 NPicks)
+    first_table_to_group = {}
+    for gid, ft in base_ft_by_gid.items():
+        ggid = gacha_id_to_group.get(gid, "")
+        if ft and ggid:
+            first_table_to_group[ft] = ggid
+            if ft.startswith("First_"):
+                first_table_to_group.setdefault(ft[6:], ggid)
+    for _bnum, ggid, *_rest in JP_45_TO_51_OFFICIAL_GACHAS:
+        ft = f"First_{ggid}_01"
+        first_table_to_group[ft] = ggid
+        first_table_to_group[f"{ggid}_01"] = ggid
+
+    # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation, board game)
     catalog = {
         "main_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": main_init[cid]} for cid in all_main_ids},
         "support_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": supp_init[cid]} for cid in all_supp_ids},
         "global_pools": {"ssr": global_ssr, "sr": global_sr, "r": global_r},
         "gacha_pools": gacha_pools,
         "gacha_id_to_group": gacha_id_to_group,
+        "first_table_to_group": first_table_to_group,
         "quests": quest_catalog,
         "char_stories": {cid: [s["StoryID"] for s in stories if s.get("CharacterID") == cid] for cid in (all_main_ids + all_supp_ids)},
+        "board_game_2026_10": bg_2026_10_spaces,
+        "equip_max_exp": {str(k): v for k, v in eq_max_exp_by_rarity.items()},
+        "amulet_max_exp": {str(k): v for k, v in am_max_exp_by_rarity.items()},
     }
     dump_json("game_catalog.json", catalog)
 
-    # Build trilingual /v1/master/load_master_data JSONs (933 gacha groups + 48k rewards, 9999 dates!)
+    jp_news_descs = load_official_jp_news_descriptions(char_names_jp)
+
+    # Build trilingual /v1/master/load_master_data JSONs (all active gachas extended to 9999 + JP 4.5-4.23 NPicks)
     for lang, src in [("ja", TW_MASTER_LOAD), ("zh-TW", TW_MASTER_LOAD), ("en", EN_MASTER_LOAD)]:
-        ml = build_master_load_for_lang(src, lang, all_main_ids, all_supp_ids, char_names_jp)
+        ml = build_master_load_for_lang(
+            src, lang, all_main_ids, all_supp_ids, char_names_jp,
+            jp_news_descs, gacha_pools, ratios_bundle,
+        )
         dump_json(f"master_load_{lang.lower().replace('-', '_')}.json", ml)
 
     # Build trilingual announcements

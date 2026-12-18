@@ -266,9 +266,10 @@ def verify_live_http_api():
         st, _, raw = http_req(f"{base}/v1/master/load_master_data")
         assert st == 200
         md = json.loads(raw)["result"]["master_gacha"]
-        assert len(md["gacha_group"]) >= 993
+        assert len(md["gacha_group"]) >= 980
         gids_all = {g["gacha_group_id"] for g in md["gacha_group"]}
         assert "Offline_AllStars_510" not in gids_all, "Invented Offline_AllStars_510 must not exist"
+        assert "Sp10001" not in gids_all, "Assetless Sp10001 must be filtered"
         g0 = md["gacha_group"][0]
         assert g0["gacha_group_id"] == "NPick00297", f"Expected latest official JP 4.23 gacha NPick00297, got {g0['gacha_group_id']}"
         assert g0["banner_resource_id"] == "gch_NPick00298"
@@ -461,7 +462,7 @@ def verify_no_secrets():
     ]
     checked = 0
     for root, dirs, files in os.walk(REPO):
-        dirs[:] = [d for d in dirs if d not in (".git", "out", "generated", "__pycache__")]
+        dirs[:] = [d for d in dirs if d not in (".git", "out", "generated", "assets_rescued", "__pycache__")]
         for fn in files:
             p = Path(root) / fn
             if p.suffix.lower() in (".so", ".dll", ".exe", ".apk", ".png", ".jpg", ".zip", ".gz", ".unity3d"):
