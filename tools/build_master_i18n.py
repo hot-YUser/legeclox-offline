@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""
+Build trilingual 5.1.0 Master Data ZIP archives (master_ja.zip, master_zh_tw.zip, master_en.zip)
+for Legend Clover X v6.0.0 Offline Edition.
+
+Strategy:
+  - Base schema & rows: JP 5.1.0 (410 CSVs, all 883 characters, 126 events, 498 main quests,
+    1,295 character stories, 1,465 engages, 21 oracle liberators, 13 abyssal mazes).
+  - Localization merge (zh-TW / en):
+      For every table that has official TW/EN translations, merge ONLY verified text columns
+      by exact primary/composite key. Rows introduced in JP 5.1.0's 9-month lead automatically
+      fall back to original Japanese text.
+      For Skill/SkillList*.csv, merge ONLY text setting types (Name/Explanation) so zero
+      gameplay formula parameters are ever altered.
+  - Infinite offline availability:
+      Extend active schedule/event/shop/mission/item End dates to 9999-12-30 23:59:59
+      (preserving original '-' vs '/' format and leaving deliberately disabled End < Start
+      sentinel rows untouched).
+  - Encryption:
+      Standard ZipCrypto with official MasterDataExtractor password: ajR%Lv3x-_6W$c@E
+      Verified round-trip via Python zipfile decryption.
+"""
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import struct
+import zipfile
+import zlib
+
+ARCHIVE_ROOT = "$LEGECLO_ARCHIVE_DIR/server_data"
+JP_ZIP = os.path.join(ARCHIVE_ROOT, "jp/master_jp_bc7b8e3c-061c-4342-9c53-29eface791f0.zip")
+TW_ZIP = os.path.join(ARCHIVE_ROOT, "master/apk1_cf_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
+EN_ZIP = os.path.join(ARCHIVE_ROOT, "en/master_en_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
+
+OUT_DIR = "$LEGECLO_OFFLINE_DIR/generated/master"
+PW = b"ajR%Lv3x-_6W$c@E"
+
+# Deterministic offline GUIDs per language (version-bumped on content change)
+LANG_GUIDS = {
+    "ja": "60000000-0000-4000-8000-000000000001",
+    "zh-TW": "60000000-0000-4000-8000-000000000002",
+    "en": "60000000-0000-4000-8000-000000000003",
+}
+
+# Explicit, verified table localization rules:
+#   table_rel_path -> (key_columns_tuple, text_columns_tuple)
+# Tables NOT listed here are pure numeric/logic/ID tables and remain 100% JP 5.1.0 untouched.
+TABLE_RULES = {
+    "AbyssalMaze/AbyssalMaze.csv": (("AbyssalMazeId",), ("RewardObtainmentText",)),
+    "AbyssalMaze/BuffEffectCategory.csv": (("BuffEffectCategoryGroupId",), ("BuffEffectCategoryText",)),
+    "AbyssalMaze/TenmeiBuff.csv": (("SeasonId",), ("DisplayText",)),
+    "BattleCommon/Terrain.csv": (("Id",), ("Name",)),
+    "BattleCondition/DefaultCondition.csv": (("BattleConditionID", "Index"), ("Explanation",)),
+    "BattleCondition/LoseCondition.csv": (("BattleID", "Index"), ("Explanation",)),
+    "BattleCondition/TrialCondition.csv": (("BattleID", "Index"), ("Explanation",)),
+    "BattleCondition/WinCondition.csv": (("BattleID", "Index"), ("Explanation",)),
+    "BoardGame/BoardGameCampaign.csv": (("CampaignId",), ("Description",)),
+    "BoardGame/BoardGameEventData.csv": (("InvokedEventId",), ("Name", "Text")),
+    "Character/Character.csv": (("CharacterID",), ("CharacterName", "Explanation")),
+    "Character/CharacterProfileText.csv": (("CharacterID", "Index"), ("ProfileText",)),
+    "Character/CharacterVoice.csv": (("CharacterID", "CueName"), ("VoiceName", "VoiceText", "VoiceText2")),
+    "Chat/PublicChatRoom.csv": (("Id",), ("Title",)),
+    "ClassUp/ClassUpLevelParameter.csv": (("CostID",), ("ClassName", "EffectDescription")),
+    "Engage/EngageSkill.csv": (("CharacterID", "BeforeSkillGroupID", "AfterSkillGroupID"), ("EffectDescription",)),
+    "EquipmentEnchant/AmuletSkillValue.csv": (("Grade", "SkillGroupId"), ("EffectDescription",)),
+    "EquipmentEnchant/AmuletStatusValue.csv": (("Grade", "StatusType"), ("EffectDescription",)),
+    "EquipmentEnchant/DoubleEnchantEffect.csv": (("EnchantID",), ("SynergyTwoDescription",)),
+    "EquipmentEnchant/Enchant.csv": (("EnchantID",), ("Name",)),
+    "Event/Event.csv": (("EventId",), ("EventName",)),
+    "Event/ReEventGroup.csv": (("EventId",), ("ReleaseDateText", "Summary", "ReleaseGroupDateText")),
+    "ForceType/ForceType.csv": (("ForceType",), ("Name", "Description")),
+    "ForceType/SupportType.csv": (("SupportType",), ("Name", "Description")),
+    "ForceType/TenmeiType.csv": (("TenmeiType",), ("Name", "Description")),
+    "GroundRule/DownloadTips.csv": (("__ROW_INDEX__",), ("Title", "Message")),
+    "GroundRule/GroundRule.csv": (("RuleName",), ("Value",)),
+    "GroundRule/TextRule.csv": (("RuleName",), ("RuleText",)),
+    "Guild/GuildRoll.csv": (("RollId",), ("RollName",)),
+    "Guild/GuildSymbolCharacter.csv": (("ForceType",), ("Name",)),
+    "Item/HowToGetByItem.csv": (("ItemId",), ("HowToGet",)),
+    "Item/HowToGetByItemMiddleType.csv": (("ItemMiddleType",), ("HowToGet",)),
+    "Item/ItemList.csv": (("ItemId",), ("Name", "Description")),
+    "Item/PlayerIconFrameList.csv": (("ItemId",), ("ConditionDescription",)),
+    "LoginBonus/LoginBonusList.csv": (("LoginBonusGroupId",), ("Title",)),
+    "MasterRank/MasterRankCost.csv": (("CostId",), ("Name",)),
+    "MasterRank/MasterRankIndex.csv": (("MasterRankId",), ("IndexName",)),
+    "MemoryBook/MemoryBook.csv": (("BookId",), ("BookName", "BookLevelName")),
+    "MemoryBook/MemoryBookNode.csv": (("NodeId",), ("NodeName",)),
+    "MemoryBook/MemoryBookPage.csv": (("BookId", "PageType"), ("PageName",)),
+    "Mission/BeginnerMissionContent.csv": (("MissionId",), ("MissionDescription",)),
+    "Mission/LimitedMission.csv": (("MissionGroupId",), ("MissionGroupName", "VoiceText")),
+    "Mission/LimitedMissionContent.csv": (("MissionId",), ("MissionDescription",)),
+    "Mission/NormalMissionContent.csv": (("MissionId",), ("MissionDescription",)),
+    "OracleLiberator/OracleAdmission.csv": (("OracleAdmissionID",), ("OracleAdmissionText",)),
+    "OracleLiberator/OracleBattleEffect.csv": (("OracleBattleEffectID",), ("OracleBattleEffectText",)),
+    "OracleLiberator/OracleEffectGroup.csv": (("OracleEffectID",), ("OracleText",)),
+    "Quest/Album.csv": (("QuestId",), ("Title", "Summary")),
+    "Quest/ClassChallengeQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/EventQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/GuildQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/InvasionQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/MainQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/MainQuestPhaseShiftSet.csv": (("QuestId",), ("Title",)),
+    "Quest/MasterQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/OracleLiberatorQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/OtherWorldCorridor.csv": (("QuestId",), ("Name", "PeriodText", "BannerText")),
+    "Quest/QuestCharacterQuest.csv": (("QuestGroupId",), ("Name",)),
+    "Quest/QuestGroup.csv": (("QuestGroupId",), ("Name",)),
+    "Quest/QuestGroupSet.csv": (("QuestType", "QuestGroupSetId"), ("QuestGroupSetChapterName", "QuestGroupSetName")),
+    "Quest/RecollectionTower.csv": (("QuestId",), ("Name",)),
+    "Quest/SpQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/StarForceQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/SubQuest.csv": (("QuestId",), ("Name",)),
+    "Quest/SubQuestGroupRelease.csv": (("QuestGroupId",), ("ReleaseConditionText",)),
+    "Quest/TowerQuest.csv": (("QuestId",), ("Name",)),
+    "QuestCampaign/QuestCampaign.csv": (("QuestCampaignId",), ("Name", "Description")),
+    "Ranking/RankingSetting.csv": (("rankingId",), ("name", "description")),
+    "ReceiveFragmentCampaign/ReceiveFragmentCampaign.csv": (("FragmentCampaignId",), ("Name", "Description")),
+    "ReleaseContentsSetting/ReleaseContentsSetting.csv": (("No", "PartId"), ("ContentName",)),
+    "ReleaseTagCondition/EngageCondition.csv": (("EngageCondition", "ReleaseType", "ReleaseTag"), ("ReleaseConditionText",)),
+    "ReleaseTagCondition/FavoriteCondition.csv": (("FavoriteCondition", "DefaultUnitType", "Rarity", "Lv"), ("ReleaseConditionText",)),
+    "ReleaseTagCondition/LvUpCondition.csv": (("LvUpCondition", "Lv", "ReleaseType", "ReleaseTag"), ("ReleaseConditionText",)),
+    "Shop/ServiceTable.csv": (("ServiceId",), ("Name", "Description")),
+    "ShopStone/ShopProductList.csv": (("GoodsId",), ("GoodsName", "GoodsDescription")),
+    "ShopStone/StoneServiceTable.csv": (("ServiceId",), ("Name", "Description")),
+    "StarForce/StarForce.csv": (("StarForceId",), ("BossName", "FlavorText")),
+    "Story/StoryList.csv": (("StoryId",), ("StoryName",)),
+    "TrainingBoard/AdditionalLinkNode.csv": (("NodeType",), ("Explanation", "ExceptionNodeName", "ExceptionExplanation")),
+    "TrainingBoard/NodeType.csv": (("NodeType", "DefaultCharacterType"), ("NodeName",)),
+    "Tutorial/TutorialCommand.csv": (("TutorialID", "TutorialCommandType", "AdventureId", "SubTutorialType"), ("Text",)),
+}
+
+SKILL_LIST_TABLES = {
+    "Skill/SkillListAbyssalMazeQuest.csv",
+    "Skill/SkillListActive.csv",
+    "Skill/SkillListEquipment.csv",
+    "Skill/SkillListEventBonus.csv",
+    "Skill/SkillListMaster.csv",
+    "Skill/SkillListOracleLiberator.csv",
+    "Skill/SkillListPassive.csv",
+    "Skill/SkillListQuest.csv",
+    "Skill/SkillListSupportAbility.csv",
+    "Skill/SkillListSupportEquipment.csv",
+    "Skill/SkillListSupportPassive.csv",
+    "Skill/SkillListSymbolSkillEnhance.csv",
+    "Skill/SkillListSynergy.csv",
+    "Skill/SkillListTalent.csv",
+    "Skill/SkillListTerrain.csv",
+    "Skill/SkillListTrainingBoardSupportAbility.csv",
+}
+
+# GroundRule numeric keys that must NEVER be overwritten by localized values
+GROUND_RULE_KEEP_JP = {
+    "MaxRank", "MaxPlayerLevel", "MaxStamina", "StaminaRecoverSeconds",
+    "MaxCharacterLevel", "MaxEquipmentLevel", "MaxFriendCount",
+}
+
+DATE_RE = re.compile(r"^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?:([ T])(\d{1,2}):(\d{2})(?::(\d{2}))?)?$")
+
+
+def parse_ymd(s):
+    m = DATE_RE.match(s.strip())
+    if not m:
+        return None
+    y, sep, mo, d, sp, hh, mm, ss = m.groups()
+    return (int(y), int(mo), int(d), int(hh or 0), int(mm or 0), int(ss or 0), sep, sp is not None, ss is not None)
+
+
+def make_9999_like(orig):
+    info = parse_ymd(orig)
+    if not info:
+        return orig
+    _, _, _, _, _, _, sep, has_time, has_sec = info
+    base = f"9999{sep}12{sep}30"
+    if not has_time:
+        return base
+    return f"{base} 23:59:59" if has_sec else f"{base} 23:59"
+
+
+def is_end_date_col(col):
+    cl = col.lower()
+    if cl in ("end", "enddate", "enddatetime", "endat", "end_at", "questgroupend", "limitreceivedatetime", "rewarddatetime"):
+        return True
+    if ("end" in cl or "limit" in cl) and ("date" in cl or "time" in cl or cl.endswith("end") or cl.endswith("_at")):
+        return True
+    return False
+
+
+def is_start_date_col(col):
+    cl = col.lower()
+    return cl in ("start", "startdate", "startdatetime", "startat", "start_at", "questgroupstart", "begin_at", "starttime")
+
+
+# Clean official overlapping QuestCampaign rows (modern UI_Campaign_Plate_* with official JP/TW/EN text)
+OFFICIAL_ACTIVE_QUEST_CAMPAIGN_IDS = ("417", "418", "419")
+OFFICIAL_ACTIVE_FRAGMENT_CAMPAIGN_ID = "15"
+
+
+def curate_fragment_campaigns(rows):
+    """Extend ONLY the official overlapping fragment campaign row to 9999 without modifying official text."""
+    if len(rows) < 3:
+        return 0
+    hdr = rows[1]
+    if "End" not in hdr or "FragmentCampaignId" not in hdr:
+        return 0
+    c_id = hdr.index("FragmentCampaignId")
+    c_end = hdr.index("End")
+    best_idx = -1
+    for idx in range(2, len(rows)):
+        r = rows[idx]
+        if c_id < len(r) and r[c_id].strip() == OFFICIAL_ACTIVE_FRAGMENT_CAMPAIGN_ID:
+            best_idx = idx
+            break
+    if best_idx < 0:
+        best_idx = len(rows) - 1
+    r = rows[best_idx]
+    if c_end < len(r):
+        r[c_end] = make_9999_like(r[c_end]) if r[c_end].strip() else "9999-12-30 23:59:59"
+        return 1
+    return 0
+
+
+def curate_quest_campaigns(rows):
+    """Extend ONLY the 3 official overlapping umbrella campaigns (417/418/419) to 9999 without altering text."""
+    if len(rows) < 3:
+        return 0
+    hdr = rows[1]
+    if "End" not in hdr or "QuestCampaignId" not in hdr:
+        return 0
+    c_id = hdr.index("QuestCampaignId")
+    c_end = hdr.index("End")
+    changed = 0
+    for idx in range(2, len(rows)):
+        r = rows[idx]
+        if c_id < len(r) and r[c_id].strip() in OFFICIAL_ACTIVE_QUEST_CAMPAIGN_IDS:
+            if c_end < len(r):
+                r[c_end] = make_9999_like(r[c_end]) if r[c_end].strip() else "9999-12-30 23:59:59"
+                changed += 1
+    return changed
+
+
+def extend_dates_in_rows(rows):
+    """Extend active End dates to 9999-12-30 while preserving deliberately disabled End < Start rows."""
+    if len(rows) < 3:
+        return 0
+    hdr = rows[1]
+    end_cols = [i for i, c in enumerate(hdr) if is_end_date_col(c)]
+    if not end_cols:
+        return 0
+    start_cols = [i for i, c in enumerate(hdr) if is_start_date_col(c)]
+    changed = 0
+    for r in rows[2:]:
+        # Find corresponding start timestamp on this row if present
+        start_ymd = None
+        for si in start_cols:
+            if si < len(r) and r[si].strip():
+                p = parse_ymd(r[si])
+                if p:
+                    start_ymd = p[:6]
+                    break
+        for ei in end_cols:
+            if ei >= len(r) or not r[ei].strip():
+                continue
+            ep = parse_ymd(r[ei])
+            if not ep:
+                continue
+            # Keep disabled sentinel rows (End < Start) disabled
+            if start_ymd and ep[:6] < start_ymd:
+                continue
+            if ep[0] < 9999:
+                r[ei] = make_9999_like(r[ei])
+                changed += 1
+    return changed
+
+
+# --- Pure-Python standard ZipCrypto writer ---
+_CRC32_TABLE = []
+for _i in range(256):
+    _c = _i
+    for _ in range(8):
+        _c = (_c >> 1) ^ 0xEDB88320 if (_c & 1) else (_c >> 1)
+    _CRC32_TABLE.append(_c)
+
+
+def _zipcrypto_encrypt(data: bytes, password: bytes, crc32_val: int) -> bytes:
+    k0, k1, k2 = 0x12345678, 0x23456789, 0x34567890
+    tbl = _CRC32_TABLE
+
+    def upd(b):
+        nonlocal k0, k1, k2
+        k0 = tbl[(k0 ^ b) & 0xFF] ^ (k0 >> 8)
+        k1 = ((k1 + (k0 & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+        k2 = tbl[(k2 ^ (k1 >> 24)) & 0xFF] ^ (k2 >> 8)
+
+    for b in password:
+        upd(b)
+
+    # Deterministic 12-byte encryption header ending with high byte of CRC32
+    hdr = bytearray(b"LegecloV600")
+    hdr.append((crc32_val >> 24) & 0xFF)
+
+    out = bytearray(12 + len(data))
+    idx = 0
+    for src in (hdr, data):
+        for b in src:
+            t = (k2 | 2) & 0xFFFF
+            kb = ((t * (t ^ 1)) >> 8) & 0xFF
+            out[idx] = b ^ kb
+            idx += 1
+            upd(b)
+    return bytes(out)
+
+
+def write_encrypted_zip(out_path: str, entries: list[tuple[str, bytes]], password: bytes):
+    """Write standard DEFLATE + ZipCrypto ZIP archive readable by SharpZipLib and Python zipfile."""
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    central = bytearray()
+    offset = 0
+    with open(out_path, "wb") as f:
+        for name, raw in entries:
+            name_b = name.encode("utf-8")
+            crc = zlib.crc32(raw) & 0xFFFFFFFF
+            co = zlib.compressobj(6, zlib.DEFLATED, -15)
+            comp = co.compress(raw) + co.flush()
+            enc = _zipcrypto_encrypt(comp, password, crc)
+            # flags = 0x0001 (encrypted) | 0x0800 (UTF-8 filename)
+            flags = 0x0801
+            # Local file header
+            lfh = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50, 20, flags, 8, 0, 0x5921, crc, len(enc), len(raw), len(name_b), 0
+            )
+            f.write(lfh)
+            f.write(name_b)
+            f.write(enc)
+            # Central directory header
+            cdh = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50, 20, 20, flags, 8, 0, 0x5921, crc, len(enc), len(raw),
+                len(name_b), 0, 0, 0, 0, 0, offset
+            )
+            central.extend(cdh)
+            central.extend(name_b)
+            offset += len(lfh) + len(name_b) + len(enc)
+        cd_off = offset
+        f.write(central)
+        eocd = struct.pack(
+            "<IHHHHIIH",
+            0x06054B50, 0, 0, len(entries), len(entries), len(central), cd_off, 0
+        )
+        f.write(eocd)
+
+
+def read_csv_bytes(raw: bytes):
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8-sig", errors="replace")
+    rows = list(csv.reader(io.StringIO(text)))
+    return has_bom, rows
+
+
+def dump_csv_bytes(has_bom: bool, rows: list[list[str]]) -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    w.writerows(rows)
+    b = buf.getvalue().encode("utf-8")
+    return (b"\xef\xbb\xbf" + b) if has_bom else b
+
+
+def merge_table(rel, jp_rows, loc_rows):
+    """Merge localized text columns from loc_rows into jp_rows (in-place). Returns cells replaced."""
+    if len(jp_rows) < 3 or len(loc_rows) < 3:
+        return 0
+    h_jp = jp_rows[1]
+    h_loc = loc_rows[1]
+    replaced = 0
+
+    if rel in SKILL_LIST_TABLES:
+        # Key by (SkillGroupId, SkillEffectGroupingId, SkillEffectIndex, SkillSettingType)
+        # ONLY replace text in rows where SkillSettingType in ("2", "4") (Name / Explanation)
+        key_cols = ["SkillGroupId", "SkillEffectGroupingId", "SkillEffectIndex", "SkillSettingType"]
+        if not all(c in h_jp and c in h_loc for c in key_cols):
+            return 0
+        val_cols = [c for c in h_jp if c.endswith("SettingValue") and c in h_loc]
+        k_jp = [h_jp.index(c) for c in key_cols]
+        k_loc = [h_loc.index(c) for c in key_cols]
+        v_jp = [h_jp.index(c) for c in val_cols]
+        v_loc = [h_loc.index(c) for c in val_cols]
+
+        loc_map = {}
+        for r in loc_rows[2:]:
+            if max(k_loc) >= len(r):
+                continue
+            st = r[k_loc[3]].strip()
+            if st not in ("2", "4"):
+                continue
+            key = tuple(r[i] for i in k_loc)
+            loc_map[key] = [r[i] if i < len(r) else "" for i in v_loc]
+
+        for r in jp_rows[2:]:
+            if max(k_jp) >= len(r):
+                continue
+            if r[k_jp[3]].strip() not in ("2", "4"):
+                continue
+            key = tuple(r[i] for i in k_jp)
+            lv = loc_map.get(key)
+            if not lv:
+                continue
+            for idx_j, val in zip(v_jp, lv):
+                if idx_j < len(r) and val and r[idx_j]:
+                    # Never overwrite pure numeric value with non-numeric or vice versa
+                    if re.match(r"^-?\d+(?:\.\d+)?$", r[idx_j].strip()):
+                        continue
+                    r[idx_j] = val
+                    replaced += 1
+        return replaced
+
+    if rel == "Skill/RandomSkillEffectSet.csv":
+        # Localize ONLY display text rows (SkillSettingType == "20") across First..FifthSettingValue
+        key_cols = ["SetId", "Index", "SkillSettingType"]
+        val_cols = [
+            "FirstSettingValue", "SecondSettingValue", "ThirdSettingValue",
+            "FourthSettingValue", "FifthSettingValue",
+        ]
+        if not all(c in h_jp and c in h_loc for c in key_cols):
+            return 0
+        val_cols = [c for c in val_cols if c in h_jp and c in h_loc]
+        k_jp = [h_jp.index(c) for c in key_cols]
+        k_loc = [h_loc.index(c) for c in key_cols]
+        v_jp = [h_jp.index(c) for c in val_cols]
+        v_loc = [h_loc.index(c) for c in val_cols]
+
+        loc_map = {}
+        for r in loc_rows[2:]:
+            if max(k_loc) >= len(r) or r[k_loc[2]].strip() != "20":
+                continue
+            key = tuple(r[i] for i in k_loc)
+            loc_map[key] = [r[i] if i < len(r) else "" for i in v_loc]
+
+        for r in jp_rows[2:]:
+            if max(k_jp) >= len(r) or r[k_jp[2]].strip() != "20":
+                continue
+            lv = loc_map.get(tuple(r[i] for i in k_jp))
+            if not lv:
+                continue
+            for idx_j, val in zip(v_jp, lv):
+                if idx_j < len(r) and val and r[idx_j]:
+                    if re.match(r"^-?\d+(?:\.\d+)?$", r[idx_j].strip()):
+                        continue
+                    r[idx_j] = val
+                    replaced += 1
+        return replaced
+
+    if rel not in TABLE_RULES:
+        return 0
+
+    key_cols, txt_cols = TABLE_RULES[rel]
+    # Special case: DownloadTips aligned by row index
+    if key_cols == ("__ROW_INDEX__",):
+        t_pairs = [(h_jp.index(c), h_loc.index(c)) for c in txt_cols if c in h_jp and c in h_loc]
+        for ri in range(2, min(len(jp_rows), len(loc_rows))):
+            for cj, cl in t_pairs:
+                if cj < len(jp_rows[ri]) and cl < len(loc_rows[ri]) and loc_rows[ri][cl]:
+                    jp_rows[ri][cj] = loc_rows[ri][cl]
+                    replaced += 1
+        return replaced
+
+    if not all(c in h_jp and c in h_loc for c in key_cols):
+        return 0
+    t_pairs = [(h_jp.index(c), h_loc.index(c), c) for c in txt_cols if c in h_jp and c in h_loc]
+    if not t_pairs:
+        return 0
+
+    k_jp = [h_jp.index(c) for c in key_cols]
+    k_loc = [h_loc.index(c) for c in key_cols]
+
+    loc_map = {}
+    for r in loc_rows[2:]:
+        if max(k_loc) >= len(r):
+            continue
+        key = tuple(r[i] for i in k_loc)
+        loc_map[key] = r
+
+    for r in jp_rows[2:]:
+        if max(k_jp) >= len(r):
+            continue
+        key = tuple(r[i] for i in k_jp)
+        if rel == "GroundRule/GroundRule.csv":
+            # Only localize non-numeric text rules in GroundRule
+            if key[0] in GROUND_RULE_KEEP_JP:
+                continue
+            if len(r) > t_pairs[0][0] and re.match(r"^-?\d+(?:\.\d+)?$", r[t_pairs[0][0]].strip()):
+                continue
+        lr = loc_map.get(key)
+        if not lr:
+            continue
+        for cj, cl, cname in t_pairs:
+            if cj < len(r) and cl < len(lr) and lr[cl]:
+                r[cj] = lr[cl]
+                replaced += 1
+    return replaced
+
+
+def main():
+    os.makedirs(OUT_DIR, exist_ok=True)
+    z_jp = zipfile.ZipFile(JP_ZIP)
+    z_tw = zipfile.ZipFile(TW_ZIP)
+    z_en = zipfile.ZipFile(EN_ZIP)
+
+    jp_names = [n for n in z_jp.namelist() if not n.endswith("/")]
+    print(f"Loaded JP 5.1.0 master: {len(jp_names)} entries")
+
+    # Pre-parse TW and EN localized tables
+    loc_cache = {"zh-TW": {}, "en": {}}
+    needed_loc = set(TABLE_RULES.keys()) | SKILL_LIST_TABLES | {"Skill/RandomSkillEffectSet.csv"}
+    for lang, zf in [("zh-TW", z_tw), ("en", z_en)]:
+        zset = set(zf.namelist())
+        for rel in needed_loc:
+            if rel in zset:
+                _, rows = read_csv_bytes(zf.read(rel, pwd=PW))
+                loc_cache[lang][rel] = rows
+
+    meta = {"version": "5.1.0", "languages": {}}
+
+    for lang in ("ja", "zh-TW", "en"):
+        entries = []
+        total_dates_ext = 0
+        total_cells_loc = 0
+        tables_loc = 0
+
+        for name in jp_names:
+            raw = z_jp.read(name, pwd=PW)
+            if name.endswith(".csv"):
+                has_bom, rows = read_csv_bytes(raw)
+                # 1. Merge localized text (if zh-TW or en)
+                if lang != "ja" and name in loc_cache[lang]:
+                    nrep = merge_table(name, rows, loc_cache[lang][name])
+                    if nrep > 0:
+                        total_cells_loc += nrep
+                        tables_loc += 1
+                # 2. Extend active End dates to 9999-12-30 (curate campaign strips & preserve retired QuestDailyReward rows)
+                if name == "QuestCampaign/QuestCampaign.csv":
+                    total_dates_ext += curate_quest_campaigns(rows)
+                elif name == "ReceiveFragmentCampaign/ReceiveFragmentCampaign.csv":
+                    total_dates_ext += curate_fragment_campaigns(rows)
+                elif name == "BoardGame/BoardGameCampaign.csv":
+                    pass  # Keep historical cam_content_005 rows expired; board game is unlocked offline without overlapping strip banners
+                elif name == "Quest/QuestDailyReward.csv":
+                    pass  # Keep historical retired COOP_001 & old 2022 SP rows retired; current active rows have empty EndAt
+                else:
+                    total_dates_ext += extend_dates_in_rows(rows)
+                raw = dump_csv_bytes(has_bom, rows)
+            entries.append((name, raw))
+
+        guid = LANG_GUIDS[lang]
+        out_zip = os.path.join(OUT_DIR, f"master_{lang.lower().replace('-', '_')}.zip")
+        write_encrypted_zip(out_zip, entries, PW)
+
+        # Round-trip decrypt verification via stdlib zipfile
+        with zipfile.ZipFile(out_zip, "r") as vz:
+            assert len(vz.namelist()) == len(entries), "entry count mismatch"
+            sample_chk = vz.read("Version/Versions.csv", pwd=PW).decode("utf-8-sig")
+            assert "5.1.0" in sample_chk, "Versions.csv missing 5.1.0"
+            ch_chk = vz.read("Character/Character.csv", pwd=PW).decode("utf-8-sig")
+            assert len(ch_chk.splitlines()) > 800, "Character.csv row loss"
+
+        raw_zip = open(out_zip, "rb").read()
+        md5 = hashlib.md5(raw_zip).hexdigest()
+        meta["languages"][lang] = {
+            "guid": guid,
+            "zip_file": os.path.basename(out_zip),
+            "size": len(raw_zip),
+            "md5": md5,
+            "entries": len(entries),
+            "tables_localized": tables_loc,
+            "cells_localized": total_cells_loc,
+            "dates_extended_9999": total_dates_ext,
+        }
+        print(
+            f"  [{lang:5s}] {os.path.basename(out_zip)}: {len(raw_zip):,} B, md5={md5[:12]}, "
+            f"tables_loc={tables_loc}, cells_loc={total_cells_loc:,}, dates_9999={total_dates_ext:,}"
+        )
+
+    meta_path = os.path.join(OUT_DIR, "master_meta.json")
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    print(f"Saved {meta_path}")
+
+
+if __name__ == "__main__":
+    main()

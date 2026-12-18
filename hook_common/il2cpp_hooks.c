@@ -1,0 +1,889 @@
+#include "hook_platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+HookConfig g_hcfg = {
+    18590,
+    "ja",
+    1,
+    "winr",
+    "",
+    "",
+    "",
+    ""
+};
+
+// ---- 1. Shared IL2CPP Reflection Bindings ----
+static fn_domain_get p_domain_get = NULL;
+static fn_domain_get_assemblies p_domain_get_assemblies = NULL;
+static fn_assembly_get_image p_assembly_get_image = NULL;
+static fn_image_get_name p_image_get_name = NULL;
+fn_class_from_name p_class_from_name = NULL;
+fn_class_get_method_from_name p_class_get_method_from_name = NULL;
+fn_class_get_field_from_name p_class_get_field_from_name = NULL;
+fn_field_get_offset p_field_get_offset = NULL;
+fn_string_new p_string_new = NULL;
+fn_object_get_class p_object_get_class = NULL;
+fn_runtime_invoke p_runtime_invoke = NULL;
+fn_comp_get_go p_comp_get_go = NULL;
+fn_go_set_active p_go_set_active = NULL;
+
+typedef struct {
+    void* klass;
+    void* monitor;
+    int32_t length;
+    uint16_t chars[1];
+} Il2CppStringObj;
+
+static int il2cpp_str_to_utf8_impl(void* obj, char* out, size_t out_sz, int norm_slash, int strip_cr) {
+    if (!obj || out_sz == 0) { if (out_sz) out[0] = '\0'; return 0; }
+    Il2CppStringObj* s = (Il2CppStringObj*)obj;
+    int32_t n = s->length;
+    if (n <= 0) { out[0] = '\0'; return 0; }
+    size_t j = 0;
+    for (int32_t i = 0; i < n && j + 4 < out_sz; i++) {
+        uint16_t ch = s->chars[i];
+        if (norm_slash && ch == '\\') ch = '/';
+        if (strip_cr && ch == '\r') continue;
+        if (ch < 0x80) {
+            out[j++] = (char)ch;
+        } else if (ch < 0x800) {
+            out[j++] = (char)(0xC0 | (ch >> 6));
+            out[j++] = (char)(0x80 | (ch & 0x3F));
+        } else {
+            out[j++] = (char)(0xE0 | (ch >> 12));
+            out[j++] = (char)(0x80 | ((ch >> 6) & 0x3F));
+            out[j++] = (char)(0x80 | (ch & 0x3F));
+        }
+    }
+    out[j] = '\0';
+    return (int)j;
+}
+
+static int il2cpp_str_to_utf8(void* obj, char* out, size_t out_sz) {
+    return il2cpp_str_to_utf8_impl(obj, out, out_sz, 1, 0);
+}
+
+static int is_il2cpp_str_empty(void* obj) {
+    if (!obj) return 1;
+    int32_t len = *(int32_t*)((uint8_t*)obj + 16);
+    return len <= 0;
+}
+
+static int str_contains_ci(const char* hay, const char* needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return 1;
+    for (; *hay; hay++) {
+        if (STRNCASECMP(hay, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int ends_with_ci(const char* s, const char* suf) {
+    size_t sl = strlen(s), fl = strlen(suf);
+    if (sl < fl) return 0;
+    return STRCASECMP(s + sl - fl, suf) == 0;
+}
+
+static int is_safe_overlay_rel(const char* r) {
+    if (strncmp(r, "font/", 5) == 0) return 0;
+    return ends_with_ci(r, ".spriteatlas") || ends_with_ci(r, ".png")
+        || ends_with_ci(r, ".jpg") || ends_with_ci(r, ".jpeg")
+        || ends_with_ci(r, ".bytes") || ends_with_ci(r, ".mat")
+        || ends_with_ci(r, ".prefab") || ends_with_ci(r, ".controller")
+        || ends_with_ci(r, ".asset");
+}
+
+// ---- 2. Shared Detours ----
+typedef struct {
+    const char* backing_name;
+    size_t offset;
+    char value[256];
+} ConfigField;
+
+static ConfigField g_cfg_fields[23];
+static int g_cfg_field_count = 0;
+
+static void add_cfg_field(void* klass, const char* prop_name, const char* val) {
+    if (g_cfg_field_count >= 23) return;
+    char fname[128];
+    snprintf(fname, sizeof(fname), "<%s>k__BackingField", prop_name);
+    void* fld = p_class_get_field_from_name(klass, fname);
+    if (!fld) {
+        plat_log("[v6hook] WARN missing field %s", fname);
+        return;
+    }
+    ConfigField* cf = &g_cfg_fields[g_cfg_field_count++];
+    cf->backing_name = prop_name;
+    cf->offset = p_field_get_offset(fld);
+    snprintf(cf->value, sizeof(cf->value), "%s", val);
+}
+
+static void hook_TellMeDomainProductionConfig_ctor(void* self, void* method) {
+    (void)method;
+    for (int i = 0; i < g_cfg_field_count; i++) {
+        void* s = p_string_new(g_cfg_fields[i].value);
+        *(void**)((uint8_t*)self + g_cfg_fields[i].offset) = s;
+    }
+    plat_log("[v6hook] TellMeDomainProductionConfig..ctor redirected %d fields to 127.0.0.1:%d",
+             g_cfg_field_count, g_hcfg.port);
+}
+
+static size_t g_pci_dmm_status_off = 0;
+static size_t g_pci_mob_status_off = 0;
+static size_t g_iap_status_off = 0;
+
+static void hook_IapProvider_Initialize(void* self, void* product_list, void* flow_handler, void* method) {
+    (void)product_list; (void)method;
+    if (self && g_iap_status_off) {
+        *(int32_t*)((uint8_t*)self + g_iap_status_off) = 2; // Initialized
+    }
+    plat_log("[v6hook] IapProvider.Initialize bypassed -> invoking flowHandler(Initialized)");
+    if (flow_handler && p_object_get_class && p_runtime_invoke) {
+        void* cls = p_object_get_class(flow_handler);
+        void* inv = cls ? p_class_get_method_from_name(cls, "Invoke", 3) : NULL;
+        if (inv) {
+            int32_t st = 0; // IapFlowStatus.Initialized
+            void* params[3] = { &st, NULL, NULL };
+            void* exc = NULL;
+            p_runtime_invoke(inv, flow_handler, params, &exc);
+            if (exc) plat_log("[v6hook] WARN IapProvider flowHandler exc=%p", exc);
+        }
+    }
+}
+
+static void hook_PCI_Dmm_Begin(void* self, uint8_t need_prod, void* method) {
+    (void)need_prod; (void)method;
+    if (self && g_pci_dmm_status_off) *(int32_t*)((uint8_t*)self + g_pci_dmm_status_off) = 2;
+}
+
+static void hook_PCI_Dmm_Process(void* self, void* method) {
+    (void)method;
+    if (self && g_pci_dmm_status_off) *(int32_t*)((uint8_t*)self + g_pci_dmm_status_off) = 2;
+}
+
+static void hook_PCI_Mob_Begin(void* self, uint8_t need_prod, void* method) {
+    (void)need_prod; (void)method;
+    if (self && g_pci_mob_status_off) *(int32_t*)((uint8_t*)self + g_pci_mob_status_off) = 2;
+}
+
+static void hook_PCI_Mob_Process(void* self, void* method) {
+    (void)method;
+    if (self && g_pci_mob_status_off) *(int32_t*)((uint8_t*)self + g_pci_mob_status_off) = 2;
+}
+
+static void hook_LinkAccountSuccess(void* on_success, void* on_error, void* method) {
+    (void)on_error; (void)method;
+    plat_log("[v6hook] TitleUseCase.Link*Account bypassed -> invoking onSuccess");
+    if (on_success && p_object_get_class && p_runtime_invoke) {
+        void* cls = p_object_get_class(on_success);
+        void* inv = cls ? p_class_get_method_from_name(cls, "Invoke", 0) : NULL;
+        if (inv) {
+            void* exc = NULL;
+            p_runtime_invoke(inv, on_success, NULL, &exc);
+            if (exc) plat_log("[v6hook] WARN Link*Account onSuccess exc=%p", exc);
+        }
+    }
+}
+
+static void hook_ReceiveDmmPremium(void* on_success, void* method) {
+    (void)method;
+    plat_log("[v6hook] TitleUseCase.ReceiveDmmPremium bypassed -> invoking onSuccess");
+    if (on_success && p_object_get_class && p_runtime_invoke) {
+        void* cls = p_object_get_class(on_success);
+        void* inv = cls ? p_class_get_method_from_name(cls, "Invoke", 0) : NULL;
+        if (inv) {
+            void* exc = NULL;
+            p_runtime_invoke(inv, on_success, NULL, &exc);
+            if (exc) plat_log("[v6hook] WARN ReceiveDmmPremium onSuccess exc=%p", exc);
+        }
+    }
+}
+
+static void* g_pim_cls = NULL;
+static size_t g_pim_off_pid = 0;
+static size_t g_pim_off_pwd = 0;
+static size_t g_pim_off_idt = 0;
+static size_t g_pim_off_acc = 0;
+static int g_pim_logged = 0;
+
+static void hook_PlayerIdentifierModel_ctor(void* self, void* pid, void* pwd, void* idt, void* acc, void* method) {
+    (void)method;
+    if (!self) return;
+    // Guard against MSVC /OPT:ICF & LLD ICF folding PlayerIdentifierModel..ctor with other
+    // 4-field constructors (e.g. AnnouncementPopupModel..ctor, SynergyMasterModel..ctor).
+    if (g_pim_cls && p_object_get_class && p_object_get_class(self) == g_pim_cls) {
+        if (is_il2cpp_str_empty(pid)) pid = p_string_new("100001");
+        if (is_il2cpp_str_empty(pwd)) pwd = p_string_new("offline-password-v600");
+        if (is_il2cpp_str_empty(idt)) idt = p_string_new("offline-id-token-v600");
+        if (is_il2cpp_str_empty(acc)) acc = p_string_new("offline-access-token-v600");
+        if (g_pim_off_pid) *(void**)((uint8_t*)self + g_pim_off_pid) = pid;
+        if (g_pim_off_pwd) *(void**)((uint8_t*)self + g_pim_off_pwd) = pwd;
+        if (g_pim_off_idt) *(void**)((uint8_t*)self + g_pim_off_idt) = idt;
+        if (g_pim_off_acc) *(void**)((uint8_t*)self + g_pim_off_acc) = acc;
+        if (!g_pim_logged) {
+            g_pim_logged = 1;
+            plat_log("[v6hook] PlayerIdentifierModel..ctor populated offline credentials");
+        }
+        return;
+    }
+    *(void**)((uint8_t*)self + 0x10) = pid;
+    *(void**)((uint8_t*)self + 0x18) = pwd;
+    *(void**)((uint8_t*)self + 0x20) = idt;
+    *(void**)((uint8_t*)self + 0x28) = acc;
+}
+
+static uint8_t hook_ServiceEndAnnouncement(void* close_action, void* skip_action, uint8_t is_force, uint8_t is_chk, void* method) {
+    (void)is_force; (void)is_chk; (void)method;
+    void* act = skip_action ? skip_action : close_action;
+    plat_log("[v6hook] AnnouncementUseCase.ServiceEndAnnouncement skipped -> invoking action=%p", act);
+    if (act && p_object_get_class && p_runtime_invoke) {
+        void* cls = p_object_get_class(act);
+        void* inv = cls ? p_class_get_method_from_name(cls, "Invoke", 0) : NULL;
+        if (inv) {
+            void* exc = NULL;
+            p_runtime_invoke(inv, act, NULL, &exc);
+            if (exc) plat_log("[v6hook] WARN ServiceEndAnnouncement action exc=%p", exc);
+        }
+    }
+    return 0;
+}
+
+// ---- 2b. EventRotationBehaviour.Setup (EOS Banner Filter) ----
+typedef void (*fn_void_self)(void* self, void* method);
+static size_t g_erb_off_viewmodel = 0;
+static fn_void_self p_erb_setup_picker = NULL;
+static fn_void_self p_erb_setup_toggle = NULL;
+
+static void hook_EventRotationBehaviour_Setup(void* self, void* model, void* method) {
+    (void)method;
+    if (!self) return;
+    int remaining = 1;
+    if (model && p_object_get_class) {
+        void* vm_cls = p_object_get_class(model);
+        void* fld = vm_cls ? p_class_get_field_from_name(vm_cls, "resourcePathList") : NULL;
+        void* list = fld ? *(void**)((uint8_t*)model + p_field_get_offset(fld))
+                         : *(void**)((uint8_t*)model + 16);
+        if (list) {
+            void* lcls = p_object_get_class(list);
+            void* f_items = lcls ? p_class_get_field_from_name(lcls, "_items") : NULL;
+            void* f_size  = lcls ? p_class_get_field_from_name(lcls, "_size") : NULL;
+            size_t off_items = f_items ? p_field_get_offset(f_items) : 16;
+            size_t off_size  = f_size  ? p_field_get_offset(f_size)  : 24;
+            void* arr = *(void**)((uint8_t*)list + off_items);
+            int32_t* psize = (int32_t*)((uint8_t*)list + off_size);
+            int32_t cnt = *psize;
+            if (arr && cnt > 0 && cnt < 256) {
+                void** elems = (void**)((uint8_t*)arr + 32);
+                int32_t w = 0;
+                for (int32_t i = 0; i < cnt; i++) {
+                    char buf[256];
+                    il2cpp_str_to_utf8(elems[i], buf, sizeof(buf));
+                    if (str_contains_ci(buf, "service_end") || str_contains_ci(buf, "Event_TitleLogo_Story_0120")) {
+                        plat_log("[v6hook] Filtered EOS banner from EventRotationBehaviour: %s", buf);
+                        continue;
+                    }
+                    elems[w++] = elems[i];
+                }
+                for (int32_t i = w; i < cnt; i++) elems[i] = NULL;
+                *psize = w;
+                remaining = w;
+            }
+        }
+    }
+    if (g_erb_off_viewmodel) {
+        *(void**)((uint8_t*)self + g_erb_off_viewmodel) = model;
+    }
+    if (remaining <= 0) {
+        if (p_comp_get_go && p_go_set_active) {
+            void* go = p_comp_get_go(self, NULL);
+            if (go) p_go_set_active(go, 0, NULL);
+        }
+        return;
+    }
+    if (p_erb_setup_picker) p_erb_setup_picker(self, NULL);
+    if (p_erb_setup_toggle) p_erb_setup_toggle(self, NULL);
+}
+
+// ---- 2c. AlterButton.SetBadgeVisible ----
+typedef void (*fn_badge_set_visible)(void* badge, uint8_t visible, void* method);
+static size_t g_altbtn_off_badge = 0;
+static fn_badge_set_visible p_alterbadge_set_visible = NULL;
+
+static void hook_AlterButton_SetBadgeVisible(void* self, uint8_t visible, void* method) {
+    (void)method;
+    if (!self || !g_altbtn_off_badge || !p_alterbadge_set_visible) return;
+    void* badge = *(void**)((uint8_t*)self + g_altbtn_off_badge);
+    if (badge) {
+        p_alterbadge_set_visible(badge, g_hcfg.hide_red_dots ? 0 : visible, NULL);
+    }
+}
+
+// ---- 2d. Localized Opening PV Movie Hook (Common.Resource.PathUtility.GetOpeningMoviePath) ----
+typedef void* (*fn_get_str_0)(void* method);
+static fn_get_str_0 p_app_get_streaming_assets_path = NULL;
+static int g_op_logged = 0;
+
+static void* hook_PathUtility_GetOpeningMoviePath(void* method) {
+    (void)method;
+    int is_tw = (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0);
+    int is_en = (strcmp(g_hcfg.lang, "en") == 0 || strcmp(g_hcfg.lang, "EN") == 0);
+    if (is_tw || is_en) {
+        const char* suf = is_tw ? "zh_tw" : "en";
+        char cand[1024];
+        const char* roots[4] = {
+            g_hcfg.assets_root,
+            g_hcfg.assets_root,
+            g_hcfg.data_dir,
+            g_hcfg.archive_dir
+        };
+        const char* patterns[4] = {
+            "%s/common/core_lang/openingPv_%s.usm.bytes",
+            "%s/core_lang/common/openingPv_%s.usm.bytes",
+            "%s/generated/core_lang/common/openingPv_%s.usm.bytes",
+            "%s/core_lang/common/openingPv_%s.usm.bytes"
+        };
+        for (int i = 0; i < 4; i++) {
+            if (!roots[i] || roots[i][0] == '\0') continue;
+            snprintf(cand, sizeof(cand), patterns[i], roots[i], suf);
+            if (plat_file_exists(cand)) {
+                if (!g_op_logged) {
+                    g_op_logged = 1;
+                    plat_log("[v6hook] Opening PV redirected (%s) -> %s", g_hcfg.lang, cand);
+                }
+                return p_string_new(cand);
+            }
+        }
+    }
+    char base[1024] = "";
+    if (p_app_get_streaming_assets_path) {
+        void* sa = p_app_get_streaming_assets_path(NULL);
+        il2cpp_str_to_utf8(sa, base, sizeof(base));
+    }
+    char def_path[1152];
+    if (base[0] != '\0') {
+        snprintf(def_path, sizeof(def_path), "%s/Movie/native/openingPv.usm.bytes", base);
+    } else {
+        snprintf(def_path, sizeof(def_path), "Movie/native/openingPv.usm.bytes");
+    }
+    return p_string_new(def_path);
+}
+
+// ---- 2e. Unified Zero-Copy Asset Overlay & Read-Only Archive Protection ----
+static void* g_mi_get_local_data_path = NULL;
+typedef void* (*fn_ab_load_async_internal)(void* path, uint32_t crc, uint64_t offset, void* method);
+static fn_ab_load_async_internal p_ab_load_async_internal = NULL;
+
+static int path_starts_with_dir(const char* p, const char* dir) {
+    size_t dlen = strlen(dir);
+    return dlen > 0 && STRNCASECMP(p, dir, dlen) == 0;
+}
+
+static void hook_FileDownLoader_DeleteFile(void* il2cpp_path, void* method) {
+    (void)method;
+    char p[1024];
+    il2cpp_str_to_utf8(il2cpp_path, p, sizeof(p));
+    if (path_starts_with_dir(p, g_hcfg.assets_root)) return;
+    if (path_starts_with_dir(p, g_hcfg.archive_dir)) return;
+    if (path_starts_with_dir(p, g_hcfg.data_dir)) return;
+    char root_suf[24];
+    snprintf(root_suf, sizeof(root_suf), "/%s", g_hcfg.platform);
+    if (ends_with_ci(p, root_suf)) return;
+    if (p[0] != '\0') plat_delete_file(p);
+}
+
+static void* hook_FileInstaller_FileInstall(void* self, void* file_path, void* err_cb, void* method) {
+    (void)self; (void)file_path; (void)method;
+    if (err_cb && p_object_get_class && p_runtime_invoke) {
+        void* cls = p_object_get_class(err_cb);
+        void* inv = cls ? p_class_get_method_from_name(cls, "Invoke", 2) : NULL;
+        if (inv) {
+            int32_t err_code = 0;
+            void* empty_str = p_string_new("");
+            void* params[2] = { &err_code, empty_str };
+            void* exc = NULL;
+            p_runtime_invoke(inv, err_cb, params, &exc);
+            if (exc) plat_log("[v6hook] WARN FileInstall cb exc=%p", exc);
+        }
+    }
+    return NULL;
+}
+
+static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
+    while (*r == '/') r++;
+    if (strchr(r, '/') == NULL) return 0;
+
+    int is_tw = (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0);
+    int is_en = (strcmp(g_hcfg.lang, "en") == 0 || strcmp(g_hcfg.lang, "EN") == 0);
+    const char* ov_sub = is_tw ? "tw_overlay" : (is_en ? "en_overlay" : NULL);
+    int is_winr = (strcmp(g_hcfg.platform, "winr") == 0);
+
+    // 1. Localized overlays (safe data extensions only, never font/)
+    if (ov_sub && is_safe_overlay_rel(r)) {
+        // 1a. Unified common localized scenarios (adv/scenario/*.evsc.bytes)
+        if (g_hcfg.assets_root[0] != '\0' && strncmp(r, "adv/scenario/", 13) == 0) {
+            const char* base = r + 13;
+            snprintf(out, out_sz, "%s/common/scenario_%s/%s",
+                     g_hcfg.assets_root, is_tw ? "zh_tw" : "en", base);
+            if (plat_file_exists(out)) return 1;
+        }
+        // 1b. Unified platform GPU overlay (<assets_root>/<plat>/{tw,en}_overlay)
+        if (g_hcfg.assets_root[0] != '\0') {
+            snprintf(out, out_sz, "%s/%s/%s/%s", g_hcfg.assets_root, g_hcfg.platform, ov_sub, r);
+            if (plat_file_exists(out)) return 1;
+        }
+        // 1c. Legacy / dev overlays (transplanted overlays ALWAYS take priority)
+        if (is_winr && g_hcfg.data_dir[0] != '\0') {
+            snprintf(out, out_sz, "%s/generated/winr_overlay/%s/%s", g_hcfg.data_dir, ov_sub, r);
+            if (plat_file_exists(out)) return 1;
+        } else if (!is_winr) {
+            if (g_hcfg.data_dir[0] != '\0') {
+                snprintf(out, out_sz, "%s/generated/dgs_overlay/%s/%s", g_hcfg.data_dir, ov_sub, r);
+                if (plat_file_exists(out)) return 1;
+            }
+            if (g_hcfg.archive_dir[0] != '\0') {
+                snprintf(out, out_sz, "%s/%s/%s", g_hcfg.archive_dir, ov_sub, r);
+                if (plat_file_exists(out)) return 1;
+            }
+        }
+    }
+
+    // 2. Unified .lcpack asset tree: common/ then <platform>/
+    if (g_hcfg.assets_root[0] != '\0') {
+        snprintf(out, out_sz, "%s/common/%s", g_hcfg.assets_root, r);
+        if (plat_file_exists(out)) return 1;
+        snprintf(out, out_sz, "%s/%s/%s", g_hcfg.assets_root, g_hcfg.platform, r);
+        if (plat_file_exists(out)) return 1;
+    }
+
+    // 3. Legacy archive / shared fallback
+    if (g_hcfg.archive_dir[0] != '\0') {
+        if (is_winr) {
+            snprintf(out, out_sz, "%s/pc_jp/legeclox_cl/legeclox_cl_Data/resource/%s", g_hcfg.archive_dir, r);
+            if (plat_file_exists(out)) return 1;
+        } else {
+            snprintf(out, out_sz, "%s/jp_dgs/%s", g_hcfg.archive_dir, r);
+            if (plat_file_exists(out)) return 1;
+        }
+    }
+    return 0;
+}
+
+static void ensure_local_res_dir(void) {
+    if (g_hcfg.local_res_dir[0] != '\0') return;
+    if (g_mi_get_local_data_path && p_runtime_invoke) {
+        void* exc = NULL;
+        void* res = p_runtime_invoke(g_mi_get_local_data_path, NULL, NULL, &exc);
+        if (!exc && res) {
+            il2cpp_str_to_utf8(res, g_hcfg.local_res_dir, sizeof(g_hcfg.local_res_dir));
+            size_t n = strlen(g_hcfg.local_res_dir);
+            while (n > 1 && g_hcfg.local_res_dir[n - 1] == '/') g_hcfg.local_res_dir[--n] = '\0';
+        }
+    }
+}
+
+static void* resolve_overlay_path(const char* r, void* fallback_str) {
+    char cand[1536];
+    if (resolve_overlay_buf(r, cand, sizeof(cand))) return p_string_new(cand);
+    if (fallback_str) return fallback_str;
+    ensure_local_res_dir();
+    while (*r == '/') r++;
+    if (*r) snprintf(cand, sizeof(cand), "%s/%s", g_hcfg.local_res_dir, r);
+    else snprintf(cand, sizeof(cand), "%s", g_hcfg.local_res_dir);
+    return p_string_new(cand);
+}
+
+static void* resolve_full_path_str(void* path_str) {
+    char buf[1024];
+    il2cpp_str_to_utf8(path_str, buf, sizeof(buf));
+    const char* marker = strstr(buf, "/resource/");
+    if (marker) {
+        char cand[1536];
+        if (resolve_overlay_buf(marker + 10, cand, sizeof(cand))) return p_string_new(cand);
+    }
+    return path_str;
+}
+
+static void* hook_AssetBundle_LoadFromFileAsync(void* path_str, void* method) {
+    (void)method;
+    void* resolved = resolve_full_path_str(path_str);
+    return p_ab_load_async_internal ? p_ab_load_async_internal(resolved, 0, 0, NULL) : NULL;
+}
+
+static void* hook_FilePathUtil_LocalFilePath(void* il2cpp_path, void* method) {
+    (void)method;
+    char rel[512];
+    il2cpp_str_to_utf8(il2cpp_path, rel, sizeof(rel));
+    return resolve_overlay_path(rel, NULL);
+}
+
+static void hook_ClientUseCase_SendError(void* code_str, void* msg_str, void* method) {
+    (void)method;
+    char code[128], msg[512];
+    il2cpp_str_to_utf8(code_str, code, sizeof(code));
+    il2cpp_str_to_utf8(msg_str, msg, sizeof(msg));
+    plat_log("[v6hook] ClientUseCase.SendError code=%s msg=%s", code, msg);
+}
+
+// ---- 3. Shared Synchronous Hook Installer ----
+void* hook_common_find_image(const char* target_name) {
+    if (!p_domain_get || !p_domain_get_assemblies) return NULL;
+    void* dom = p_domain_get();
+    if (!dom) return NULL;
+    size_t count = 0;
+    void** assemblies = p_domain_get_assemblies(dom, &count);
+    if (!assemblies || count == 0) return NULL;
+    for (size_t i = 0; i < count; i++) {
+        void* img = p_assembly_get_image(assemblies[i]);
+        if (!img) continue;
+        const char* name = p_image_get_name(img);
+        if (name && strcmp(name, target_name) == 0) return img;
+    }
+    return NULL;
+}
+
+static volatile int g_hooks_installed = 0;
+
+int hook_common_is_installed(void) {
+    return g_hooks_installed;
+}
+
+void hook_common_install_all(void* il2cpp_lib) {
+    if (!__sync_bool_compare_and_swap(&g_hooks_installed, 0, 1)) return;
+    if (!il2cpp_lib) {
+        plat_log("[v6hook] ERROR hook_common_install_all called with NULL lib");
+        return;
+    }
+
+    p_domain_get = (fn_domain_get)plat_dlsym(il2cpp_lib, "il2cpp_domain_get");
+    p_domain_get_assemblies = (fn_domain_get_assemblies)plat_dlsym(il2cpp_lib, "il2cpp_domain_get_assemblies");
+    p_assembly_get_image = (fn_assembly_get_image)plat_dlsym(il2cpp_lib, "il2cpp_assembly_get_image");
+    p_image_get_name = (fn_image_get_name)plat_dlsym(il2cpp_lib, "il2cpp_image_get_name");
+    p_class_from_name = (fn_class_from_name)plat_dlsym(il2cpp_lib, "il2cpp_class_from_name");
+    p_class_get_method_from_name = (fn_class_get_method_from_name)plat_dlsym(il2cpp_lib, "il2cpp_class_get_method_from_name");
+    p_class_get_field_from_name = (fn_class_get_field_from_name)plat_dlsym(il2cpp_lib, "il2cpp_class_get_field_from_name");
+    p_field_get_offset = (fn_field_get_offset)plat_dlsym(il2cpp_lib, "il2cpp_field_get_offset");
+    p_string_new = (fn_string_new)plat_dlsym(il2cpp_lib, "il2cpp_string_new");
+    p_object_get_class = (fn_object_get_class)plat_dlsym(il2cpp_lib, "il2cpp_object_get_class");
+    p_runtime_invoke = (fn_runtime_invoke)plat_dlsym(il2cpp_lib, "il2cpp_runtime_invoke");
+
+    if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image || !p_image_get_name ||
+        !p_class_from_name || !p_class_get_method_from_name || !p_class_get_field_from_name ||
+        !p_field_get_offset || !p_string_new) {
+        plat_log("[v6hook] ERROR Missing required il2cpp_* export");
+        return;
+    }
+
+    void* img = hook_common_find_image("Assembly-CSharp.dll");
+    if (!img) {
+        plat_log("[v6hook] ERROR Assembly-CSharp.dll image not found after il2cpp_init");
+        return;
+    }
+    plat_log("[v6hook] Assembly-CSharp.dll image=%p (plat=%s port=%d)", img, g_hcfg.platform, g_hcfg.port);
+
+    void* core_img = hook_common_find_image("UnityEngine.CoreModule.dll");
+    if (core_img) {
+        void* comp_cls = p_class_from_name(core_img, "UnityEngine", "Component");
+        void* go_cls = p_class_from_name(core_img, "UnityEngine", "GameObject");
+        void* m_go = comp_cls ? p_class_get_method_from_name(comp_cls, "get_gameObject", 0) : NULL;
+        void* m_sa = go_cls ? p_class_get_method_from_name(go_cls, "SetActive", 1) : NULL;
+        if (m_go && *(void**)m_go) p_comp_get_go = (fn_comp_get_go)(*(void**)m_go);
+        if (m_sa && *(void**)m_sa) p_go_set_active = (fn_go_set_active)(*(void**)m_sa);
+    }
+
+    // A) TellMeDomainProductionConfig..ctor
+    void* cfg_cls = p_class_from_name(img, "Base.Environment.TellMe.Domain.Model", "TellMeDomainProductionConfig");
+    if (cfg_cls) {
+        char base[64], req_uri[96], asset_uri[96], back_uri[96], master_uri[96], pubsub_uri[96], misc_uri[96], notif_uri[96];
+        snprintf(base, sizeof(base), "http://127.0.0.1:%d", g_hcfg.port);
+        snprintf(req_uri, sizeof(req_uri), "http://127.0.0.1:%d/v1/tell-me-domain", g_hcfg.port);
+        snprintf(asset_uri, sizeof(asset_uri), "http://127.0.0.1:%d/assets/{0}/", g_hcfg.port);
+        snprintf(back_uri, sizeof(back_uri), "http://127.0.0.1:%d/v1/", g_hcfg.port);
+        snprintf(master_uri, sizeof(master_uri), "http://127.0.0.1:%d/master/", g_hcfg.port);
+        snprintf(pubsub_uri, sizeof(pubsub_uri), "ws://127.0.0.1:%d/graphql/", g_hcfg.port);
+        snprintf(misc_uri, sizeof(misc_uri), "http://127.0.0.1:%d/misc/", g_hcfg.port);
+        snprintf(notif_uri, sizeof(notif_uri), "http://127.0.0.1:%d/notification/", g_hcfg.port);
+
+        add_cfg_field(cfg_cls, "REQUEST_BASE_URI", base);
+        add_cfg_field(cfg_cls, "REQUEST_URI", req_uri);
+        add_cfg_field(cfg_cls, "APP_NAME", "tell-me-domain");
+        add_cfg_field(cfg_cls, "CLIENT_SECRET", "offline-secret");
+        add_cfg_field(cfg_cls, "CLIENT_ID", "offline-client");
+        add_cfg_field(cfg_cls, "SIGNATURE_BASE_FORMAT", "POST /v1/{0}?version={1}&platform={2} HTTP/1.1\n{3}\n{4}");
+        add_cfg_field(cfg_cls, "AUTHORIZATION_HEADER_NAME", "Authorization");
+        add_cfg_field(cfg_cls, "AUTHORIZATION_HEADER_FORMAT", "TELL-ME-DOMAIN client_id=\"{0}\", ts=\"{1}\", signature=\"{2}\"");
+        add_cfg_field(cfg_cls, "VERSION_PLATFORM_JSON_FORMAT", "{{\"version\": \"{0}\", \"platform\": \"{1}\"}}");
+        add_cfg_field(cfg_cls, "PRODUCTION_HOST_ENVIRONMENT_NAME", "prod");
+        add_cfg_field(cfg_cls, "PRODUCTION_ASSETBUNDLE_BASE_URI", asset_uri);
+        add_cfg_field(cfg_cls, "PRODUCTION_BACKEND_BASE_URI", back_uri);
+        add_cfg_field(cfg_cls, "PRODUCTION_MASTER_BASE_URI", master_uri);
+        add_cfg_field(cfg_cls, "PRODUCTION_PUBSUB_BASE_URI", pubsub_uri);
+        add_cfg_field(cfg_cls, "PRODUCTION_MISC_BASE_URI", misc_uri);
+        add_cfg_field(cfg_cls, "PRODUCTION_NOTIFICATION_BASE_URI", notif_uri);
+        add_cfg_field(cfg_cls, "REVIEW_HOST_ENVIRONMENT_NAME", "review");
+        add_cfg_field(cfg_cls, "REVIEW_ASSETBUNDLE_BASE_URI", asset_uri);
+        add_cfg_field(cfg_cls, "REVIEW_BACKEND_BASE_URI", back_uri);
+        add_cfg_field(cfg_cls, "REVIEW_MASTER_BASE_URI", master_uri);
+        add_cfg_field(cfg_cls, "REVIEW_PUBSUB_BASE_URI", pubsub_uri);
+        add_cfg_field(cfg_cls, "REVIEW_MISC_BASE_URI", misc_uri);
+        add_cfg_field(cfg_cls, "REVIEW_NOTIFICATION_BASE_URI", notif_uri);
+
+        void* ctor_mi = p_class_get_method_from_name(cfg_cls, ".ctor", 0);
+        if (ctor_mi && *(void**)ctor_mi) {
+            int ok = plat_patch_jmp(*(void**)ctor_mi, (void*)hook_TellMeDomainProductionConfig_ctor);
+            plat_log("[v6hook] Hooked TellMeDomainProductionConfig..ctor ok=%d fields=%d", ok, g_cfg_field_count);
+        }
+    }
+
+    // B) TitleUseCase auth + terms/privacy/currency
+    void* title_cls = p_class_from_name(img, "Domains.UseCase.Title", "TitleUseCase");
+    if (title_cls) {
+        const char* false_fns[3] = {
+            "RequiredDmmGamesAuthentication",
+            "IsUpdateAgreedPrivacyOrTerms",
+            "IsUpdateAgreedGameCurrency"
+        };
+        for (int i = 0; i < 3; i++) {
+            void* mi = p_class_get_method_from_name(title_cls, false_fns[i], 0);
+            if (mi && *(void**)mi) plat_patch_ret0(*(void**)mi);
+        }
+        const char* true_fns[4] = {
+            "HasPlayerAccount",
+            "HasAgreedPrivacyPolicy",
+            "HasAgreedTerms",
+            "HasAgreedGameCurrency"
+        };
+        for (int i = 0; i < 4; i++) {
+            void* mi = p_class_get_method_from_name(title_cls, true_fns[i], 0);
+            if (mi && *(void**)mi) plat_patch_ret1(*(void**)mi);
+        }
+        const char* link_fns[2] = { "LinkPlayerAccountForDmmGamePlayer", "LinkDmmGamesPlayerAccount" };
+        for (int i = 0; i < 2; i++) {
+            void* lmi = p_class_get_method_from_name(title_cls, link_fns[i], 2);
+            if (lmi && *(void**)lmi) plat_patch_jmp(*(void**)lmi, (void*)hook_LinkAccountSuccess);
+        }
+        void* prm = p_class_get_method_from_name(title_cls, "ReceiveDmmPremium", 1);
+        if (prm && *(void**)prm) plat_patch_jmp(*(void**)prm, (void*)hook_ReceiveDmmPremium);
+    }
+
+    // B2) PlayerIdentifierModel..ctor(4) with ICF exact-class guard
+    void* pim_cls = p_class_from_name(img, "Domains.User.Profile.Model", "PlayerIdentifierModel");
+    if (pim_cls) {
+        g_pim_cls = pim_cls;
+        void* f1 = p_class_get_field_from_name(pim_cls, "playerId");
+        void* f2 = p_class_get_field_from_name(pim_cls, "applicationUserPassword");
+        void* f3 = p_class_get_field_from_name(pim_cls, "idToken");
+        void* f4 = p_class_get_field_from_name(pim_cls, "accessToken");
+        if (f1) g_pim_off_pid = p_field_get_offset(f1);
+        if (f2) g_pim_off_pwd = p_field_get_offset(f2);
+        if (f3) g_pim_off_idt = p_field_get_offset(f3);
+        if (f4) g_pim_off_acc = p_field_get_offset(f4);
+        void* ctor = p_class_get_method_from_name(pim_cls, ".ctor", 4);
+        if (ctor && *(void**)ctor) {
+            int ok = plat_patch_jmp(*(void**)ctor, (void*)hook_PlayerIdentifierModel_ctor);
+            plat_log("[v6hook] Hooked PlayerIdentifierModel..ctor (ICF-guarded) ok=%d", ok);
+        }
+    }
+
+    // C) ServiceEndState + ServiceEndAnnouncement + EventRotationBehaviour
+    void* eos_cls = p_class_from_name(img, "Common.Network", "ServiceEndState");
+    if (eos_cls) {
+        void* mi1 = p_class_get_method_from_name(eos_cls, "SetServiceEnded", 0);
+        if (mi1 && *(void**)mi1) plat_patch_ret_void(*(void**)mi1);
+        void* mi2 = p_class_get_method_from_name(eos_cls, "set_IsServiceEnded", 1);
+        if (mi2 && *(void**)mi2) plat_patch_ret_void(*(void**)mi2);
+    }
+    void* ann_cls = p_class_from_name(img, "Domains.UseCase.Information", "AnnouncementUseCase");
+    if (ann_cls) {
+        void* mi = p_class_get_method_from_name(ann_cls, "ServiceEndAnnouncement", 4);
+        if (mi && *(void**)mi) plat_patch_jmp(*(void**)mi, (void*)hook_ServiceEndAnnouncement);
+    }
+    void* erb_cls = p_class_from_name(img, "Alter.UI", "EventRotationBehaviour");
+    if (erb_cls) {
+        void* f_vm = p_class_get_field_from_name(erb_cls, "m_viewModel");
+        if (f_vm) g_erb_off_viewmodel = p_field_get_offset(f_vm);
+        void* m_sp = p_class_get_method_from_name(erb_cls, "SetupPicker", 0);
+        void* m_st = p_class_get_method_from_name(erb_cls, "SetupToggle", 0);
+        void* m_su = p_class_get_method_from_name(erb_cls, "Setup", 1);
+        if (m_sp && *(void**)m_sp) p_erb_setup_picker = (fn_void_self)(*(void**)m_sp);
+        if (m_st && *(void**)m_st) p_erb_setup_toggle = (fn_void_self)(*(void**)m_st);
+        if (m_su && *(void**)m_su && p_erb_setup_picker && p_erb_setup_toggle && g_erb_off_viewmodel) {
+            int ok = plat_patch_jmp(*(void**)m_su, (void*)hook_EventRotationBehaviour_Setup);
+            plat_log("[v6hook] Hooked EventRotationBehaviour.Setup ok=%d", ok);
+        }
+    }
+
+    // C2) Zero Red Dots & Suppress 9999 Surprise Sale / Free Gacha / Quest Badges
+    void* abtn_cls = p_class_from_name(img, "Common.UI", "AlterButton");
+    void* abdg_cls = p_class_from_name(img, "Common.UI.Badge", "AlterBadge");
+    if (abtn_cls && abdg_cls) {
+        void* f_b = p_class_get_field_from_name(abtn_cls, "badge");
+        void* m_sv = p_class_get_method_from_name(abdg_cls, "SetVisible", 1);
+        void* m_bsv = p_class_get_method_from_name(abtn_cls, "SetBadgeVisible", 1);
+        if (f_b && m_sv && *(void**)m_sv && m_bsv && *(void**)m_bsv) {
+            g_altbtn_off_badge = p_field_get_offset(f_b);
+            p_alterbadge_set_visible = (fn_badge_set_visible)(*(void**)m_sv);
+            plat_patch_jmp(*(void**)m_bsv, (void*)hook_AlterButton_SetBadgeVisible);
+        }
+    }
+    void* spd_cls = p_class_from_name(img, "Domains.Master.DataStore", "ShopProductDataStore");
+    if (spd_cls) {
+        void* m_rem = p_class_get_method_from_name(spd_cls, "GetRemainTimeNearestSurpriseSale", 0);
+        if (m_rem && *(void**)m_rem) plat_patch_ret0(*(void**)m_rem);
+        if (g_hcfg.hide_red_dots) {
+            void* m = p_class_get_method_from_name(spd_cls, "CheckSurpriseSale", 0);
+            if (m && *(void**)m) plat_patch_ret0(*(void**)m);
+        }
+    }
+    if (g_hcfg.hide_red_dots) {
+        void* gu_cls = p_class_from_name(img, "Domains.UseCase.Gacha", "GachaUseCase");
+        if (gu_cls) {
+            void* m = p_class_get_method_from_name(gu_cls, "CheckFreeGachaTryRollRight", 1);
+            if (m && *(void**)m) plat_patch_ret0(*(void**)m);
+        }
+        void* fmv_cls = p_class_from_name(img, "Alter.UI", "FooterMenuView");
+        if (fmv_cls) {
+            void* m = p_class_get_method_from_name(fmv_cls, "IsEventQuestBadge", 0);
+            if (m && *(void**)m) plat_patch_ret0(*(void**)m);
+        }
+        void* ow_cls = p_class_from_name(img, "Alter.UI", "OtherWorldCorridorQuestPrefs");
+        if (ow_cls) {
+            void* m = p_class_get_method_from_name(ow_cls, "IsVisibleQuestIndexBadge", 0);
+            if (m && *(void**)m) plat_patch_ret0(*(void**)m);
+        }
+        void* sf_cls = p_class_from_name(img, "Domains.UseCase", "StarForceUseCase");
+        if (sf_cls) {
+            void* m = p_class_get_method_from_name(sf_cls, "IsVisibleQuestIndexBadge", 0);
+            if (m && *(void**)m) plat_patch_ret0(*(void**)m);
+        }
+        void* cc_cls = p_class_from_name(img, "Domains.PlayerPrefsObject", "ClassChallengeContent");
+        if (cc_cls) {
+            void* m = p_class_get_method_from_name(cc_cls, "IsSeenAllQuests", 0);
+            if (m && *(void**)m) plat_patch_ret1(*(void**)m);
+        }
+        void* fcn_cls = p_class_from_name(img, "Domains.Master.DataStore", "FooterCategoryNoticeDataStore");
+        if (fcn_cls) {
+            void* m = p_class_get_method_from_name(fcn_cls, "GetOpenMaster", 1);
+            if (m && *(void**)m) plat_patch_ret_null(*(void**)m);
+        }
+    }
+
+    // D) Payment initializers, IapProvider, and XgInformation sub-frame loopback race fix
+    void* pci_dmm = p_class_from_name(img, "Common.Payment.PlatformProcess", "PlatformProcessCommonInitializerDmmGames");
+    if (pci_dmm) {
+        void* sf = p_class_get_field_from_name(pci_dmm, "_status");
+        if (sf) g_pci_dmm_status_off = p_field_get_offset(sf);
+        void* mb = p_class_get_method_from_name(pci_dmm, "Begin", 1);
+        void* mp = p_class_get_method_from_name(pci_dmm, "Process", 0);
+        void* mf = p_class_get_method_from_name(pci_dmm, "IsFinished", 0);
+        if (mb && *(void**)mb) plat_patch_jmp(*(void**)mb, (void*)hook_PCI_Dmm_Begin);
+        if (mp && *(void**)mp) plat_patch_jmp(*(void**)mp, (void*)hook_PCI_Dmm_Process);
+        if (mf && *(void**)mf) plat_patch_ret1(*(void**)mf);
+    }
+    void* pci_mob = p_class_from_name(img, "Common.Payment.PlatformProcess", "PlatformProcessCommonInitializerIosAndroid");
+    if (pci_mob) {
+        void* sf = p_class_get_field_from_name(pci_mob, "_status");
+        if (sf) g_pci_mob_status_off = p_field_get_offset(sf);
+        void* mb = p_class_get_method_from_name(pci_mob, "Begin", 1);
+        void* mp = p_class_get_method_from_name(pci_mob, "Process", 0);
+        void* mf = p_class_get_method_from_name(pci_mob, "IsFinished", 0);
+        if (mb && *(void**)mb) plat_patch_jmp(*(void**)mb, (void*)hook_PCI_Mob_Begin);
+        if (mp && *(void**)mp) plat_patch_jmp(*(void**)mp, (void*)hook_PCI_Mob_Process);
+        if (mf && *(void**)mf) plat_patch_ret1(*(void**)mf);
+    }
+    void* iap_cls = p_class_from_name(img, "Base.ServiceProvider.Iap", "IapProvider");
+    if (iap_cls) {
+        void* sf = p_class_get_field_from_name(iap_cls, "<Status>k__BackingField");
+        if (sf) g_iap_status_off = p_field_get_offset(sf);
+        void* mi = p_class_get_method_from_name(iap_cls, "Initialize", 2);
+        void* ms = p_class_get_method_from_name(iap_cls, "SetProductIcon", 2);
+        if (mi && *(void**)mi) plat_patch_jmp(*(void**)mi, (void*)hook_IapProvider_Initialize);
+        if (ms && *(void**)ms) plat_patch_ret_void(*(void**)ms);
+    }
+    void* pm_cls = p_class_from_name(img, "Common.Payment", "PaymentManager");
+    if (pm_cls) {
+        void* m_sdi = p_class_get_method_from_name(pm_cls, "SetDefaultIcons", 1);
+        if (m_sdi && *(void**)m_sdi) plat_patch_ret_void(*(void**)m_sdi);
+    }
+    void* xgi_cls = p_class_from_name(img, "Alter.UI", "XgInformation");
+    if (xgi_cls) {
+        void* m_show = p_class_get_method_from_name(xgi_cls, "ShowInformation", 1);
+        void* m_hide = p_class_get_method_from_name(xgi_cls, "HideInformation", 0);
+        if (m_show && *(void**)m_show) plat_patch_ret_void(*(void**)m_show);
+        if (m_hide && *(void**)m_hide) plat_patch_ret_void(*(void**)m_hide);
+    }
+
+    // E) Zero-Copy Asset Overlay & Capacity/Bulk-Download Bypass
+    void* fi_cls = p_class_from_name(img, "Plugins.TxLib.FileManager", "FileInstaller");
+    if (fi_cls) {
+        void* m1 = p_class_get_method_from_name(fi_cls, "CheckTerminalCapacity", 1);
+        if (m1 && *(void**)m1) plat_patch_ret1(*(void**)m1);
+        void* m2 = p_class_get_method_from_name(fi_cls, "CheckInstallableCapacity", 1);
+        if (m2 && *(void**)m2) plat_patch_ret1(*(void**)m2);
+        void* m3 = p_class_get_method_from_name(fi_cls, "FileInstall", 2);
+        if (m3 && *(void**)m3) plat_patch_jmp(*(void**)m3, (void*)hook_FileInstaller_FileInstall);
+    }
+    void* fdl_cls = p_class_from_name(img, "Plugins.TxLib.FileManager", "FileDownLoader");
+    if (fdl_cls) {
+        void* md = p_class_get_method_from_name(fdl_cls, "DeleteFile", 1);
+        if (md && *(void**)md) plat_patch_jmp(*(void**)md, (void*)hook_FileDownLoader_DeleteFile);
+    }
+    void* up_cls = p_class_from_name(img, "Domains.UseCase.Profile", "UserProfileUseCase");
+    if (up_cls) {
+        void* dmp = p_class_get_method_from_name(up_cls, "GetDmmGamesMyProfileApi", 2);
+        if (dmp && *(void**)dmp) plat_patch_jmp(*(void**)dmp, (void*)hook_LinkAccountSuccess);
+    }
+    void* cli_cls = p_class_from_name(img, "Domains.UseCase.Client", "ClientUseCase");
+    if (cli_cls) {
+        void* se = p_class_get_method_from_name(cli_cls, "SendError", 2);
+        if (se && *(void**)se) plat_patch_jmp(*(void**)se, (void*)hook_ClientUseCase_SendError);
+    }
+    void* flc_cls = p_class_from_name(img, "Plugins.TxLib.FileManager", "FileListController");
+    if (flc_cls) {
+        const char* zero_fns[3] = { "IsNeedDownLoad", "IsNeedInstall", "CalcDownloadSize" };
+        for (int i = 0; i < 3; i++) {
+            void* m = p_class_get_method_from_name(flc_cls, zero_fns[i], 1);
+            if (m && *(void**)m) plat_patch_ret0(*(void**)m);
+        }
+    }
+    void* fpu_cls = p_class_from_name(img, "Plugins.TxLib.FileManager", "FilePathUtil");
+    if (fpu_cls) {
+        g_mi_get_local_data_path = p_class_get_method_from_name(fpu_cls, "get_LocalDataPath", 0);
+        void* m = p_class_get_method_from_name(fpu_cls, "LocalFilePath", 1);
+        if (m && *(void**)m) plat_patch_jmp(*(void**)m, (void*)hook_FilePathUtil_LocalFilePath);
+    }
+    void* ab_img = hook_common_find_image("UnityEngine.AssetBundleModule.dll");
+    if (ab_img) {
+        void* ab_cls = p_class_from_name(ab_img, "UnityEngine", "AssetBundle");
+        if (ab_cls) {
+            void* m_int = p_class_get_method_from_name(ab_cls, "LoadFromFileAsync_Internal", 3);
+            void* m_pub = p_class_get_method_from_name(ab_cls, "LoadFromFileAsync", 1);
+            if (m_int && *(void**)m_int && m_pub && *(void**)m_pub) {
+                p_ab_load_async_internal = (fn_ab_load_async_internal)(*(void**)m_int);
+                plat_patch_jmp(*(void**)m_pub, (void*)hook_AssetBundle_LoadFromFileAsync);
+            }
+        }
+    }
+
+    // F) Localized Opening PV Movie Hook (Common.Resource.PathUtility.GetOpeningMoviePath)
+    if (core_img) {
+        void* app_cls = p_class_from_name(core_img, "UnityEngine", "Application");
+        void* m_sa = app_cls ? p_class_get_method_from_name(app_cls, "get_streamingAssetsPath", 0) : NULL;
+        if (m_sa && *(void**)m_sa) p_app_get_streaming_assets_path = (fn_get_str_0)(*(void**)m_sa);
+    }
+    void* pu_cls = p_class_from_name(img, "Common.Resource", "PathUtility");
+    if (pu_cls) {
+        void* m_op = p_class_get_method_from_name(pu_cls, "GetOpeningMoviePath", 0);
+        if (m_op && *(void**)m_op) {
+            int ok = plat_patch_jmp(*(void**)m_op, (void*)hook_PathUtility_GetOpeningMoviePath);
+            plat_log("[v6hook] Hooked PathUtility.GetOpeningMoviePath ok=%d", ok);
+        }
+    }
+
+    // G) Platform-specific hooks (Win64 DGP args / Android DMM NavigationDrawer)
+    plat_install_os_hooks(img);
+
+    plat_log("[v6hook] All unified %s hooks installed cleanly on Unity main thread.", g_hcfg.platform);
+}

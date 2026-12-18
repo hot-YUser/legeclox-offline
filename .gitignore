@@ -1,0 +1,22 @@
+# Build outputs & generated binary assets (reproducible via tools/)
+out/
+generated/
+__pycache__/
+*.pyc
+*.o
+*.obj
+*.log
+*.apk
+*.exe
+*.dll
+*.so
+*.zip
+*.lcpack
+*.jks
+*.keystore
+save_data/
+user_data/
+*private*backup*/
+*.tmp
+.DS_Store
+Thumbs.db

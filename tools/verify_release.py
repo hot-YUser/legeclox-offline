@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""Automated regression & release integrity verifier for Legend Clover X v6.0.0 Offline Edition."""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+PW = b"ajR%Lv3x-_6W$c@E"
+
+
+def _find_build_tools() -> Path:
+    for env_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        v = os.environ.get(env_key)
+        if v:
+            dirs = sorted((Path(v) / "build-tools").glob("*"))
+            if dirs:
+                return dirs[-1]
+    for sdk in sorted(Path("/mnt/c/Users").glob("*/AppData/Local/Android/Sdk")):
+        dirs = sorted((sdk / "build-tools").glob("*"))
+        if dirs:
+            return dirs[-1]
+    return Path.home() / "Android" / "Sdk" / "build-tools" / "37.0.0"
+
+
+BUILD_TOOLS = _find_build_tools()
+APKSIGNER_JAR = BUILD_TOOLS / "lib" / "apksigner.jar"
+ZIPALIGN_EXE = BUILD_TOOLS / ("zipalign.exe" if (BUILD_TOOLS / "zipalign.exe").is_file() else "zipalign")
+
+
+WIN_CURL = Path("/mnt/c/Windows/System32/curl.exe")
+
+
+def http_req(url, method="GET", body=None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    # On WSL2 NAT, Windows .exe binaries listen on Windows loopback (127.0.0.1) which Linux sockets
+    # cannot reach directly; invoke Windows built-in curl.exe to hit the real shipped LegecloOffline.exe.
+    if os.name == "posix" and WIN_CURL.is_file():
+        cmd = [str(WIN_CURL), "-sS", "--max-time", "15", "-i", "-X", method]
+        if data is not None:
+            cmd += ["-H", "Content-Type: application/json", "-H", "Expect:", "--data-binary", "@-"]
+        cmd.append(url)
+        res = subprocess.run(cmd, input=data if data is not None else b"", capture_output=True, timeout=20)
+        if res.returncode != 0:
+            raise RuntimeError(f"curl.exe failed ({res.returncode}): {res.stderr.decode(errors='ignore')}")
+        raw = res.stdout
+        sep = raw.find(b"\r\n\r\n")
+        if sep < 0:
+            sep = raw.find(b"\n\n")
+            head, payload = raw[:sep], raw[sep + 2:]
+        else:
+            head, payload = raw[:sep], raw[sep + 4:]
+        lines = head.decode("iso-8859-1").splitlines()
+        status = int(lines[0].split()[1])
+        hdrs = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                hdrs[k.strip()] = v.strip()
+        return status, hdrs, payload
+
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def verify_masters():
+    print("[1/5] Verifying trilingual Master ZIP archives...")
+    meta = json.loads((REPO / "generated" / "master" / "master_meta.json").read_text(encoding="utf-8"))
+    char_samples = {}
+    for lang, info in meta["languages"].items():
+        zp = REPO / "generated" / "master" / info["zip_file"]
+        assert zp.is_file(), f"Missing {zp}"
+        with zipfile.ZipFile(zp, "r") as zf:
+            names = zf.namelist()
+            assert len(names) == 410, f"{lang}: expected 410 CSVs, got {len(names)}"
+            ver = zf.read("Version/Versions.csv", pwd=PW).decode("utf-8-sig")
+            assert "5.1.0" in ver, f"{lang}: Versions.csv missing 5.1.0"
+            ch = zf.read("Character/Character.csv", pwd=PW).decode("utf-8-sig")
+            assert len(ch.splitlines()) > 800, f"{lang}: Character.csv truncated"
+            char_samples[lang] = "\n".join(ch.splitlines()[:10])
+            ev = zf.read("Event/Event.csv", pwd=PW).decode("utf-8-sig")
+            assert "9999" in ev, f"{lang}: Event.csv missing 9999 date extension"
+            qc_lines = zf.read("QuestCampaign/QuestCampaign.csv", pwd=PW).decode("utf-8-sig").splitlines()
+            active_9999 = [ln for ln in qc_lines[2:] if "9999" in ln]
+            assert 1 <= len(active_9999) <= 6, f"{lang}: expected 4 curated active QuestCampaign rows, got {len(active_9999)}"
+    assert char_samples["ja"] != char_samples["zh-TW"], "zh-TW Character.csv not localized"
+    assert char_samples["ja"] != char_samples["en"], "en Character.csv not localized"
+    print("  PASS: 3 Master ZIPs verified (410 CSVs each, curated QuestCampaign, trilingual diff, 9999 dates)")
+
+
+def verify_assets_and_fonts():
+    print("[2/6] Verifying trilingual 5.1.0 core layers, asset union manifests, and portable Windows bundle...")
+    for plat in ("winr", "dgs"):
+        for suf in ("ja", "zh_tw", "en"):
+            p = REPO / "generated" / "asset_union" / f"fileInfo_{plat}_{suf}.json"
+            assert p.is_file() and p.stat().st_size > 1_000_000, f"Invalid {p}"
+            d = json.loads(p.read_text(encoding="utf-8"))
+            assert len(d.get("List", [])) > 10000, f"{p}: unexpected entry count"
+
+    # 3-language 5.1.0 core layer integrity (6 data.unity3d + 6 global-metadata.dat + 2 unity_core.zip + 3 OP videos)
+    core_root = REPO / "generated" / "core_lang"
+    for plat in ("android", "pc"):
+        for lang in ("ja", "zh-TW", "en"):
+            u3d = core_root / plat / lang / "data.unity3d"
+            meta = core_root / plat / lang / "global-metadata.dat"
+            assert u3d.is_file() and u3d.stat().st_size > 80_000_000, f"Invalid core data.unity3d: {u3d}"
+            assert meta.is_file() and meta.stat().st_size > 15_000_000, f"Invalid core global-metadata.dat: {meta}"
+    for lang, suf in (("zh-TW", "-tw"), ("en", "-en")):
+        uz = core_root / "android" / lang / "unity_core.zip"
+        assert uz.is_file() and uz.stat().st_size > 100_000_000, f"Invalid Android core zip: {uz}"
+        with zipfile.ZipFile(uz, "r") as zf:
+            znames = set(zf.namelist())
+            assert "assets/bin/Data/data.unity3d" in znames
+            assert "assets/bin/Data/Managed/Metadata/global-metadata.dat" in znames
+            assert zf.getinfo("assets/bin/Data/data.unity3d").compress_type == zipfile.ZIP_STORED
+            guid_val = zf.read("assets/bin/Data/unity_app_guid").decode("utf-8").strip()
+            assert guid_val.endswith(suf), f"Bad unity_app_guid in {uz}: {guid_val}"
+    for suf in ("ja", "zh_tw", "en"):
+        op = core_root / "common" / f"openingPv_{suf}.usm.bytes"
+        assert op.is_file() and op.stat().st_size > 30_000_000, f"Invalid OP video: {op}"
+
+    # Verify both Win64 and Android transplanted overlays (including .spriteatlas, .mat, .prefab)
+    om = json.loads((REPO / "generated" / "asset_union" / "overlay_manifest.json").read_text(encoding="utf-8"))
+    for lang_k, ov in (("zh-TW", "tw_overlay"), ("en", "en_overlay")):
+        assert len(om["winr"][lang_k]) > 5000, f"winr overlay {lang_k} too small"
+        assert len(om["dgs"][lang_k]) > 5000, f"dgs overlay {lang_k} too small"
+        assert "ui/components/pages/masterrank/images/rank100_label.png" in om["winr"][lang_k]
+        assert (REPO / "generated" / "winr_overlay" / ov / "ui/components/pages/gacha_new/uigacha_page.prefab").is_file()
+        assert (REPO / "generated" / "dgs_overlay" / ov / "ui/components/pages/gacha_new/uigacha_page.prefab").is_file()
+
+    # Verify reorganized 22-pack lcpack manifest
+    lcm = json.loads((REPO / "generated" / "asset_union" / "lcpack_manifest.json").read_text(encoding="utf-8"))
+    pack_ids = {p["id"] for p in lcm["packs"]}
+    for req_pid in ("lang-zh-tw-common", "lang-en-common", "lang-zh-tw-winr", "lang-en-winr", "lang-zh-tw-dgs", "lang-en-dgs"):
+        assert req_pid in pack_ids, f"Missing trilingual pack in lcpack_manifest.json: {req_pid}"
+
+    win_dir = REPO / "out" / "windows_v6.0.0"
+    assert win_dir.is_dir(), f"Missing Windows bundle: {win_dir}"
+    for root, dirs, files in os.walk(win_dir, followlinks=False):
+        for name in dirs + files:
+            p = Path(root) / name
+            assert not p.is_symlink(), f"Symlink/NTFS Junction forbidden in portable Windows bundle: {p}"
+    win_data = win_dir / "legeclox_cl_Data"
+    for req_file in (
+        win_dir / "LegecloOffline.exe",
+        win_dir / "legeclox_cl.exe",
+        win_dir / "version.dll",
+        win_dir / "core_data.zip",
+        win_data / "data.unity3d",
+        win_data / "il2cpp_data" / "Metadata" / "global-metadata.dat",
+        win_data / "Resources" / "unity default resources",
+    ):
+        assert req_file.is_file() and req_file.stat().st_size > 0, f"Missing/empty Windows runtime file: {req_file}"
+    assert not (win_dir / "locales").exists(), "Legacy locales/ ui_prefabs.json dir must not exist in Windows bundle"
+    assert list((win_data / "Plugins" / "x86_64").glob("*.dll")), "Missing Windows x86_64 native plugins"
+    assert any((win_data / "StreamingAssets").rglob("*")), "Empty Windows StreamingAssets directory"
+    print("  PASS: 6 fileInfo + 6 core data.unity3d/metadata + 2 unity_core.zip + 3 OP videos + 22-pack manifest + portable Windows bundle")
+
+
+def verify_zero_self_translation():
+    print("[3/6] Verifying ZERO self-translation and ZERO self-invention in repo...")
+    forbidden_files = [
+        REPO / "tools" / "extract_ui_prefabs.py",
+        REPO / "hook_common" / "ui_dict.c",
+        REPO / "locales" / "zh-TW" / "ui_prefabs.json",
+        REPO / "locales" / "en" / "ui_prefabs.json",
+    ]
+    for fp in forbidden_files:
+        assert not fp.exists(), f"Forbidden self-translation artifact still exists: {fp}"
+
+    forbidden_code_tokens = [
+        ("ACTIVE_CAMPAIGN_LABELS", REPO / "tools" / "build_master_i18n.py"),
+        ("ACTIVE_FRAGMENT_CAMPAIGN_LABELS", REPO / "tools" / "build_master_i18n.py"),
+        ("Offline_AllStars_510", REPO / "tools" / "build_server_seed.py"),
+        ("ui_dict_lookup", REPO / "hook_common" / "il2cpp_hooks.c"),
+        ("hook_TMP_ParseInputText", REPO / "hook_common" / "il2cpp_hooks.c"),
+        ("mo_event47_01", REPO / "offline_core" / "api.go"),
+        ("bgm_page_0064", REPO / "offline_core" / "api.go"),
+    ]
+    for tok, fp in forbidden_code_tokens:
+        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        assert tok not in txt, f"Forbidden token {tok!r} still found in {fp}"
+    print("  PASS: Zero self-translation dictionaries, zero runtime TMP/TextGenerator guesswork, zero invented banners")
+
+
+def verify_live_http_api():
+    print("[4/6] Verifying live HTTP server (LegecloOffline.exe) API suite...")
+    exe = REPO / "out" / "windows_v6.0.0" / "LegecloOffline.exe"
+    assert exe.is_file(), f"Missing {exe}"
+    port = 18599
+    tmp_save = REPO / "out" / "_verify_tmp_save"
+    shutil.rmtree(tmp_save, ignore_errors=True)
+    tmp_save.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [
+            str(exe),
+            "-port", str(port),
+            "-no-browser",
+            "-data", r"$LEGECLO_OFFLINE_DIR",
+            "-archive", r"$LEGECLO_ARCHIVE_DIR",
+            "-save", r"$LEGECLO_OFFLINE_DIR\out\_verify_tmp_save",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        base = f"http://127.0.0.1:{port}"
+        ready = False
+        for _ in range(30):
+            try:
+                st, _, _ = http_req(f"{base}/console/api/status")
+                if st == 200:
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.25)
+        assert ready, "LegecloOffline.exe did not start within timeout"
+
+        # 1. tell-me-domain + mandatory headers
+        st, hdrs, raw = http_req(f"{base}/v1/tell-me-domain", "POST", {})
+        h_low = {k.lower(): v for k, v in hdrs.items()}
+        assert st == 200 and raw.decode() == "prod", f"tell-me-domain failed: {st} {raw}"
+        assert "x-server-timestamp" in h_low and "x-allowed-time-difference" in h_low and "date" in h_low
+
+        # 2. Switch across all 3 languages and verify master GUID + ZIP
+        expected_guids = {
+            "ja": "60000000-0000-4000-8000-000000000001",
+            "zh-TW": "60000000-0000-4000-8000-000000000002",
+            "en": "60000000-0000-4000-8000-000000000003",
+        }
+        _, _, st_raw = http_req(f"{base}/console/api/status")
+        cfg = json.loads(st_raw)["config"]
+        for lang, exp_guid in expected_guids.items():
+            cfg["language"] = lang
+            st, _, _ = http_req(f"{base}/console/api/config", "POST", cfg)
+            assert st == 200
+            st, _, raw = http_req(f"{base}/v1/master_data/get_version")
+            guid = json.loads(raw)["result"]["MasterDataVersionGuid"]
+            assert guid == exp_guid, f"{lang}: expected {exp_guid}, got {guid}"
+            st, _, zbytes = http_req(f"{base}/{guid}.zip")
+            assert st == 200 and zbytes[:4] == b"PK\x03\x04", f"Bad zip for {lang}"
+
+        # 3. JP 5.1.0 Title Screen & BGM + master/load_master_data (official JP 4.5-4.23 NPick gachas, zero invented AllStars)
+        st, _, t_raw = http_req(f"{base}/v1/title/get_title_info")
+        assert st == 200
+        ti = json.loads(t_raw)["result"]
+        assert ti["background_prefab_name"] == "mo_title_fiveanniversary_01", f"Wrong 5.1 title bg: {ti}"
+        assert ti["bgm_resource_id"] == "bgm_page_0041", f"Wrong 5.1 title bgm: {ti}"
+
+        st, _, raw = http_req(f"{base}/v1/master/load_master_data")
+        assert st == 200
+        md = json.loads(raw)["result"]["master_gacha"]
+        assert len(md["gacha_group"]) >= 993
+        gids_all = {g["gacha_group_id"] for g in md["gacha_group"]}
+        assert "Offline_AllStars_510" not in gids_all, "Invented Offline_AllStars_510 must not exist"
+        g0 = md["gacha_group"][0]
+        assert g0["gacha_group_id"] == "NPick00297", f"Expected latest official JP 4.23 gacha NPick00297, got {g0['gacha_group_id']}"
+        assert g0["banner_resource_id"] == "gch_NPick00298"
+        assert g0["end_date"] == "9999/12/30 23:59:59"
+        assert all(not g.get("is_free", False) for g in md["gacha_group"]), "hide_red_dots must suppress is_free"
+        cfg["show_all_gachas"] = False
+        http_req(f"{base}/console/api/config", "POST", cfg)
+        st, _, raw_short = http_req(f"{base}/v1/master/load_master_data")
+        assert len(json.loads(raw_short)["result"]["master_gacha"]["gacha_group"]) <= 25
+        cfg["show_all_gachas"] = True
+        http_req(f"{base}/console/api/config", "POST", cfg)
+
+        # 4. user/load_user_data (Full Maxed default, 0 red dots, 15 daily rewards, TrainingNode, LegendMastery)
+        st, _, raw = http_req(f"{base}/v1/user/load_user_data", "POST", {})
+        assert st == 200
+        ud = json.loads(raw)["result"]
+        n_main = len(ud["CharacterList"]["mainCharacterList"])
+        n_supp = len(ud["CharacterList"]["supportCharacterList"])
+        assert n_main == 301 and n_supp == 138, f"Expected 301+138 chars, got {n_main}+{n_supp}"
+        assert ud["MissionProgressList"] == [] and ud["UserLoginBonusList"] == []
+        assert len(ud.get("daily_reward_received_list", [])) == 15, "Expected 15 daily_reward_received_list entries"
+        assert len(ud.get("TrainingNode", [])) > 10000, "Expected populated TrainingNode"
+        lm = ud.get("legend_mastery_list", {})
+        assert len(lm.get("legend_enhance_info_list", [])) == 120
+        assert lm.get("master_enhance_info", {}).get("master_mastery_level", 0) >= 40
+        assert len(lm.get("tenmei_enhance_info_list", [])) == 6
+        for it in ud["ItemList"]["AllItemList"]:
+            if str(it.get("master_item_id", "")).startswith("Item_Ticket_"):
+                assert it.get("has_expired_at") is True and it.get("expired_at", 0) > 0, f"Bad ticket ts: {it}"
+
+        # 5. console UI, mypage, oracle_liberator, gacha 10/10 SheetType=2, providing_ratio, history
+        st, _, ui_raw = http_req(f"{base}/ui")
+        assert st == 200 and (b"Legeclo" in ui_raw or b"Legend Clover" in ui_raw or b"<!doctype html>" in ui_raw)
+        st, _, raw = http_req(f"{base}/v1/user/load_mypage_data", "POST", {})
+        mp_res = json.loads(raw)["result"]
+        assert st == 200 and mp_res["present_count"] == 0
+        assert "guild_name" not in mp_res.get("guild_internal_data", {}), "Empty guild_name breaks SmallMenuViewModel"
+        st, _, raw = http_req(f"{base}/v1/oracle_liberator/update", "POST", {})
+        assert st == 200 and "oracle_liberator_into" in json.loads(raw)["result"]
+        st, _, raw = http_req(f"{base}/v1/user/receive_one_time_operation", "POST", {})
+        assert st == 200 and "CharacterList" in json.loads(raw)["result"]
+        st, _, raw = http_req(f"{base}/v1/gacha/list", "GET")
+        assert st == 200 and "UserAssetSelectPickCharacterList" in json.loads(raw)["result"]
+        st, _, raw = http_req(f"{base}/v1/master/load_gacha_providing_ratio?first_table_id=First_NPick00297_01&gacha_group_id=NPick00297")
+        assert st == 200 and len(json.loads(raw)["result"]["master_gacha"]["providing_ratio_item"]) > 50
+
+        for ggid in ("NPick00297", "Comeback_Pick90001"):
+            st, _, raw = http_req(
+                f"{base}/v1/gacha/roll",
+                "POST",
+                {"gachaGroupId": ggid, "gachaId": ggid + "_01", "buttonId": "10回"},
+            )
+            assert st == 200
+            ems = json.loads(raw)["result"]["GachaEmisions"]["GachaEmissions"]
+            assert len(ems) == 10, f"Expected 10 emissions for {ggid}"
+            assert all(e["SheetType"] == 2 for e in ems), f"All char rolls must have SheetType=2: {ems}"
+
+        st, _, raw = http_req(f"{base}/v1/gacha/emission_history", "POST", {})
+        assert st == 200
+        gh = json.loads(raw)["result"].get("gacha_emission_history", [])
+        assert len(gh) >= 20 and gh[0]["sheet_type"] == 2, f"Invalid gacha_emission_history: {gh[:2]}"
+
+        # 6. EOS missing image returns 404
+        st, _, _ = http_req(f"{base}/misc/game-info/a8RcSYvh3bYA.png")
+        assert st == 404, f"Expected 404 for missing misc png, got {st}"
+
+        # 7. Fresh Start progression flow + sub-modes + 4.3.0 import normalizer
+        st, _, exp_raw = http_req(f"{base}/console/api/save/export")
+        assert st == 200 and len(exp_raw) > 100_000
+        st, _, _ = http_req(f"{base}/console/api/save/reset", "POST", {"mode": "fresh"})
+        assert st == 200
+        st, _, st_after = http_req(f"{base}/console/api/status")
+        assert json.loads(st_after)["config"]["unlimited_stamina"] is False, "Fresh reset should disable unlimited_stamina"
+        st, _, fresh_raw = http_req(f"{base}/v1/user/load_user_data", "POST", {})
+        fresh_ud = json.loads(fresh_raw)["result"]
+        assert len(fresh_ud["CharacterList"]["mainCharacterList"]) < 20
+        starter_cid = fresh_ud["CharacterList"]["mainCharacterList"][0]["master_character_id"]
+
+        st, _, raw = http_req(f"{base}/v1/quest/start", "POST", {"quest_id": "10101"})
+        assert st == 200 and "quest_seed" in json.loads(raw)["result"]
+        st, _, raw = http_req(f"{base}/v1/battle/start", "POST", {"quest_id": "10101"})
+        bid = json.loads(raw)["result"]["battle_id"]
+        st, _, raw = http_req(f"{base}/v1/battle/win", "POST", {"battle_id": bid})
+        bw = json.loads(raw)["result"]
+        assert st == 200 and bw["quest_result_temp"]["add_user_rank_exp"] > 0
+        st, _, _ = http_req(f"{base}/v1/quest/end", "POST", {"quest_id": "10101"})
+        assert st == 200
+
+        st, _, raw = http_req(f"{base}/v1/character/enhance", "POST", {"characterId": starter_cid, "itemList": [{"amount": 10}]})
+        assert st == 200
+        enh_chars = json.loads(raw)["result"]["player_all_asset"]["MainCharacter"]
+        c0 = [c for c in enh_chars if c["master_character_id"] == starter_cid][0]
+        assert c0["level"] >= 11 and c0["TotalBattlePower"] > 500
+        st, _, _ = http_req(f"{base}/v1/character/break_limit", "POST", {"characterId": starter_cid})
+        assert st == 200
+        st, _, _ = http_req(f"{base}/v1/preset/update_formation", "POST", {"presetMasterId": "P1", "formationParameter": []})
+        assert st == 200
+        st, _, _ = http_req(f"{base}/v1/shop/exchange", "POST", {"master_item_id": "Item_Currency_Gold", "count": 500})
+        assert st == 200
+        st, _, raw = http_req(f"{base}/v1/story/read", "POST", {"story_id": "1001", "master_character_id": starter_cid})
+        assert st == 200 and json.loads(raw)["result"]["CharacterStory"]["StoryId"] == "1001"
+        for sub_ep in ("abyssal_maze/update", "board_game/roll", "slot/play"):
+            st, _, _ = http_req(f"{base}/v1/{sub_ep}", "POST", {})
+            assert st == 200
+
+        # Synthetic TW 4.3.0 personal save import normalizer check
+        tw430_sample = {
+            "UserData": {"id": 999, "name": "Test430", "level": 80, "exp": 50000, "stamina": 120},
+            "CharacterList": {"mainCharacterList": fresh_ud["CharacterList"]["mainCharacterList"][:2], "supportCharacterList": []},
+            "ItemList": {"AllItemList": [{"master_item_id": "Item_Ticket_Gacha_01", "amount": 5, "has_expired_at": False, "expired_at": 0}], "EquipmentList": [], "amulet_list": []},
+        }
+        st, _, _ = http_req(f"{base}/console/api/save/import", "POST", tw430_sample)
+        assert st == 200
+        st, _, norm_raw = http_req(f"{base}/v1/user/load_user_data", "POST", {})
+        norm_ud = json.loads(norm_raw)["result"]
+        assert "legend_mastery_list" in norm_ud and "SubQuestSkipFilter" in norm_ud
+        assert len(norm_ud.get("all_character_max_status_list", [])) > 400
+        t0 = norm_ud["ItemList"]["AllItemList"][0]
+        assert t0["has_expired_at"] is True and t0["expired_at"] == 253402214399
+
+        # Restore exported full_max save
+        st, _, _ = http_req(f"{base}/console/api/save/import", "POST", json.loads(exp_raw))
+        assert st == 200
+        st, _, restored_raw = http_req(f"{base}/v1/user/load_user_data", "POST", {})
+        assert len(json.loads(restored_raw)["result"]["CharacterList"]["mainCharacterList"]) == 301
+
+        print("  PASS: Live HTTP API suite passed (auth, 3x lang/master, 439 chars, 15 daily rewards, 10/10 SheetType=2 gacha, growth, sub-modes, 4.3.0 normalizer)")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        shutil.rmtree(tmp_save, ignore_errors=True)
+
+
+def verify_apks():
+    print("[5/6] Verifying dual-package Android APKs...")
+    apks = [
+        REPO / "out" / "legeclo-v6.0.0-arm64.apk",
+        REPO / "out" / "legeclo-v6.0.0-offline-arm64.apk",
+    ]
+    for apk in apks:
+        assert apk.is_file(), f"Missing APK: {apk}"
+        res = subprocess.run(
+            ["java", "-jar", str(APKSIGNER_JAR), "verify", str(apk)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res.returncode == 0, f"apksigner verify failed for {apk}: {res.stderr}"
+        win_apk = subprocess.check_output(["wslpath", "-w", str(apk)], stdin=subprocess.DEVNULL).decode().strip()
+        res_al = subprocess.run(
+            [str(ZIPALIGN_EXE), "-c", "-P", "16", "4", win_apk],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res_al.returncode == 0, f"zipalign 16KB check failed for {apk}: {res_al.stderr}"
+        with zipfile.ZipFile(apk, "r") as zf:
+            names = set(zf.namelist())
+            for req in (
+                "classes.dex",
+                "classes2.dex",
+                "classes3.dex",
+                "lib/arm64-v8a/libv6hook.so",
+                "assets/bin/Data/data.unity3d",
+                "assets/offline_master/master_ja.zip",
+                "assets/offline_master/master_zh_tw.zip",
+                "assets/offline_master/master_en.zip",
+                "assets/offline_seed/full_max_user_data.json",
+                "assets/offline_seed/master_load_ja.json.gz",
+                "assets/offline_asset_union/fileInfo_dgs_ja.json",
+                "assets/offline_locales/zh-TW/console.json",
+            ):
+                assert req in names, f"{apk.name} missing {req}"
+            assert "assets/offline_locales/zh-TW/ui_prefabs.json" not in names, f"{apk.name} must not bundle ui_prefabs.json"
+            assert "assets/offline_locales/en/ui_prefabs.json" not in names, f"{apk.name} must not bundle ui_prefabs.json"
+        print(f"  PASS: {apk.name} ({apk.stat().st_size:,} B) signed V1+V2+V3, 16KB aligned, all assets present")
+
+
+def verify_no_secrets():
+    print("[6/6] Scanning repo source files for accidental secrets/PII...")
+    bad_patterns = [
+        re.compile(r"linklikeoffline", re.IGNORECASE),
+        re.compile(r"private_user_backup", re.IGNORECASE),
+        re.compile(r"dmmAccessToken\s*[:=]\s*\"(?!offline)", re.IGNORECASE),
+    ]
+    checked = 0
+    for root, dirs, files in os.walk(REPO):
+        dirs[:] = [d for d in dirs if d not in (".git", "out", "generated", "__pycache__")]
+        for fn in files:
+            p = Path(root) / fn
+            if p.suffix.lower() in (".so", ".dll", ".exe", ".apk", ".png", ".jpg", ".zip", ".gz", ".unity3d"):
+                continue
+            if p.name == "verify_release.py":
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            checked += 1
+            for pat in bad_patterns:
+                m = pat.search(text)
+                assert not m, f"Secret/PII pattern {pat.pattern} found in {p}"
+    print(f"  PASS: Scanned {checked} source files, zero secrets/PII detected")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--skip-apks", action="store_true")
+    args = ap.parse_args()
+
+    verify_masters()
+    verify_assets_and_fonts()
+    verify_zero_self_translation()
+    verify_live_http_api()
+    if not args.skip_apks:
+        verify_apks()
+    else:
+        print("[5/6] Skipped APK checks (--skip-apks)")
+    verify_no_secrets()
+    print("\nALL REGRESSION CHECKS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

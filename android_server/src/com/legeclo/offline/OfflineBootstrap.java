@@ -1,0 +1,198 @@
+package com.legeclo.offline;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.drawable.GradientDrawable;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+public final class OfflineBootstrap {
+    private static final String TAG = "LegecloOffline";
+    private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
+
+    public static void startCoreService(Context ctx, boolean forceRestart) {
+        Context app = ctx.getApplicationContext();
+        File sharedRoot = OfflineConfig.resolveSharedRoot(app);
+        seedRootManifest(app, sharedRoot);
+        try {
+            Intent it = new Intent(app, OfflineCoreService.class);
+            if (forceRestart) {
+                it.putExtra(OfflineCoreService.EXTRA_RESTART, true);
+            }
+            app.startService(it);
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to start OfflineCoreService", t);
+        }
+    }
+
+    public static JSONObject ensureStartedAndFetchConfig(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        int port = OfflineConfig.resolvePort(app);
+        startCoreService(app, false);
+        Future<JSONObject> fut = IO_EXEC.submit(() -> {
+            if (!CoreApiClient.waitReady(port, 5000)) {
+                return null;
+            }
+            try {
+                JSONObject st = CoreApiClient.getJson(port, "/console/api/status");
+                return st.optJSONObject("config");
+            } catch (Throwable t) {
+                Log.w(TAG, "Fetch config failed: " + t.getMessage());
+                return null;
+            }
+        });
+        try {
+            return fut.get(6, TimeUnit.SECONDS);
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureStartedAndFetchConfig timeout: " + t.getMessage());
+            return null;
+        }
+    }
+
+    public static void onUnityActivityCreate(Context ctx) {
+        try {
+            Context app = ctx.getApplicationContext();
+            int port = OfflineConfig.resolvePort(app);
+            JSONObject cfg = ensureStartedAndFetchConfig(app);
+            String rawLang = cfg != null ? cfg.optString("language", OfflineConfig.detectSystemGameLang()) : OfflineConfig.detectSystemGameLang();
+            String lang = OfflineConfig.normalizeGameLang(rawLang);
+            boolean hideDots = cfg == null || cfg.optBoolean("hide_red_dots", true);
+            boolean showShortcut = cfg == null || cfg.optBoolean("show_console_shortcut", true);
+
+            File sharedRoot = OfflineConfig.resolveSharedRoot(app);
+            String nativeDir = app.getApplicationInfo().nativeLibraryDir;
+            String il2cppPath = nativeDir + "/libil2cpp.so";
+            String unityPath = nativeDir + "/libunity.so";
+            String apkPath = app.getPackageCodePath();
+            String langCoreZip = resolveLangCoreZip(sharedRoot, lang);
+            NativeHook.armForUnity(
+                    port,
+                    lang,
+                    sharedRoot.getAbsolutePath(),
+                    hideDots,
+                    il2cppPath,
+                    unityPath,
+                    apkPath,
+                    langCoreZip);
+            if (ctx instanceof Activity && showShortcut) {
+                attachConsoleShortcut((Activity) ctx);
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "onUnityActivityCreate failed", t);
+        }
+    }
+
+    public static String resolveLangCoreZip(File sharedRoot, String normLang) {
+        if (sharedRoot == null || normLang == null || "ja".equals(normLang)) {
+            return "";
+        }
+        String folder = "en".equals(normLang) ? "en" : "zh-TW";
+        File[] cands = new File[] {
+                new File(new File(new File(new File(sharedRoot, "dgs"), "core_lang"), folder), "unity_core.zip"),
+                new File(new File(new File(new File(sharedRoot, "core_lang"), "dgs"), folder), "unity_core.zip"),
+                new File(new File(new File(new File(sharedRoot, "core_lang"), "android"), folder), "unity_core.zip"),
+        };
+        for (File c : cands) {
+            if (c.isFile() && c.length() > 10_000_000L && c.canRead()) {
+                return c.getAbsolutePath();
+            }
+        }
+        Log.w(TAG, "Localized unity_core.zip not found for " + folder + " under " + sharedRoot);
+        return "";
+    }
+
+    private static void attachConsoleShortcut(final Activity act) {
+        try {
+            View decor = act.getWindow() != null ? act.getWindow().getDecorView() : null;
+            if (!(decor instanceof ViewGroup)) return;
+            final ViewGroup root = (ViewGroup) decor;
+            root.post(() -> {
+                try {
+                    if (root.findViewWithTag("legeclo_console_pill") != null) return;
+                    float d = act.getResources().getDisplayMetrics().density;
+                    int sz = Math.round(30 * d);
+                    int margin = Math.round(8 * d);
+
+                    TextView pill = new TextView(act);
+                    pill.setTag("legeclo_console_pill");
+                    pill.setText("≡");
+                    pill.setTextColor(0xE6FFFFFF);
+                    pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                    pill.setGravity(Gravity.CENTER);
+                    pill.setAlpha(0.42f);
+
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setShape(GradientDrawable.OVAL);
+                    bg.setColor(0x991C2430);
+                    bg.setStroke(Math.max(1, Math.round(d)), 0x66FFFFFF);
+                    pill.setBackground(bg);
+
+                    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(sz, sz);
+                    lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+                    lp.rightMargin = margin;
+                    pill.setLayoutParams(lp);
+                    pill.setOnClickListener(v -> {
+                        Intent it = new Intent(act, OfflineConsoleActivity.class);
+                        it.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                        act.startActivity(it);
+                    });
+                    root.addView(pill);
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void seedRootManifest(Context app, File sharedRoot) {
+        if (!OfflineConfig.hasStorageAccess()) return;
+        try {
+            File[] cands = new File[] {
+                    new File(new File(sharedRoot, "dgs"), "dgs"),
+                    new File(new File(sharedRoot, "jp_dgs"), "dgs"),
+                    new File(new File(sharedRoot, "data"), "dgs"),
+            };
+            File src = null;
+            for (File c : cands) {
+                if (c.isFile() && c.length() > 0 && c.canRead()) {
+                    src = c;
+                    break;
+                }
+            }
+            if (src == null) return;
+            File resDir = new File(app.getFilesDir(), "resource");
+            if (!resDir.exists()) resDir.mkdirs();
+            File dst = new File(resDir, "dgs");
+            if (dst.isFile() && dst.length() == src.length()) return;
+            FileInputStream in = new FileInputStream(src);
+            FileOutputStream out = new FileOutputStream(dst);
+            try {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            } finally {
+                in.close();
+                out.close();
+            }
+            Log.i(TAG, "Seeded local dgs manifest (" + dst.length() + " B)");
+        } catch (Throwable t) {
+            Log.w(TAG, "seedRootManifest skipped: " + t.getMessage());
+        }
+    }
+}

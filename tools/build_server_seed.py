@@ -1,0 +1,1127 @@
+#!/usr/bin/env python3
+"""
+Compile pre-indexed offline server seed data for BOTH Windows (Go) and Android (Java)
+from JP 5.1.0 Master CSVs + rescued TW/EN live server master_load_master_data & announcements.
+
+Outputs in $LEGECLO_OFFLINE_DIR\generated\seed\:
+  - full_max_user_data.json     : Default v6.0.0 Full Maxed Mode account (439 playable chars,
+                                  all stories/climax/engages/quests/items/BGs/BGMs unlocked,
+                                  all missions & notices read -> zero red dots)
+  - fresh_start_user_data.json  : Clean Lv.1 starter account for Fresh Start Mode
+  - game_catalog.json           : Compact lookup tables for dynamic gameplay endpoints
+                                  (gacha rolling, battle drops, character enhance, shop, etc.)
+  - master_load_ja.json         : /v1/master/load_master_data (all official gachas extended to 9999 +
+  - master_load_zh_tw.json        official JP 4.5-4.23 NPick gachas imported verbatim in Japanese)
+  - master_load_en.json
+  - announcements_ja.json       : /v1/announcement/get_all/{plat} with local URL placeholders
+  - announcements_zh_tw.json
+  - announcements_en.json
+"""
+import csv
+import io
+import json
+import os
+import re
+import time
+import zipfile
+
+ARCHIVE = "$LEGECLO_ARCHIVE_DIR/server_data"
+JP_MASTER_ZIP = os.path.join(ARCHIVE, "jp/master_jp_bc7b8e3c-061c-4342-9c53-29eface791f0.zip")
+TW_MASTER_LOAD = os.path.join(ARCHIVE, "live_api_captures/master_load_master_data.json")
+EN_MASTER_LOAD = os.path.join(ARCHIVE, "live_api_captures/en/master_load_master_data.json")
+TW_ANN = os.path.join(ARCHIVE, "live_api_captures/announcement_get_all_dgs.json")
+EN_ANN = os.path.join(ARCHIVE, "live_api_captures/en/announcement_get_all_dgs.json")
+OUT_DIR = "$LEGECLO_OFFLINE_DIR/generated/seed"
+PW = b"ajR%Lv3x-_6W$c@E"
+
+NOW_UNIX = 1797454104
+FOREVER_UNIX = 253402214399  # 9999-12-30 23:59:59 UTC
+FOREVER_STR = "9999-12-30 23:59:59"
+
+
+def read_csv_dicts(zf, path):
+    if path not in zf.namelist():
+        return []
+    rows = list(csv.reader(io.StringIO(zf.read(path, pwd=PW).decode("utf-8-sig", errors="replace"))))
+    if len(rows) < 3:
+        return []
+    hdr = rows[1]
+    out = []
+    for r in rows[2:]:
+        if not r or not any(c.strip() for c in r):
+            continue
+        d = {hdr[i]: (r[i] if i < len(r) else "") for i in range(len(hdr)) if hdr[i]}
+        out.append(d)
+    return out
+
+
+def safe_int(v, default=0):
+    try:
+        return int(float(str(v).strip()))
+    except Exception:
+        return default
+
+
+def build_status_block(hp, patk, pdef, matk, mdef, dex, pmatk=0):
+    return {
+        "Hp": hp,
+        "PhysicalAttack": patk,
+        "PhysicalDefence": pdef,
+        "MagicalAttack": matk,
+        "MagicalDefence": mdef,
+        "Technique": dex,
+        "PhysicalAndMagicalAttack": pmatk,
+    }
+
+
+def make_main_char(uid, cid, init_row, maxed=True):
+    base_hp = max(100, safe_int(init_row.get("HP"), 300))
+    base_atk = max(20, safe_int(init_row.get("ATK"), 40))
+    base_def = max(15, safe_int(init_row.get("DEF"), 25))
+    base_matk = max(15, safe_int(init_row.get("MATK"), 25))
+    base_mdef = max(15, safe_int(init_row.get("MDEF"), 25))
+    base_dex = max(15, safe_int(init_row.get("DEX"), 25))
+
+    if maxed:
+        lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 3
+        lv_s = build_status_block(base_hp * 18, base_atk * 14, base_def * 12, base_matk * 14, base_mdef * 12, base_dex * 10)
+        bl_s = build_status_block(base_hp * 3, base_atk * 3, base_def * 2, base_matk * 3, base_mdef * 2, base_dex * 2)
+        cls_s = build_status_block(1200, 80, 50, 80, 50, 30)
+        fav_s = build_status_block(400, 40, 30, 40, 30, 20)
+        mem_p = build_status_block(60, 90, 60, 90, 60, 0)
+        tb_p = build_status_block(70, 50, 50, 50, 50, 50)
+        mr_p = build_status_block(10, 10, 10, 10, 10, 10, 10)
+        tot = build_status_block(
+            int((lv_s["Hp"] + bl_s["Hp"] + cls_s["Hp"] + fav_s["Hp"]) * 2.4),
+            int((lv_s["PhysicalAttack"] + bl_s["PhysicalAttack"] + cls_s["PhysicalAttack"] + fav_s["PhysicalAttack"]) * 2.5),
+            int((lv_s["PhysicalDefence"] + bl_s["PhysicalDefence"] + cls_s["PhysicalDefence"] + fav_s["PhysicalDefence"]) * 2.2),
+            int((lv_s["MagicalAttack"] + bl_s["MagicalAttack"] + cls_s["MagicalAttack"] + fav_s["MagicalAttack"]) * 2.5),
+            int((lv_s["MagicalDefence"] + bl_s["MagicalDefence"] + cls_s["MagicalDefence"] + fav_s["MagicalDefence"]) * 2.2),
+            int((lv_s["Technique"] + bl_s["Technique"] + cls_s["Technique"] + fav_s["Technique"]) * 1.6),
+        )
+        bp = (tot["Hp"] // 3) + tot["PhysicalAttack"] * 2 + tot["MagicalAttack"] * 2 + tot["PhysicalDefence"] + tot["MagicalDefence"] + tot["Technique"]
+    else:
+        lv, exp, bl, fav, fav_exp, cls_lv = 1, 0, 1, 1, 0, 0
+        lv_s = build_status_block(base_hp, base_atk, base_def, base_matk, base_mdef, base_dex)
+        bl_s = build_status_block(0, 0, 0, 0, 0, 0)
+        cls_s = build_status_block(0, 0, 0, 0, 0, 0)
+        fav_s = build_status_block(0, 0, 0, 0, 0, 0)
+        mem_p = build_status_block(0, 0, 0, 0, 0, 0)
+        tb_p = build_status_block(0, 0, 0, 0, 0, 0)
+        mr_p = build_status_block(0, 0, 0, 0, 0, 0)
+        tot = dict(lv_s)
+        bp = max(500, tot["Hp"] + tot["PhysicalAttack"] * 2 + tot["MagicalAttack"] * 2)
+
+    zero = build_status_block(0, 0, 0, 0, 0, 0)
+    return {
+        "id": uid,
+        "player_account_id": 100001,
+        "master_character_id": cid,
+        "master_status_code": "ユーザ用1",
+        "level": lv,
+        "exp": exp,
+        "DateOfAcquisition": NOW_UNIX,
+        "break_limit": bl,
+        "favorability_level": fav,
+        "favorability_exp": fav_exp,
+        "class_level": cls_lv,
+        "is_new": False,
+        "battle_join_count": 10 if maxed else 0,
+        "skill_cost_limit": 6,
+        "StatusList": {
+            "TotalStatus": tot,
+            "CharacterLevelStatus": lv_s,
+            "CurrentBreakLimitStatus": bl_s,
+            "TrainingBoardStatusValue": zero,
+            "MemoryBookStatusPercent": mem_p,
+            "TrainingBoardStatusPercent": tb_p,
+            "MasterRankStatusPercent": mr_p,
+            "LegendMasteryPercent": zero,
+            "FavorabilityStatus": fav_s,
+            "ClassUpStatus": cls_s,
+            "TenmeiMasteryEnhancementUpStatus": zero,
+        },
+        "AdditionalStatus": zero,
+        "TotalBattlePower": bp,
+    }
+
+
+def make_support_char(uid, cid, init_row, maxed=True):
+    base_hp = max(100, safe_int(init_row.get("HP"), 300))
+    base_atk = max(20, safe_int(init_row.get("ATK"), 40))
+    base_def = max(15, safe_int(init_row.get("DEF"), 25))
+    base_matk = max(15, safe_int(init_row.get("MATK"), 25))
+    base_mdef = max(15, safe_int(init_row.get("MDEF"), 25))
+    base_dex = max(15, safe_int(init_row.get("DEX"), 25))
+
+    if maxed:
+        lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 3
+        lv_s = build_status_block(base_hp * 18, base_atk * 14, base_def * 12, base_matk * 14, base_mdef * 12, base_dex * 10)
+        bl_s = build_status_block(base_hp * 3, base_atk * 3, base_def * 2, base_matk * 3, base_mdef * 2, base_dex * 2)
+        cls_s = build_status_block(1200, 80, 50, 80, 50, 30)
+        fav_s = build_status_block(400, 40, 30, 40, 30, 20)
+        mem_p = build_status_block(60, 90, 60, 90, 60, 0)
+        tb_p = build_status_block(50, 50, 50, 50, 50, 50)
+        mr_p = build_status_block(10, 10, 10, 10, 10, 10, 10)
+        base_tot = build_status_block(
+            lv_s["Hp"] + bl_s["Hp"] + cls_s["Hp"] + fav_s["Hp"],
+            lv_s["PhysicalAttack"] + bl_s["PhysicalAttack"] + cls_s["PhysicalAttack"] + fav_s["PhysicalAttack"],
+            lv_s["PhysicalDefence"] + bl_s["PhysicalDefence"] + cls_s["PhysicalDefence"] + fav_s["PhysicalDefence"],
+            lv_s["MagicalAttack"] + bl_s["MagicalAttack"] + cls_s["MagicalAttack"] + fav_s["MagicalAttack"],
+            lv_s["MagicalDefence"] + bl_s["MagicalDefence"] + cls_s["MagicalDefence"] + fav_s["MagicalDefence"],
+            lv_s["Technique"] + bl_s["Technique"] + cls_s["Technique"] + fav_s["Technique"],
+        )
+        tot = build_status_block(
+            int(base_tot["Hp"] * 2.2),
+            int(base_tot["PhysicalAttack"] * 2.3),
+            int(base_tot["PhysicalDefence"] * 2.1),
+            int(base_tot["MagicalAttack"] * 2.3),
+            int(base_tot["MagicalDefence"] * 2.1),
+            int(base_tot["Technique"] * 1.5),
+        )
+        bp = (tot["Hp"] // 3) + tot["PhysicalAttack"] * 2 + tot["MagicalAttack"] * 2 + tot["PhysicalDefence"] + tot["MagicalDefence"] + tot["Technique"]
+    else:
+        lv, exp, bl, fav, fav_exp, cls_lv = 1, 0, 1, 1, 0, 0
+        lv_s = build_status_block(base_hp, base_atk, base_def, base_matk, base_mdef, base_dex)
+        bl_s = build_status_block(0, 0, 0, 0, 0, 0)
+        cls_s = build_status_block(0, 0, 0, 0, 0, 0)
+        fav_s = build_status_block(0, 0, 0, 0, 0, 0)
+        mem_p = build_status_block(0, 0, 0, 0, 0, 0)
+        tb_p = build_status_block(0, 0, 0, 0, 0, 0)
+        mr_p = build_status_block(0, 0, 0, 0, 0, 0)
+        base_tot = dict(lv_s)
+        tot = dict(lv_s)
+        bp = max(500, tot["Hp"] + tot["PhysicalAttack"] * 2 + tot["MagicalAttack"] * 2)
+
+    zero = build_status_block(0, 0, 0, 0, 0, 0)
+    return {
+        "id": uid,
+        "player_account_id": 100001,
+        "master_character_id": cid,
+        "LinkedCharacterType": 0,
+        "LinkedCharacterId": "",
+        "master_status_code": "ユーザ用サポート1",
+        "level": lv,
+        "exp": exp,
+        "break_limit": bl,
+        "DateOfAcquisition": NOW_UNIX,
+        "favorability_level": fav,
+        "favorability_exp": fav_exp,
+        "class_level": cls_lv,
+        "is_new": False,
+        "battle_join_count": 10 if maxed else 0,
+        "StatusList": {
+            "TotalStatus": tot,
+            "CharacterLevelStatus": lv_s,
+            "CurrentBreakLimitStatus": bl_s,
+            "TrainingBoardStatusValue": zero,
+            "MemoryBookStatusPercent": mem_p,
+            "TrainingBoardStatusPercent": tb_p,
+            "MasterRankStatusPercent": mr_p,
+            "LegendMasteryStatusPercent": zero,
+            "FavorabilityStatus": fav_s,
+            "ClassUpStatus": cls_s,
+            "total_base_status": base_tot,
+        },
+        "additional_status": zero,
+        "CharaBattlePower": bp,
+        "additional_link_soldier_type_list": [1, 2, 3, 4, 5, 6, 7, 8] if maxed else [],
+    }
+
+
+# Official JP 4.5.0-4.23.0 NPick gachas (regular update imported verbatim in Japanese from official
+# JP web news post_214..261, Shop/GoodsTable.csv Gacha Medals, and verified ui/gacha/banner/gch_npick00238..00298.png).
+# Tuple: (banner_num, gacha_group_id, official_jp_name, tab_name, pickup_char_ids, medal_item_id, start_date)
+JP_45_TO_51_OFFICIAL_GACHAS = [
+    (238, "NPick00237", "クリスマスガチャ2025（イゾルデ/アンドロメダ）", "xmas2025", ["Ch016802106", "Ch012604103"], "Item_Gacha_Medal_0445", "2025/12/16 12:00:00"),
+    (239, "NPick00238", "クリスマスガチャ2025（イゾルデ）", "xmas2025PU1", ["Ch016802106"], "Item_Gacha_Medal_0445", "2025/12/16 12:00:00"),
+    (240, "NPick00239", "クリスマスガチャ2025（アンドロメダ）", "xmas2025PU2", ["Ch012604103"], "Item_Gacha_Medal_0445", "2025/12/16 12:00:00"),
+    (241, "NPick00240", "深淵の来訪者ガチャ（ベルゼビュート）", "abyss_beelzebub", ["Ch018600108"], "Item_Gacha_Medal_0452", "2025/12/23 12:00:00"),
+    (242, "NPick00241", "お正月ガチャ2026（ジークフリート/ソル/ブリュンヒルデ）", "newyear2026", ["Ch000408101", "Ch009604102", "Ch009804201"], "Item_Gacha_Medal_0450", "2025/12/31 00:00:00"),
+    (243, "NPick00242", "お正月ガチャ2026（ジークフリート）", "newyear2026PU1", ["Ch000408101"], "Item_Gacha_Medal_0450", "2025/12/31 00:00:00"),
+    (244, "NPick00243", "お正月ガチャ2026（ソル）", "newyear2026PU2", ["Ch009604102"], "Item_Gacha_Medal_0450", "2025/12/31 00:00:00"),
+    (245, "NPick00244", "お正月ガチャ2026（ブリュンヒルデ）", "newyear2026PU3", ["Ch009804201"], "Item_Gacha_Medal_0450", "2025/12/31 00:00:00"),
+    (246, "NPick00245", "新キャラピックアップガチャ（静御前/源義経）", "shizuka_yoshitsune", ["Ch019200105", "Ch019300101"], "Item_Gacha_Medal_0454", "2026/01/13 12:00:00"),
+    (247, "NPick00246", "新キャラピックアップガチャ（静御前）", "shizukaPU", ["Ch019200105"], "Item_Gacha_Medal_0454", "2026/01/13 12:00:00"),
+    (248, "NPick00247", "新キャラピックアップガチャ（源義経）", "yoshitsunePU", ["Ch019300101"], "Item_Gacha_Medal_0454", "2026/01/13 12:00:00"),
+    (249, "NPick00248", "ましまろコラボガチャ（朝霞汐/エリザベート・バートリ/リヤナ）", "mashimaro2026", ["Ch019500104", "Ch001603105", "Ch015702205"], "Item_Gacha_Medal_0456", "2026/01/27 12:00:00"),
+    (250, "NPick00249", "ましまろコラボガチャ（朝霞汐）", "mashimaroPU1", ["Ch019500104"], "Item_Gacha_Medal_0456", "2026/01/27 12:00:00"),
+    (251, "NPick00250", "ましまろコラボガチャ（エリザベート・バートリ）", "mashimaroPU2", ["Ch001603105"], "Item_Gacha_Medal_0456", "2026/01/27 12:00:00"),
+    (252, "NPick00251", "ましまろコラボガチャ（リヤナ）", "mashimaroPU3", ["Ch015702205"], "Item_Gacha_Medal_0456", "2026/01/27 12:00:00"),
+    (253, "NPick00252", "バレンタインガチャ2026（クローデット/アナスタシア）", "valentine2026", ["Ch014804108", "Ch003008107"], "Item_Gacha_Medal_0458", "2026/02/10 12:00:00"),
+    (254, "NPick00253", "バレンタインガチャ2026（アナスタシア）", "valentine2026PU1", ["Ch003008107"], "Item_Gacha_Medal_0458", "2026/02/10 12:00:00"),
+    (255, "NPick00254", "バレンタインガチャ2026（クローデット）", "valentine2026PU2", ["Ch014804108"], "Item_Gacha_Medal_0458", "2026/02/10 12:00:00"),
+    (256, "NPick00255", "新キャラピックアップガチャ（トリスタン（第2部）/ガラハッド（第2部））", "tristan_galahad", ["Ch002303106", "Ch002702102"], "Item_Gacha_Medal_0462", "2026/02/24 12:00:00"),
+    (257, "NPick00256", "新キャラピックアップガチャ（トリスタン（第2部））", "tristanPU", ["Ch002303106"], "Item_Gacha_Medal_0462", "2026/02/24 12:00:00"),
+    (258, "NPick00257", "新キャラピックアップガチャ（ガラハッド（第2部））", "galahadPU", ["Ch002702102"], "Item_Gacha_Medal_0462", "2026/02/24 12:00:00"),
+    (259, "NPick00258", "れじぇくろ学園ガチャ2026前編（カティア/ガブリエル）", "school2026_1", ["Ch014905101", "Ch009405204"], "Item_Gacha_Medal_0464", "2026/03/10 12:00:00"),
+    (260, "NPick00259", "れじぇくろ学園ガチャ2026前編（カティア）", "school2026_1PU1", ["Ch014905101"], "Item_Gacha_Medal_0464", "2026/03/10 12:00:00"),
+    (261, "NPick00260", "れじぇくろ学園ガチャ2026前編（ガブリエル）", "school2026_1PU2", ["Ch009405204"], "Item_Gacha_Medal_0464", "2026/03/10 12:00:00"),
+    (262, "NPick00261", "れじぇくろ学園ガチャ2026後編（ナディア/スネグーラチカ）", "school2026_2", ["Ch014104105", "Ch013403103"], "Item_Gacha_Medal_0469", "2026/03/24 12:00:00"),
+    (263, "NPick00262", "れじぇくろ学園ガチャ2026後編（ナディア）", "school2026_2PU1", ["Ch014104105"], "Item_Gacha_Medal_0469", "2026/03/24 12:00:00"),
+    (264, "NPick00263", "れじぇくろ学園ガチャ2026後編（スネグーラチカ）", "school2026_2PU2", ["Ch013403103"], "Item_Gacha_Medal_0469", "2026/03/24 12:00:00"),
+    (265, "NPick00264", "コンビキャラガチャ（アンドロメダ＆カシオペア）", "combi_andro_cassio", ["Ch019700106"], "Item_Gacha_Medal_0472", "2026/04/07 12:00:00"),
+    (266, "NPick00265", "新キャラピックアップガチャ（ジャック・ザ・リッパー/シャーロック・ホームズ）", "jack_holmes", ["Ch019800108", "Ch019900202"], "Item_Gacha_Medal_0473", "2026/04/07 12:00:00"),
+    (267, "NPick00266", "新キャラピックアップガチャ（ジャック・ザ・リッパー）", "jackPU", ["Ch019800108"], "Item_Gacha_Medal_0473", "2026/04/07 12:00:00"),
+    (268, "NPick00267", "新キャラピックアップガチャ（シャーロック・ホームズ）", "holmesPU", ["Ch019900202"], "Item_Gacha_Medal_0473", "2026/04/07 12:00:00"),
+    (269, "NPick00268", "コンビキャラガチャ（ジョカ＆呂布）", "combi_joka_ryofu", ["Ch020000107"], "Item_Gacha_Medal_0476", "2026/04/21 12:00:00"),
+    (270, "NPick00269", "原初の降臨者ガチャ（オーバーロード）", "origin_overlord", ["Ch020200104"], "Item_Gacha_Medal_0477", "2026/04/21 12:00:00"),
+    (271, "NPick00270", "深淵の来訪者ガチャ（アルトリウス）", "abyss_artorius", ["Ch019400103"], "Item_Gacha_Medal_0478", "2026/04/21 12:00:00"),
+    (272, "NPick00271", "指輪が導く絆の姿！新衣装キャラガチャ（シルドラ/ヤト）", "engage_syldra_yato", ["Ch013703106", "Ch013802102"], "Item_Gacha_Medal_0482", "2026/05/05 12:00:00"),
+    (273, "NPick00272", "指輪が導く絆の姿！新衣装キャラガチャ（シルドラ）", "engage_syldraPU", ["Ch013703106"], "Item_Gacha_Medal_0482", "2026/05/05 12:00:00"),
+    (274, "NPick00273", "指輪が導く絆の姿！新衣装キャラガチャ（ヤト）", "engage_yatoPU", ["Ch013802102"], "Item_Gacha_Medal_0482", "2026/05/05 12:00:00"),
+    (275, "NPick00274", "新選組シェイプアップ列伝ガチャ（沖田総司/土方歳三）", "shinsengumi2026", ["Ch001304106", "Ch012103101"], "Item_Gacha_Medal_0486", "2026/05/19 12:00:00"),
+    (276, "NPick00275", "新選組シェイプアップ列伝ガチャ（沖田総司）", "shinsengumiPU1", ["Ch001304106"], "Item_Gacha_Medal_0486", "2026/05/19 12:00:00"),
+    (277, "NPick00276", "新選組シェイプアップ列伝ガチャ（土方歳三）", "shinsengumiPU2", ["Ch012103101"], "Item_Gacha_Medal_0486", "2026/05/19 12:00:00"),
+    (278, "NPick00277", "深淵のジューンブライドガチャ（ニャルラトフィス/シグルド）", "bride2026", ["Ch017501107", "Ch017701108"], "Item_Gacha_Medal_0489", "2026/06/02 12:00:00"),
+    (279, "NPick00278", "深淵のジューンブライドガチャ（ニャルラトフィス）", "bride2026PU1", ["Ch017501107"], "Item_Gacha_Medal_0489", "2026/06/02 12:00:00"),
+    (280, "NPick00279", "深淵のジューンブライドガチャ（シグルド）", "bride2026PU2", ["Ch017701108"], "Item_Gacha_Medal_0489", "2026/06/02 12:00:00"),
+    (281, "NPick00280", "時を超え、託す想いガチャ（ホーエンハイム/ヤマトタケル）", "hohen_yamato", ["Ch014404105", "Ch000807101"], "Item_Gacha_Medal_0494", "2026/06/16 12:00:00"),
+    (282, "NPick00281", "時を超え、託す想いガチャ（ホーエンハイム）", "hohenPU", ["Ch014404105"], "Item_Gacha_Medal_0494", "2026/06/16 12:00:00"),
+    (283, "NPick00282", "時を超え、託す想いガチャ（ヤマトタケル）", "yamatoPU", ["Ch000807101"], "Item_Gacha_Medal_0494", "2026/06/16 12:00:00"),
+    (284, "NPick00283", "アクアリウム！ガチャ（リトリー/ルサルカ）", "aquarium2026", ["Ch017802104", "Ch006404207"], "Item_Gacha_Medal_0497", "2026/07/07 12:00:00"),
+    (285, "NPick00284", "アクアリウム！ガチャ（リトリー）", "aquarium2026PU1", ["Ch017802104"], "Item_Gacha_Medal_0497", "2026/07/07 12:00:00"),
+    (286, "NPick00285", "アクアリウム！ガチャ（ルサルカ）", "aquarium2026PU2", ["Ch006404207"], "Item_Gacha_Medal_0497", "2026/07/07 12:00:00"),
+    (287, "NPick00286", "アクアリウム！ガチャ（ジャネット）", "aquarium2026PU3", ["Ch017401106"], "Item_Gacha_Medal_0498", "2026/07/14 12:00:00"),
+    (288, "NPick00287", "魔法天使れじぇくろガチャ（ミカエル/ソロモン/ハデス）", "mahoutenshi2026", ["Ch004907101", "Ch001005103", "Ch011606206"], "Item_Gacha_Medal_0503", "2026/07/28 12:00:00"),
+    (289, "NPick00288", "魔法天使れじぇくろガチャ（ソロモン）", "mahoutenshiPU1", ["Ch001005103"], "Item_Gacha_Medal_0503", "2026/07/28 12:00:00"),
+    (290, "NPick00289", "魔法天使れじぇくろガチャ（ハデス）", "mahoutenshiPU2", ["Ch011606206"], "Item_Gacha_Medal_0503", "2026/07/28 12:00:00"),
+    (291, "NPick00290", "魔法天使れじぇくろガチャ（ミカエル）", "mahoutenshiPU3", ["Ch004907101"], "Item_Gacha_Medal_0503", "2026/07/28 12:00:00"),
+    (292, "NPick00291", "常夏の楽園に想いを馳せてガチャ（坂本龍馬/マスター・サフィー）", "paradise2026", ["Ch017201108", "Ch010704102"], "Item_Gacha_Medal_0507", "2026/08/11 12:00:00"),
+    (293, "NPick00292", "常夏の楽園に想いを馳せてガチャ（坂本龍馬）", "paradise2026PU1", ["Ch017201108"], "Item_Gacha_Medal_0507", "2026/08/11 12:00:00"),
+    (294, "NPick00293", "常夏の楽園に想いを馳せてガチャ（マスター・サフィー）", "paradise2026PU2", ["Ch010704102"], "Item_Gacha_Medal_0507", "2026/08/11 12:00:00"),
+    (295, "NPick00294", "キミに熱いエールをガチャ（パーシヴァル/ヘルミィ）", "yell2026", ["Ch018701107", "Ch015203203"], "Item_Gacha_Medal_0512", "2026/08/25 12:00:00"),
+    (296, "NPick00295", "キミに熱いエールをガチャ（パーシヴァル）", "yell2026PU1", ["Ch018701107"], "Item_Gacha_Medal_0512", "2026/08/25 12:00:00"),
+    (297, "NPick00296", "キミに熱いエールをガチャ（ヘルミィ）", "yell2026PU2", ["Ch015203203"], "Item_Gacha_Medal_0512", "2026/08/25 12:00:00"),
+    (298, "NPick00297", "遥けき時を想うガチャ（二コラ・フラメル）", "flamel2026", ["Ch020300105"], "Item_Gacha_Medal_0517", "2026/09/08 12:00:00"),
+]
+
+
+def build_master_load_for_lang(src_path, lang, all_main_ids, all_supp_ids, char_names_jp):
+    data = json.load(open(src_path, "r", encoding="utf-8"))
+    mg = data["result"]["master_gacha"]
+
+    # 1. Extend all gacha schedule dates to 9999/12/30 (preserving / vs -) and remove buy limits
+    for gg in mg.get("gacha_group", []):
+        for k in list(gg.keys()):
+            kl = k.lower()
+            if "end" in kl or "limit" in kl:
+                if isinstance(gg[k], str) and re.match(r"^\d{4}[-/]", gg[k]):
+                    gg[k] = "9999/12/30 23:59:59" if "/" in gg[k] else FOREVER_STR
+                elif isinstance(gg[k], int) and gg[k] > 1_000_000_000:
+                    gg[k] = FOREVER_UNIX
+        if "is_end" in gg:
+            gg["is_end"] = False
+
+    for btn in mg.get("gacha_button_setting", []):
+        btn["buy_limit"] = False
+        btn["only_once"] = False
+
+    # 2. Import official JP 4.5-4.23 NPick gachas verbatim in Japanese (regular update; ZERO invention/translation)
+    existing_gids = {g.get("gacha_group_id") for g in mg.get("gacha_group", [])}
+    main_set = set(all_main_ids)
+    # Order ascending chronologically (latest 4.23 Flamel highest order so newest banners appear first)
+    base_order = 10440
+    for idx, (bnum, ggid, jp_name, tab_name, pickups, medal_id, start_dt) in enumerate(JP_45_TO_51_OFFICIAL_GACHAS):
+        if ggid in existing_gids:
+            continue
+        banner_id = f"gch_NPick{bnum:05d}"
+        gid = f"{ggid}_01"
+        ft_id = f"First_{gid}"
+        intro_list = [
+            {"sheet_type": 2 if cid in main_set else 3, "master_id": cid, "amount": 1}
+            for cid in pickups
+        ]
+        mg["gacha_group"].insert(0, {
+            "view_type": 1,
+            "gacha_tab_name": tab_name,
+            "gacha_group_id": ggid,
+            "order": base_order + idx,
+            "name": jp_name,
+            "description": "",
+            "banner_resource_id": banner_id,
+            "gacha_type": 1,
+            "reset_setting": 0,
+            "is_ratio": False,
+            "individual_introduction_id_list": intro_list,
+            "gacha_top_display_character_id_list": list(pickups),
+            "character_face_type_list": [3] * len(pickups),
+            "gacha_top_display_image_id": "",
+            "character_render_priority_type": "",
+            "release_condition": 0,
+            "release_condition_value": {"sheet_type": 0, "master_id": "", "amount": 0},
+            "start_date": start_dt,
+            "end_date": "9999/12/30 23:59:59",
+            "period": 0,
+            "is_free": False,
+            "max_roll_number": 0,
+            "bg_resource_id": "",
+            "select_limit": 0,
+            "select_pick_button_color_type": 0,
+            "select_reset_limit": 0,
+            "is_display_character_introduction_button": True,
+        })
+        mg["gacha_group_setting"].insert(0, {
+            "gacha_group_id": ggid,
+            "appear_number": 1,
+            "gacha_id": gid,
+            "change_type": 1,
+            "is_loop": True,
+        })
+        mg["gacha_base_info"].insert(0, {
+            "gacha_id": gid,
+            "main_visual_resource_id": banner_id,
+            "first_table_id": ft_id,
+        })
+        for btn_name, b_order, m_amt in (
+            ("有償魔宝石_1日1回割引_1回引く", 1000, 1),
+            ("有償_10連_1500", 900, 10),
+            ("無償魔宝石_1回引く", 100, 1),
+            ("無償魔宝石_10回引く", 10, 10),
+        ):
+            mg["gacha_detail_info"].insert(0, {
+                "gacha_id": gid,
+                "button_setting": btn_name,
+                "button_sales_text": "",
+                "order": b_order,
+                "bonus_reward": [{"sheet_type": 1, "master_id": medal_id, "amount": m_amt}],
+            })
+        for cid in pickups:
+            mg["first_basic_table"].append({
+                "gacha_type": 1,
+                "resource_id": "",
+                "sheet_type": 2 if cid in main_set else 3,
+                "name": char_names_jp.get(cid, cid),
+                "is_pickup": True,
+                "reward_item_id": cid,
+                "count": 1,
+                "is_reset_table": False,
+                "first_table_id": ft_id,
+            })
+
+    return data
+
+
+def build_announcements(src_path, lang):
+    if not os.path.exists(src_path):
+        return {"result": {"announce_list": {"announce_parts_list": [], "announce_banner_list": [], "announce_visual_list": []}}}
+    data = json.load(open(src_path, "r", encoding="utf-8"))
+    parts = data.get("result", {}).get("announce_list", {}).get("announce_parts_list", [])
+    for p in parts:
+        p["publish_end_at"] = FOREVER_UNIX
+        p["read_flag"] = True  # default no red dots!
+        u = p.get("url", "")
+        if "cloudfront.net/" in u:
+            # Rewrite to placeholder replaced at runtime by server base URL
+            host_and_path = u.split("https://", 1)[-1]
+            p["url"] = "{{BASE_URL}}/notification/" + lang + "/" + host_and_path
+    return data
+
+
+def main():
+    os.makedirs(OUT_DIR, exist_ok=True)
+    zf = zipfile.ZipFile(JP_MASTER_ZIP)
+
+    # 1. Load JP 5.1.0 Characters & InitStatus
+    chars = read_csv_dicts(zf, "Character/Character.csv")
+    init_rows = read_csv_dicts(zf, "Character/CharacterInitStatus.csv")
+    stories = read_csv_dicts(zf, "Character/CharacterStory.csv")
+    engages = read_csv_dicts(zf, "Engage/Engage.csv")
+    items = read_csv_dicts(zf, "Item/ItemList.csv")
+    bgs = read_csv_dicts(zf, "Item/MyPageMemoryBackgroundList.csv")
+    events = read_csv_dicts(zf, "Event/Event.csv")
+    master_ranks = read_csv_dicts(zf, "MasterRank/MasterRankIndex.csv")
+    master_rank_costs = read_csv_dicts(zf, "MasterRank/MasterRankCost.csv")
+    mem_books = read_csv_dicts(zf, "MemoryBook/MemoryBook.csv")
+    mem_pages = read_csv_dicts(zf, "MemoryBook/MemoryBookPage.csv")
+    mem_nodes = read_csv_dicts(zf, "MemoryBook/MemoryBookNode.csv")
+    norm_missions = read_csv_dicts(zf, "Mission/NormalMissionContent.csv")
+    beg_missions = read_csv_dicts(zf, "Mission/BeginnerMissionContent.csv")
+    lim_missions = read_csv_dicts(zf, "Mission/LimitedMissionContent.csv")
+    rel_contents = read_csv_dicts(zf, "ReleaseContentsSetting/ReleaseContentsSetting.csv")
+    char_talents = read_csv_dicts(zf, "Character/CharacterTalentSkill.csv")
+
+    # Read additional progression / red-dot / gacha tables
+    daily_rewards_csv = read_csv_dicts(zf, "Quest/QuestDailyReward.csv")
+    tb_nodes_csv = read_csv_dicts(zf, "TrainingBoard/TrainingNode.csv")
+    tb_nodetype_csv = read_csv_dicts(zf, "TrainingBoard/NodeType.csv")
+    tb_main_csv = read_csv_dicts(zf, "TrainingBoard/MainParameterUp.csv")
+    tb_supp_csv = read_csv_dicts(zf, "TrainingBoard/SupportParameterUp.csv")
+    lm_nodes_csv = read_csv_dicts(zf, "LegendMastery/LegendMastery.csv")
+    lm_master_csv = read_csv_dicts(zf, "LegendMastery/MasterMastery.csv")
+    lm_tenmei_csv = read_csv_dicts(zf, "LegendMastery/TenmeiMasteryGroup.csv")
+
+    char_by_id = {c["CharacterID"]: c for c in chars if c.get("CharacterID")}
+    char_names_jp = {cid: c.get("CharacterName", cid) for cid, c in char_by_id.items()}
+
+    main_init = {}
+    supp_init = {}
+    for r in init_rows:
+        cid = r.get("CharacterID", "")
+        code = r.get("Code", "")
+        if cid not in char_by_id:
+            continue
+        if code == "ユーザ用1" and cid not in main_init:
+            main_init[cid] = r
+        elif code == "ユーザ用サポート1" and cid not in supp_init:
+            supp_init[cid] = r
+
+    all_main_ids = sorted(main_init.keys())
+    all_supp_ids = sorted(supp_init.keys())
+    print(f"Playable JP 5.1.0 characters: Main={len(all_main_ids)}, Support={len(all_supp_ids)}")
+
+    # Build character lists
+    full_mains = [make_main_char(10000 + i, cid, main_init[cid], maxed=True) for i, cid in enumerate(all_main_ids)]
+    full_supps = [make_support_char(20000 + i, cid, supp_init[cid], maxed=True) for i, cid in enumerate(all_supp_ids)]
+
+    # Starter characters for Fresh Start mode (Allen, Jeanne, Arthur/first 4 mains + 2 supports)
+    starter_mains_ids = [cid for cid in ["Ch000100101", "Ch000200102", "Ch000300101", "Ch000400101"] if cid in main_init]
+    if len(starter_mains_ids) < 4:
+        starter_mains_ids = all_main_ids[:4]
+    starter_supps_ids = all_supp_ids[:2]
+    fresh_mains = [make_main_char(10000 + i, cid, main_init[cid], maxed=False) for i, cid in enumerate(starter_mains_ids)]
+    fresh_supps = [make_support_char(20000 + i, cid, supp_init[cid], maxed=False) for i, cid in enumerate(starter_supps_ids)]
+
+    # Build all_character_max_status_list (for character encyclopedia / gacha preview)
+    all_char_max_status = []
+    for mc in full_mains:
+        all_char_max_status.append({
+            "character_id": mc["master_character_id"],
+            "code": "ユーザ用1",
+            "battle_power": mc["TotalBattlePower"],
+            "status": mc["StatusList"]["TotalStatus"],
+        })
+    for sc in full_supps:
+        all_char_max_status.append({
+            "character_id": sc["master_character_id"],
+            "code": "ユーザ用サポート1",
+            "battle_power": sc["CharaBattlePower"],
+            "status": sc["StatusList"]["TotalStatus"],
+        })
+
+    # Build SetSkillList from Character.csv InitialSkillId
+    set_skills = []
+    sk_uid = 50000
+    for cid in all_main_ids + all_supp_ids:
+        init_sk = char_by_id[cid].get("InitialSkillId", "").strip()
+        if init_sk:
+            for s in re.split(r"[,;\s]+", init_sk):
+                if s:
+                    set_skills.append({"id": sk_uid, "player_account_id": 100001, "master_character_id": cid, "master_skill_id": s})
+                    sk_uid += 1
+
+    # Build Equipment, Amulets, and AllItemList
+    equip_list = []
+    amulet_list = []
+    all_items_full = []
+    all_eq_max_status = []
+    mypage_bg_ids = []
+    mypage_bgm_ids = []
+    eq_uid = 300000
+    am_uid = 400000
+
+    for it in items:
+        iid = it.get("ItemId", "").strip()
+        cat = it.get("ItemCategory", "").strip()
+        if not iid:
+            continue
+        if cat == "2":  # Equipment
+            rarity = safe_int(it.get("Rarity"), 3)
+            max_lv = 50 if rarity >= 4 else 30
+            st1 = {"type": 1, "Hp": 500 * rarity, "PhysicalAttack": 60 * rarity, "PhysicalDefence": 40 * rarity, "MagicalAttack": 60 * rarity, "MagicalDefence": 40 * rarity, "Technique": 30 * rarity, "PhysicalAndMagicalAttack": 0}
+            stz = {"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0, "PhysicalAndMagicalAttack": 0}
+            st3 = dict(stz, type=3)
+            equip_list.append({
+                "Id": eq_uid,
+                "MasterEquipmentId": iid,
+                "MaxLevel": max_lv,
+                "CurrentLevel": max_lv,
+                "MaxExp": 50000,
+                "CurrentExp": 50000,
+                "MaxBreakLimitCount": 5,
+                "break_limit": 5,
+                "OwnerCharacterCategory": 0,
+                "OwnerCharacterId": None,
+                "currentEnchantId": "Enchant_04",
+                "previewEnchantId": None,
+                "HasLocked": False,
+                "DateOfAcquisition": NOW_UNIX,
+                "statusList": [st1, stz, st3],
+                "enchantList": [
+                    {"currentType": 1, "currentValue": 10, "currentMaxValue": 10, "alterType": 0, "alterValue": 0, "alterMaxValue": 0},
+                    {"currentType": 2, "currentValue": 10, "currentMaxValue": 10, "alterType": 0, "alterValue": 0, "alterMaxValue": 0},
+                    {"currentType": 3, "currentValue": 10, "currentMaxValue": 10, "alterType": 0, "alterValue": 0, "alterMaxValue": 0},
+                ],
+            })
+            all_eq_max_status.append({"item_id": iid, "max_status": {k: v for k, v in st1.items() if k != "type"}})
+            eq_uid += 1
+        elif cat == "16":  # Amulet
+            rarity = safe_int(it.get("Rarity"), 3)
+            st1 = {"type": 1, "Hp": 400 * rarity, "PhysicalAttack": 40 * rarity, "PhysicalDefence": 30 * rarity, "MagicalAttack": 40 * rarity, "MagicalDefence": 30 * rarity, "Technique": 20 * rarity}
+            st2 = {"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0}
+            st3 = dict(st2, type=3)
+            amulet_list.append({
+                "id": am_uid,
+                "master_amulet_id": iid,
+                "max_level": 20,
+                "current_level": 20,
+                "max_exp": 4940,
+                "current_exp": 4940,
+                "max_break_limit_count": 5,
+                "break_limit": 5,
+                "owner_character_category": 0,
+                "owner_character_id": None,
+                "has_locked": False,
+                "date_of_acquisition": NOW_UNIX,
+                "skill_id": None,
+                "skill_effect_value": 0,
+                "skill_effect_grade": 0,
+                "status_type": 2,
+                "status_effect_value": 10,
+                "status_effect_grade": 5,
+                "status_list": [st1, st2, st3],
+            })
+            am_uid += 1
+        else:
+            if cat == "17":
+                mypage_bg_ids.append(iid)
+            elif cat == "19":
+                mypage_bgm_ids.append(iid)
+            # Determine generous offline stack quantity
+            stack_max = safe_int(it.get("StackMax"), 999999)
+            if cat in ("15", "17", "18", "19"):
+                amt = 1
+            elif iid in ("Item_Stone_Free", "Item_Stone_Paid"):
+                amt = 9_999_999
+            elif iid == "Item_Currency_Gold":
+                amt = 999_999_999
+            else:
+                amt = min(99999, max(999, stack_max)) if stack_max > 0 else 9999
+            mid_type = it.get("ItemMiddleType", "").strip()
+            needs_exp = mid_type in ("350", "353") or iid.startswith(("Item_Ticket_", "Item_Dice_"))
+            all_items_full.append({
+                "master_item_id": iid,
+                "amount": amt,
+                "has_expired_at": needs_exp,
+                "expired_at": FOREVER_UNIX if needs_exp else 0,
+                "has_locked": False,
+            })
+
+    # Also unlock all Character Stories (all 1,294 including Climax / H-scenes!)
+    char_stories_full = []
+    for idx, st_row in enumerate(stories):
+        cid = st_row.get("CharacterID", "").strip()
+        sid = st_row.get("StoryID", "").strip()
+        if cid and sid:
+            char_stories_full.append({
+                "Id": 800000 + idx,
+                "PlayerAccountId": 100001,
+                "MasterCharacterId": cid,
+                "StoryId": sid,
+                "IsRead": True,
+                "IsConfirmed": True,
+            })
+
+    # Engaged character IDs (all 244 engageable characters)
+    engaged_ids = sorted({e["CharacterID"].strip() for e in engages if e.get("CharacterID", "").strip()})
+
+    # All Quests across all quest tables unlocked & cleared
+    quest_tables = [
+        (1, "Quest/MainQuest.csv", "QuestId"),
+        (2, "Quest/SubQuest.csv", "QuestId"),
+        (3, "Quest/InvasionQuest.csv", "QuestId"),
+        (4, "Quest/SpQuest.csv", "QuestId"),
+        (5, "Character/CharacterQuest.csv", "QuestId"),
+        (6, "Quest/TowerQuest.csv", "QuestId"),
+        (8, "Quest/EventQuest.csv", "QuestId"),
+        (9, "Quest/GuildQuest.csv", "QuestId"),
+        (10, "Quest/MasterQuest.csv", "QuestId"),
+        (11, "Quest/StarForceQuest.csv", "QuestId"),
+        (14, "Quest/OtherWorldCorridor.csv", "QuestId"),
+        (15, "Quest/ClassChallengeQuest.csv", "QuestId"),
+        (16, "Quest/RecollectionTower.csv", "QuestId"),
+        (18, "Quest/OracleLiberatorQuest.csv", "QuestId"),
+    ]
+    user_quests_full = []
+    quest_catalog = {}
+    seen_q = set()
+    for qtype, qcsv, idcol in quest_tables:
+        for r in read_csv_dicts(zf, qcsv):
+            qid = r.get(idcol) or r.get("QuestID") or ""
+            qid = qid.strip()
+            if not qid or (qtype, qid) in seen_q:
+                continue
+            seen_q.add((qtype, qid))
+            user_quests_full.append({
+                "MasterQuestId": qid,
+                "MasterQuestType": qtype,
+                "TotalClearCount": 1,
+                "DailyClearCount": 0,
+                "DailySkipCount": 0,
+                "DailyItemUseCount": 0,
+            })
+            quest_catalog[qid] = {
+                "type": qtype,
+                "battle_id": r.get("BattleId") or r.get("BattleID") or "",
+                "stamina": safe_int(r.get("Stamina") or r.get("NeedStamina"), 0),
+                "player_exp": safe_int(r.get("PlayerExp") or r.get("GetPlayerExp"), 100),
+                "chara_exp": safe_int(r.get("CharacterExp") or r.get("GetCharaExp"), 200),
+                "gold": safe_int(r.get("Gold") or r.get("GetGold"), 1000),
+            }
+
+    # All Missions marked Achieved + Received (ZERO red dots!)
+    missions_full = []
+    seen_m = set()
+    for mtype, mrows in [(1, beg_missions), (2, norm_missions), (3, lim_missions)]:
+        for r in mrows:
+            mid = r.get("MissionId", "").strip()
+            if not mid or mid in seen_m:
+                continue
+            seen_m.add(mid)
+            missions_full.append({
+                "MissionId": mid,
+                "Progress": 9999,
+                "IsAchieved": True,
+                "IsReceived": True,
+                "MissionType": mtype,
+            })
+
+    # MemoryBook maxed
+    mb_pages = []
+    for r in mem_pages:
+        bid = r.get("BookId", "").strip()
+        ptype = safe_int(r.get("PageType"), 1)
+        if bid:
+            mb_pages.append({"master_book_id": bid, "master_page_type": ptype, "complete_ranking": 1, "complete_at": NOW_UNIX})
+    mb_nodes = []
+    for r in mem_nodes:
+        nid = r.get("NodeId", "").strip()
+        if nid:
+            mb_nodes.append({"master_node_id": nid, "level": max(1, safe_int(r.get("MaxLevel"), 5))})
+
+    # MasterRank maxed
+    jewel_list = []
+    for r in master_ranks:
+        jid = r.get("MasterRankId", "").strip()
+        if jid:
+            jewel_list.append({
+                "jewel_id": jid,
+                "released": True,
+                "released_at": NOW_UNIX,
+                "completed_count": 1,
+                "release_cost_list": [],
+            })
+
+    # All 15 active Daily Reward quest_group_set_ids marked received (eliminates MyPage red badge "15")
+    daily_reward_received_full = []
+    seen_dr = set()
+    for r in daily_rewards_csv:
+        if r.get("IsDisplay", "").strip().lower() != "true":
+            continue
+        # Skip retired legacy rows with explicit past EndAt (e.g. COOP_001, old 2022 SP)
+        if r.get("EndAt", "").strip():
+            continue
+        for qgid in re.split(r"[\r\n,;\s]+", r.get("TargetQuestGroupSetIdList", "").strip()):
+            qgid = qgid.strip()
+            if qgid and qgid not in seen_dr:
+                seen_dr.add(qgid)
+                daily_reward_received_full.append({
+                    "quest_group_set_id": qgid,
+                    "daily_reward_received_count": 99,
+                })
+
+    # Complete TrainingNode list for all playable characters (schema: MasterCharacterId, MasterStatusCode, NodeId, BoardType, NodeMassX, NodeMassY, Level)
+    node_max_lv = {}
+    for r in tb_nodetype_csv:
+        nt = r.get("NodeType", "").strip()
+        dct = r.get("DefaultCharacterType", "").strip()
+        if nt and dct:
+            node_max_lv[(nt, dct)] = max(1, safe_int(r.get("MaxLv"), 1))
+    nodes_by_tree = {}
+    for r in tb_nodes_csv:
+        tid = r.get("TreeID", "").strip()
+        nid = r.get("NodeId", "").strip()
+        nt = r.get("NodeType", "").strip()
+        btype = safe_int(r.get("BoardType"), 1)
+        mass = r.get("NodeMass", "1,1").strip().split(",")
+        mx = safe_int(mass[0], 1) if len(mass) >= 1 else 1
+        my = safe_int(mass[1], 1) if len(mass) >= 2 else 1
+        if tid and nid:
+            nodes_by_tree.setdefault(tid, []).append((nid, nt, btype, mx, my))
+    main_tree = {}
+    for r in tb_main_csv:
+        cid = r.get("CharacterID", "").strip()
+        tid = r.get("TreeId", "").strip()
+        if cid and tid and cid not in main_tree:
+            main_tree[cid] = tid
+    supp_tree = {}
+    for r in tb_supp_csv:
+        cid = r.get("CharacterID", "").strip()
+        tid = r.get("TreeId", "").strip()
+        if cid and tid and cid not in supp_tree:
+            supp_tree[cid] = tid
+
+    training_nodes_full = []
+    for cid in all_main_ids:
+        tid = main_tree.get(cid, "1")
+        for nid, nt, btype, mx, my in nodes_by_tree.get(tid, []):
+            training_nodes_full.append({
+                "MasterCharacterId": cid,
+                "MasterStatusCode": "ユーザ用1",
+                "NodeId": nid,
+                "BoardType": btype,
+                "NodeMassX": mx,
+                "NodeMassY": my,
+                "Level": node_max_lv.get((nt, "1"), 1),
+            })
+    for cid in all_supp_ids:
+        tid = supp_tree.get(cid, "2")
+        for nid, nt, btype, mx, my in nodes_by_tree.get(tid, []):
+            training_nodes_full.append({
+                "MasterCharacterId": cid,
+                "MasterStatusCode": "ユーザ用サポート1",
+                "NodeId": nid,
+                "BoardType": btype,
+                "NodeMassX": mx,
+                "NodeMassY": my,
+                "Level": node_max_lv.get((nt, "2"), 1),
+            })
+
+    # Complete Legend Mastery (legend_enhance_info_list + master_enhance_info + tenmei_enhance_info_list)
+    legend_enh_full = []
+    for r in lm_nodes_csv:
+        gid = safe_int(r.get("LegendMasteryGroupID"), 0)
+        nid = safe_int(r.get("LegendMasteryNodeID"), 0)
+        mlv = max(1, safe_int(r.get("NodeLvMAX"), 5))
+        if gid > 0 and nid > 0:
+            legend_enh_full.append({
+                "legend_mastery_group_id": gid,
+                "legend_mastery_node_id": nid,
+                "legend_mastery_node_level": mlv,
+            })
+    max_master_mastery_lv = max([safe_int(r.get("MasterMasteryLevel"), 0) for r in lm_master_csv] or [40])
+    tenmei_max_by_group = {}
+    for r in lm_tenmei_csv:
+        gid = safe_int(r.get("TenmeiMasteryGroup"), 0)
+        lv = safe_int(r.get("TenmeiMasteryLevel"), 0)
+        if gid > 0 and lv > tenmei_max_by_group.get(gid, 0):
+            tenmei_max_by_group[gid] = lv
+    tenmei_enh_full = [
+        {"tenmei_mastery_group_id": gid, "tenmei_mastery_level": lv}
+        for gid, lv in sorted(tenmei_max_by_group.items())
+    ]
+
+    # Release contents all read
+    rel_read_ids = sorted({safe_int(r.get("No")) for r in rel_contents if safe_int(r.get("No")) > 0})
+    event_info = [{"event_id": e["EventId"].strip(), "total_point": 999999} for e in events if e.get("EventId", "").strip()]
+
+    default_formation = {
+        "battle_formation": all_main_ids[:4],
+        "action_priority": [1, 2, 3, 4],
+        "formation_id": ["A02", "A03", "A04", "A05"],
+    }
+    fresh_formation = {
+        "battle_formation": starter_mains_ids[:4],
+        "action_priority": [1, 2, 3, 4],
+        "formation_id": ["A02", "A03", "A04", "A05"],
+    }
+
+    def make_user_payload(maxed=True):
+        return {
+            "result": {
+                "UserData": {
+                    "id": 100001,
+                    "name": "マスター",
+                    "profileMessage": "Legend Clover X v6.0.0 Offline",
+                    "profileCharacterMasterId": all_main_ids[0] if all_main_ids else "Ch000100101",
+                    "profileFrameMasterId": "Item_PlayerIconFrame_0000",
+                    "activeLegendPass": maxed,
+                    "level": 100 if maxed else 1,
+                    "exp": 120312 if maxed else 0,
+                    "master_rank": len(jewel_list) if maxed else 0,
+                    "maxStamina": 240 if maxed else 100,
+                    "stamina": 9999 if maxed else 100,
+                    "lastStaminaRecoverUnixTime": NOW_UNIX,
+                    "recoverGemDailyCount": 0,
+                    "cheatOffSetTime": 0,
+                    "loginTime": NOW_UNIX,
+                    "accountCreatedTime": NOW_UNIX,
+                    "worldMapNodeId": "263" if maxed else "1",
+                    "coopQuestClearDifficulty": 0,
+                    "coopQuestItemDropCount": 0,
+                    "last_battle_formation": default_formation if maxed else fresh_formation,
+                    "createdAt": "2026-10-28 00:00:00",
+                    "lastLoginTime": "2026-12-17 00:00:00",
+                    "isDeleted": False,
+                    "tutorialStage": 100,
+                    "tutorialCheck": True,
+                },
+                "master_rank_data": {
+                    "master_rank": len(jewel_list) if maxed else 0,
+                    "jewel_list": jewel_list if maxed else [],
+                    "completed": maxed,
+                },
+                "TutorialProgress": {"Stage": 100, "TutorialEndTime": NOW_UNIX},
+                "FavoriteUserCharacter": all_main_ids[:5] if maxed else starter_mains_ids[:1],
+                "engaged_character_id_list": engaged_ids if maxed else [],
+                "CharacterList": {
+                    "mainCharacterList": full_mains if maxed else fresh_mains,
+                    "supportCharacterList": full_supps if maxed else fresh_supps,
+                    "characterProfileVoiceHistoryList": [],
+                    "characterTextStoryHistoryList": [],
+                },
+                "TrainingNode": training_nodes_full if maxed else [],
+                "SetSkillList": set_skills if maxed else [s for s in set_skills if s["master_character_id"] in set(starter_mains_ids + starter_supps_ids)],
+                "ItemList": {
+                    "EquipmentList": equip_list if maxed else equip_list[:4],
+                    "amulet_list": amulet_list if maxed else [],
+                    "AllItemList": all_items_full if maxed else [
+                        {"master_item_id": "Item_Stone_Free", "amount": 30000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                        {"master_item_id": "Item_Stone_Paid", "amount": 0, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                        {"master_item_id": "Item_Currency_Gold", "amount": 100000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                    ],
+                },
+                "UserCharacterStoryList": char_stories_full if maxed else [],
+                "UserLoginBonusList": [],
+                "UserQuestList": user_quests_full if maxed else [],
+                "WeeklySkipQuestList": [],
+                "daily_reward_received_list": daily_reward_received_full if maxed else [],
+                "userQuestTreasureBox": [],
+                "TowerQuestRecord": {"HighestFloor": 100 if maxed else 0, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0},
+                "AchievementList": [],
+                "TrialList": [],
+                "MissionProgressList": missions_full if maxed else [],
+                "limited_mission_progress_list": [],
+                "LoginDay": 365 if maxed else 1,
+                "mission_total_reward_list": [],
+                "MonthlyPurchased": [],
+                "memory_book": {
+                    "memory_book_page_list": mb_pages if maxed else [],
+                    "memory_book_node_list": mb_nodes if maxed else [],
+                },
+                "friend_apply_list": [],
+                "block_player_list": [],
+                "shop_service_available_list": [],
+                "shop_stock_info": {"normal_goods": [], "shop_stone_product": [], "event_goods": []},
+                "contents_release_tutorial": [
+                    {"tutorial_id": tid, "is_read": True}
+                    for tid in [
+                        "Battle_Chapter01", "Battle_Chapter02", "Battle_Chapter03", "Battle_Chapter05",
+                        "Content_Enchant_World", "Content_Invasion", "Content_MemoryBook", "Content_Mypage",
+                        "Content_SpQuest", "Content_SubQuest", "Content_SupportChara_TB_World",
+                        "Content_TowerQuest", "MyPage_EnhanceCharacter", "MyPage_Gacha",
+                        "MyPage_MasterRank", "WorldMap01", "WorldMap02",
+                    ]
+                ] if maxed else [],
+                "contents_release_read_list": sorted(set(rel_read_ids) | {1, 50, 100, 200, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 300, 301, 302, 303, 400, 500, 600, 700, 800, 900, 950}) if maxed else [],
+                "all_character_max_status_list": all_char_max_status,
+                "all_equipment_max_status_list": all_eq_max_status,
+                "battle_formation_list": [],
+                "event_info_list": event_info if maxed else [],
+                "unlock_content_list": [],
+                "preset_list": [],
+                "adventure_read_list": [],
+                "is_battle_record_reset": False,
+                "UserAssetGachaGroupList": [],
+                "UserAssetBoxGachaGroupList": None,
+                "UserAssetSelectPickCharacterList": [],
+                "UserMyPageBackgroundList": {
+                    "background_id": mypage_bg_ids if maxed else ["Item_MyPageBackground_0000"],
+                    "still_id": [],
+                    "story_id": [],
+                    "bgm_id": mypage_bgm_ids if maxed else ["Item_MyPageBGM_0000"],
+                },
+                "TodayReceivedFragmentList": [],
+                "is_new_one_time_operation": False,
+                "SubQuestSkipFilter": {
+                    "player_account_id": 100001,
+                    "chapter_selections": [1, 2, 3, 4],
+                    "item_tool_stamina_r_enabled": 1,
+                    "item_tool_stamina_sr_enabled": 1,
+                    "normal_skip_count": 0,
+                    "normal_assault_skip_count": 5,
+                    "hard_skip_count": 0,
+                    "hard_assault_skip_count": 5,
+                },
+                "legend_mastery_list": {
+                    "legend_enhance_info_list": legend_enh_full if maxed else [],
+                    "master_enhance_info": {"master_mastery_level": max_master_mastery_lv} if maxed else None,
+                    "tenmei_enhance_info_list": tenmei_enh_full if maxed else [],
+                },
+                "auto_sell_item_id_list": [],
+                "quest_bonus_list": [],
+                "having_mission_list": [],
+                "having_shop_list": [],
+                "item_format_list": [],
+                "present_item_format_list": [],
+            }
+        }
+
+    full_data = make_user_payload(maxed=True)
+    fresh_data = make_user_payload(maxed=False)
+
+    def dump_json(name, obj):
+        p = os.path.join(OUT_DIR, name)
+        raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        with open(p, "wb") as f:
+            f.write(raw)
+        print(f"  Wrote {name:30s}: {len(raw):10,d} B")
+
+    dump_json("full_max_user_data.json", full_data)
+    dump_json("fresh_start_user_data.json", fresh_data)
+
+    # Build real per-banner Gacha Pool catalog from master_load_master_data + 215 live gacha_ratios captures
+    playable_set = set(all_main_ids) | set(all_supp_ids)
+    char_rarity = {cid: safe_int(char_by_id[cid].get("Rarity"), 4) for cid in playable_set}
+    global_ssr = sorted([cid for cid in playable_set if char_rarity.get(cid, 0) >= 4])
+    global_sr = sorted([cid for cid in playable_set if char_rarity.get(cid, 0) == 3])
+    global_r = sorted([cid for cid in playable_set if char_rarity.get(cid, 0) <= 2])
+
+    ml_src = json.load(open(TW_MASTER_LOAD, "r", encoding="utf-8"))["result"]["master_gacha"]
+    gacha_id_to_group = {}
+    group_to_first_tables = {}
+    base_ft_by_gid = {b.get("gacha_id", ""): b.get("first_table_id", "") for b in ml_src.get("gacha_base_info", [])}
+    for gs_row in ml_src.get("gacha_group_setting", []):
+        ggid = gs_row.get("gacha_group_id", "")
+        gid = gs_row.get("gacha_id", "")
+        if ggid and gid:
+            gacha_id_to_group[gid] = ggid
+            ft = base_ft_by_gid.get(gid, "")
+            if ft:
+                group_to_first_tables.setdefault(ggid, set()).add(ft)
+
+    # Index 215 captured providing_ratio_item tables by first_table_id
+    ratios_by_ft = {}
+    ratios_dir = os.path.join(ARCHIVE, "live_api_captures", "gacha_ratios")
+    if os.path.isdir(ratios_dir):
+        for fn in sorted(os.listdir(ratios_dir)):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                rd = json.load(open(os.path.join(ratios_dir, fn), "r", encoding="utf-8"))
+                items_r = rd.get("result", {}).get("master_gacha", {}).get("providing_ratio_item", [])
+                for it in items_r:
+                    ft = it.get("first_table_id", "")
+                    fmt = it.get("item_format") or {}
+                    mid = fmt.get("master_id", "")
+                    if not ft or mid not in playable_set:
+                        continue
+                    slot = ratios_by_ft.setdefault(ft, {"pickups": [], "ssr": [], "sr": [], "r": []})
+                    if it.get("is_pickup") and mid not in slot["pickups"]:
+                        slot["pickups"].append(mid)
+                    rar = char_rarity.get(mid, 4)
+                    bucket = "ssr" if rar >= 4 else ("sr" if rar == 3 else "r")
+                    if mid not in slot[bucket]:
+                        slot[bucket].append(mid)
+            except Exception:
+                continue
+
+    # Index first_basic_table & select_pick_character_list direct character entries
+    fbt_by_ft = {}
+    for row in ml_src.get("first_basic_table", []):
+        ft = row.get("first_table_id", "")
+        mid = row.get("reward_item_id", "")
+        if ft and mid in playable_set:
+            fbt_by_ft.setdefault(ft, []).append((mid, bool(row.get("is_pickup"))))
+    sel_by_gg = {}
+    for row in ml_src.get("select_pick_character_list", []):
+        ggid = row.get("gacha_group_id", "")
+        mid = row.get("master_character_id") or row.get("character_id") or ""
+        if ggid and mid in playable_set:
+            sel_by_gg.setdefault(ggid, []).append(mid)
+
+    gacha_pools = {}
+    for _bnum, ggid, _jp_name, _tab, pickups, _medal, _start in JP_45_TO_51_OFFICIAL_GACHAS:
+        gid = f"{ggid}_01"
+        gacha_id_to_group[gid] = ggid
+        pu_valid = [c for c in pickups if c in playable_set]
+        gacha_pools[ggid] = {
+            "pickups": pu_valid,
+            "ssr": sorted(set(global_ssr) | set(pu_valid)),
+            "sr": global_sr,
+            "r": global_r,
+        }
+    for gg in ml_src.get("gacha_group", []):
+        ggid = gg.get("gacha_group_id", "")
+        if not ggid:
+            continue
+        pickups, ssr, sr, r_list = [], [], [], []
+        seen_p, seen_s, seen_sr, seen_r = set(), set(), set(), set()
+
+        # 1. Exact ratio capture if available
+        for ft in group_to_first_tables.get(ggid, ()):
+            # ratio files often drop "First_" prefix on first_table_id
+            for key_cand in (ft, ft[6:] if ft.startswith("First_") else ft):
+                rc = ratios_by_ft.get(key_cand)
+                if rc:
+                    for c in rc["pickups"]:
+                        if c not in seen_p: seen_p.add(c); pickups.append(c)
+                    for c in rc["ssr"]:
+                        if c not in seen_s: seen_s.add(c); ssr.append(c)
+                    for c in rc["sr"]:
+                        if c not in seen_sr: seen_sr.add(c); sr.append(c)
+                    for c in rc["r"]:
+                        if c not in seen_r: seen_r.add(c); r_list.append(c)
+            for c, is_pu in fbt_by_ft.get(ft, []):
+                if is_pu and c not in seen_p:
+                    seen_p.add(c); pickups.append(c)
+                rar = char_rarity.get(c, 4)
+                if rar >= 4 and c not in seen_s: seen_s.add(c); ssr.append(c)
+                elif rar == 3 and c not in seen_sr: seen_sr.add(c); sr.append(c)
+                elif rar <= 2 and c not in seen_r: seen_r.add(c); r_list.append(c)
+
+        # 2. Featured introduction characters + select pick characters
+        for intro in gg.get("individual_introduction_id_list") or []:
+            mid = intro.get("master_id", "")
+            if mid in playable_set:
+                if mid not in seen_p: seen_p.add(mid); pickups.append(mid)
+                if char_rarity.get(mid, 4) >= 4 and mid not in seen_s: seen_s.add(mid); ssr.append(mid)
+        for mid in gg.get("gacha_top_display_character_id_list") or []:
+            if mid in playable_set and mid not in seen_p:
+                seen_p.add(mid); pickups.append(mid)
+                if char_rarity.get(mid, 4) >= 4 and mid not in seen_s: seen_s.add(mid); ssr.append(mid)
+        for mid in sel_by_gg.get(ggid, []):
+            if mid not in seen_p: seen_p.add(mid); pickups.append(mid)
+            if char_rarity.get(mid, 4) >= 4 and mid not in seen_s: seen_s.add(mid); ssr.append(mid)
+
+        entry = {}
+        if pickups: entry["pickups"] = pickups
+        if ssr: entry["ssr"] = ssr
+        if sr: entry["sr"] = sr
+        if r_list: entry["r"] = r_list
+        if entry:
+            gacha_pools[ggid] = entry
+
+    print(
+        f"Seed enrichment: daily_rewards={len(daily_reward_received_full)}, "
+        f"training_nodes={len(training_nodes_full)}, legend_nodes={len(legend_enh_full)}, "
+        f"tenmei={len(tenmei_enh_full)}, gacha_pools={len(gacha_pools)} (ratio_tables={len(ratios_by_ft)})"
+    )
+
+    # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation)
+    catalog = {
+        "main_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": main_init[cid]} for cid in all_main_ids},
+        "support_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": supp_init[cid]} for cid in all_supp_ids},
+        "global_pools": {"ssr": global_ssr, "sr": global_sr, "r": global_r},
+        "gacha_pools": gacha_pools,
+        "gacha_id_to_group": gacha_id_to_group,
+        "quests": quest_catalog,
+        "char_stories": {cid: [s["StoryID"] for s in stories if s.get("CharacterID") == cid] for cid in (all_main_ids + all_supp_ids)},
+    }
+    dump_json("game_catalog.json", catalog)
+
+    # Build trilingual /v1/master/load_master_data JSONs (933 gacha groups + 48k rewards, 9999 dates!)
+    for lang, src in [("ja", TW_MASTER_LOAD), ("zh-TW", TW_MASTER_LOAD), ("en", EN_MASTER_LOAD)]:
+        ml = build_master_load_for_lang(src, lang, all_main_ids, all_supp_ids, char_names_jp)
+        dump_json(f"master_load_{lang.lower().replace('-', '_')}.json", ml)
+
+    # Build trilingual announcements
+    for lang, src in [("ja", TW_ANN), ("zh-TW", TW_ANN), ("en", EN_ANN)]:
+        an = build_announcements(src, lang)
+        dump_json(f"announcements_{lang.lower().replace('-', '_')}.json", an)
+
+    print("ALL SERVER SEEDS BUILT SUCCESSFULLY!")
+
+
+if __name__ == "__main__":
+    main()
