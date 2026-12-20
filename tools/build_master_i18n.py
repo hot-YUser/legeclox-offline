@@ -38,11 +38,12 @@ EN_ZIP = os.path.join(ARCHIVE_ROOT, "en/master_en_7228da0b-c556-4026-b1bc-a1b390
 OUT_DIR = "$LEGECLO_OFFLINE_DIR/generated/master"
 PW = b"ajR%Lv3x-_6W$c@E"
 
-# Deterministic offline GUIDs per language (version-bumped on content change)
-LANG_GUIDS = {
-    "ja": "60000000-0000-4000-8000-000000000001",
-    "zh-TW": "60000000-0000-4000-8000-000000000002",
-    "en": "60000000-0000-4000-8000-000000000003",
+# Language slot indices used to derive deterministic content-hashed UUIDv4 MasterDataVersionGuids
+# so any CSV fix automatically invalidates Unity's cached MasterData on upgrade.
+LANG_SLOT_INDEX = {
+    "ja": 1,
+    "zh-TW": 2,
+    "en": 3,
 }
 
 # Explicit, verified table localization rules:
@@ -193,10 +194,20 @@ def is_start_date_col(col):
     return cl in ("start", "startdate", "startdatetime", "startat", "start_at", "questgroupstart", "begin_at", "starttime")
 
 
-# Clean official overlapping QuestCampaign rows (modern UI_Campaign_Plate_* with official JP/TW/EN text)
-OFFICIAL_ACTIVE_QUEST_CAMPAIGN_IDS = ("417", "418", "419")
+# Clean modern official UI_Campaign_Plate_* QuestCampaign rows (official JP/TW/EN text)
+#   408 : Daily mission stamina x4 (UI_Campaign_Plate_dailymission, 7 mission group rows)
+#   417 : Subquest drop x6 (UI_Campaign_Plate_sub)
+#   418 : SP quest daily reward +1 (UI_Campaign_Plate_sp)
+#   419 : Master quest daily reward +1 (UI_Campaign_Plate_master)
+# (Paired with ReceiveFragmentCampaign 15 -> UI_Campaign_Plate_fragment +18, all 5 render cleanly!)
+OFFICIAL_ACTIVE_QUEST_CAMPAIGN_IDS = ("408", "417", "418", "419")
 OFFICIAL_ACTIVE_FRAGMENT_CAMPAIGN_ID = "15"
 OFFICIAL_ACTIVE_BOARD_GAME_ID = "BoardGame_2026_10"
+OFFICIAL_ACTIVE_BOARD_GAME_CAMPAIGN_IDS = ("100019",)
+OFFICIAL_ACTIVE_ABYSSAL_MAZE_ID = "AbyssalMaze_0012"
+OFFICIAL_ACTIVE_EVENT_ID = "Eve_Story_115"
+OFFICIAL_ACTIVE_LIMITED_MISSION_IDS = ("LimitedMission_49", "LimitedMission_50", "LimitedMission_51", "StartdashMission_01")
+STORY_RE_EVENT_PATTERNS = {"1", "4", "5", "6"}
 
 
 def curate_board_game_data(rows):
@@ -217,9 +228,188 @@ def curate_board_game_data(rows):
     return 0
 
 
+def curate_board_game_campaigns(rows):
+    """Extend ONLY CampaignId=100019 (+3 free daily rolls, official JP/TW/EN text) to 9999."""
+    if len(rows) < 3:
+        return 0
+    hdr = rows[1]
+    if "CampaignId" not in hdr or "End" not in hdr:
+        return 0
+    c_id = hdr.index("CampaignId")
+    c_end = hdr.index("End")
+    changed = 0
+    for r in rows[2:]:
+        if c_id < len(r) and r[c_id].strip() in OFFICIAL_ACTIVE_BOARD_GAME_CAMPAIGN_IDS:
+            if c_end < len(r):
+                r[c_end] = make_9999_like(r[c_end]) if r[c_end].strip() else "9999-12-30 23:59:59"
+                changed += 1
+    return changed
+
+
+def curate_abyssal_maze(rows):
+    """Extend ONLY the final season AbyssalMaze_0012 to 9999 so seasons never collide."""
+    if len(rows) < 3:
+        return 0
+    hdr = rows[1]
+    if "AbyssalMazeId" not in hdr or "End" not in hdr:
+        return 0
+    c_id = hdr.index("AbyssalMazeId")
+    c_end = hdr.index("End")
+    for r in rows[2:]:
+        if c_id < len(r) and r[c_id].strip() == OFFICIAL_ACTIVE_ABYSSAL_MAZE_ID:
+            if c_end < len(r):
+                r[c_end] = make_9999_like(r[c_end]) if r[c_end].strip() else "9999-12-30 23:59:59"
+                return 1
+    return 0
+
+
+def curate_re_shop_table(rows):
+    """Ensure all ReShopTable.csv entries have empty End (permanent ReEvent exchange shop).
+    Prevents Shop_Event_Story_027's non-empty End from flipping ShopViewModel.IsLimited=true
+    while Shop_Re_Event_Const has EndDate=DateTime.MinValue, which crashes SetHeaderItem."""
+    if len(rows) < 3:
+        return 0
+    hdr = rows[1]
+    if "End" not in hdr:
+        return 0
+    c_end = hdr.index("End")
+    changed = 0
+    for r in rows[2:]:
+        if c_end < len(r) and r[c_end].strip():
+            r[c_end] = ""
+            changed += 1
+    return changed
+
+
+def curate_limited_missions(rows):
+    """Extend curated representative trilingual LimitedMission groups to 9999 (zero duplicate spam)."""
+    if len(rows) < 3:
+        return 0
+    hdr = rows[1]
+    if "MissionGroupId" not in hdr:
+        return 0
+    c_id = hdr.index("MissionGroupId")
+    end_cols = [i for i, c in enumerate(hdr) if is_end_date_col(c)]
+    changed = 0
+    for r in rows[2:]:
+        if c_id < len(r) and r[c_id].strip() in OFFICIAL_ACTIVE_LIMITED_MISSION_IDS:
+            for ei in end_cols:
+                if ei < len(r) and r[ei].strip():
+                    r[ei] = make_9999_like(r[ei])
+                    changed += 1
+    return changed
+
+
+def curate_events(rows, re_event_ids_to_enable):
+    """Extend ONLY OFFICIAL_ACTIVE_EVENT_ID (Eve_Story_115) to 9999 so MyPage banner matches active event,
+    and set ReEventFlag=True on all story/collab/wandering events added to ReEventGroup.csv."""
+    if len(rows) < 3:
+        return 0
+    hdr = rows[1]
+    if "EventId" not in hdr or "End" not in hdr:
+        return 0
+    c_id = hdr.index("EventId")
+    c_end = hdr.index("End")
+    c_re = hdr.index("ReEventFlag") if "ReEventFlag" in hdr else -1
+    changed = 0
+    for r in rows[2:]:
+        if c_id >= len(r):
+            continue
+        eid = r[c_id].strip()
+        if c_re >= 0 and c_re < len(r) and eid in re_event_ids_to_enable:
+            r[c_re] = "True"
+        if eid == OFFICIAL_ACTIVE_EVENT_ID and c_end < len(r):
+            r[c_end] = make_9999_like(r[c_end]) if r[c_end].strip() else "9999-12-30 23:59:59"
+            changed += 1
+    return changed
+
+
+def append_missing_re_events(re_rows, event_rows_localized, lang):
+    """Append all missing story/collab/wandering events (Patterns 1/4/5/6) to Event/ReEventGroup.csv
+    using ONLY official EventName and original Start/End dates (zero invented prose).
+    Returns set of EventIds newly enabled for ReEventFlag."""
+    if len(re_rows) < 3 or not event_rows_localized or len(event_rows_localized) < 3:
+        return set()
+    rh = re_rows[1]
+    eh = event_rows_localized[1]
+    req_r = ("Version", "ReEventGroupId", "EventId", "ReleaseDateText", "Summary", "ReleaseGroupDateText", "StartDate", "EndDate")
+    req_e = ("Version", "EventId", "EventName", "EventPattern", "Start", "End")
+    if not all(c in rh for c in req_r) or not all(c in eh for c in req_e):
+        return set()
+
+    c_re_eid = rh.index("EventId")
+    existing_eids = {r[c_re_eid].strip() for r in re_rows[2:] if c_re_eid < len(r) and r[c_re_eid].strip()}
+
+    # Find highest numeric Re_Eve_Group_NNN
+    max_gnum = 62
+    c_gid = rh.index("ReEventGroupId")
+    for r in re_rows[2:]:
+        if c_gid < len(r):
+            m = re.search(r"Re_Eve_Group_(\d+)", r[c_gid])
+            if m:
+                max_gnum = max(max_gnum, int(m.group(1)))
+
+    c_ev_ver = eh.index("Version")
+    c_ev_id = eh.index("EventId")
+    c_ev_name = eh.index("EventName")
+    c_ev_pat = eh.index("EventPattern")
+    c_ev_st = eh.index("Start")
+    c_ev_ed = eh.index("End")
+
+    missing = []
+    for r in event_rows_localized[2:]:
+        if max(c_ev_id, c_ev_pat, c_ev_st, c_ev_ed) >= len(r):
+            continue
+        eid = r[c_ev_id].strip()
+        pat = r[c_ev_pat].strip()
+        if not eid or eid in existing_eids or pat not in STORY_RE_EVENT_PATTERNS:
+            continue
+        missing.append((r[c_ev_st].strip(), r[c_ev_ver].strip(), eid, r[c_ev_name].strip(), r[c_ev_ed].strip()))
+
+    # Sort chronologically by original Start date
+    missing.sort(key=lambda x: x[0])
+
+    def fmt_short_date(dt_str):
+        p = parse_ymd(dt_str)
+        if not p:
+            return dt_str.split(" ")[0]
+        return f"{p[0]:04d}/{p[1]:02d}/{p[2]:02d}"
+
+    def fmt_mmdd(dt_str):
+        p = parse_ymd(dt_str)
+        return f"{p[1]:02d}/{p[2]:02d}" if p else ""
+
+    added_ids = set()
+    gnum = max_gnum
+    for st, ver, eid, ename, ed in missing:
+        gnum += 1
+        gid = f" Re_Eve_Group_{gnum:03d}"
+        s_d = fmt_short_date(st)
+        e_d = fmt_short_date(ed)
+        if lang == "en":
+            rel_txt = f"{s_d} - {e_d}"
+        elif lang == "zh-TW":
+            rel_txt = f"{s_d} ~ {e_d} 舉辦"
+        else:
+            rel_txt = f"{s_d} ~ {e_d} 開催"
+        grp_txt = f"{fmt_mmdd(st)}\u3000v{ver}"
+        new_row = [""] * len(rh)
+        new_row[rh.index("Version")] = ver or "5.1.0"
+        new_row[c_gid] = gid
+        new_row[c_re_eid] = eid
+        new_row[rh.index("ReleaseDateText")] = rel_txt
+        new_row[rh.index("Summary")] = ename
+        new_row[rh.index("ReleaseGroupDateText")] = grp_txt
+        new_row[rh.index("StartDate")] = st or "2026-01-01 00:00:00"
+        new_row[rh.index("EndDate")] = ""
+        re_rows.append(new_row)
+        added_ids.add(eid)
+    return added_ids
+
+
 def append_exclusive_items(jp_rows, loc_rows_primary, loc_rows_fallback=None):
     """Append TW/EN-exclusive ItemIds (missing from JP 5.1.0, e.g. Item_Free_Gacha_R_Global_01)
-    without ever overwriting existing JP 5.1.0 rows."""
+    without ever overwriting existing JP 5.1.0 rows or ingesting malformed CSV fragments."""
     if len(jp_rows) < 3 or not loc_rows_primary or len(loc_rows_primary) < 3:
         return 0
     h_jp = jp_rows[1]
@@ -239,12 +429,20 @@ def append_exclusive_items(jp_rows, loc_rows_primary, loc_rows_fallback=None):
         cid_src = h_src.index("ItemId")
         col_map = [h_src.index(c) if c in h_src else -1 for c in h_jp]
         for r in src_rows[2:]:
-            if cid_src >= len(r):
+            # Reject malformed CSV rows (e.g. EN Item_MyPageBackground_0043 unquoted newline split)
+            if len(r) != len(h_src) or cid_src >= len(r):
                 continue
             iid = r[cid_src].strip()
             if not iid or iid in existing:
                 continue
+            if not re.fullmatch(r"[A-Za-z0-9_.\-]+", iid):
+                continue
+            # Also require valid Version-like or empty first column and non-empty ItemCategory
+            cat_idx = h_src.index("ItemCategory") if "ItemCategory" in h_src else -1
+            if cat_idx >= 0 and not re.fullmatch(r"\d+", r[cat_idx].strip()):
+                continue
             new_row = [r[si] if (si >= 0 and si < len(r)) else "" for si in col_map]
+            assert len(new_row) == len(h_jp)
             jp_rows.append(new_row)
             existing.add(iid)
             added += 1
@@ -582,7 +780,32 @@ def main():
         total_cells_loc = 0
         tables_loc = 0
 
+        # Pre-localize Event/Event.csv first so Event/ReEventGroup.csv can append all missing story/collab/wandering events
+        ev_has_bom, ev_rows_loc = read_csv_bytes(z_jp.read("Event/Event.csv", pwd=PW))
+        if lang != "ja" and "Event/Event.csv" in loc_cache[lang]:
+            nrep_ev = merge_table("Event/Event.csv", ev_rows_loc, loc_cache[lang]["Event/Event.csv"])
+            if nrep_ev > 0:
+                total_cells_loc += nrep_ev
+                tables_loc += 1
+
+        re_has_bom, re_rows_loc = read_csv_bytes(z_jp.read("Event/ReEventGroup.csv", pwd=PW))
+        if lang != "ja" and "Event/ReEventGroup.csv" in loc_cache[lang]:
+            nrep_re = merge_table("Event/ReEventGroup.csv", re_rows_loc, loc_cache[lang]["Event/ReEventGroup.csv"])
+            if nrep_re > 0:
+                total_cells_loc += nrep_re
+                tables_loc += 1
+
+        re_added_eids = append_missing_re_events(re_rows_loc, ev_rows_loc, lang)
+        total_dates_ext += curate_events(ev_rows_loc, re_added_eids)
+
         for name in jp_names:
+            if name == "Event/Event.csv":
+                entries.append((name, dump_csv_bytes(ev_has_bom, ev_rows_loc)))
+                continue
+            if name == "Event/ReEventGroup.csv":
+                entries.append((name, dump_csv_bytes(re_has_bom, re_rows_loc)))
+                continue
+
             raw = z_jp.read(name, pwd=PW)
             if name.endswith(".csv"):
                 has_bom, rows = read_csv_bytes(raw)
@@ -598,7 +821,13 @@ def main():
                         append_exclusive_items(rows, loc_cache["en"].get(name), loc_cache["zh-TW"].get(name))
                     else:
                         append_exclusive_items(rows, loc_cache["zh-TW"].get(name), loc_cache["en"].get(name))
-                # 2. Extend active End dates to 9999-12-30 (curate campaign strips & preserve retired QuestDailyReward rows)
+                    # Strict column-width and ItemId invariant check
+                    h_len = len(rows[1])
+                    cid_idx = rows[1].index("ItemId")
+                    for ri, r in enumerate(rows[2:], 2):
+                        assert len(r) == h_len, f"ItemList.csv row {ri} len={len(r)} != {h_len}"
+                        assert re.fullmatch(r"[A-Za-z0-9_.\-]+", r[cid_idx].strip()), f"Bad ItemId at row {ri}: {r[cid_idx]!r}"
+                # 2. Extend active End dates to 9999-12-30 (curate overlapping strips & keep dynamic schedules clean)
                 if name == "QuestCampaign/QuestCampaign.csv":
                     total_dates_ext += curate_quest_campaigns(rows)
                 elif name == "ReceiveFragmentCampaign/ReceiveFragmentCampaign.csv":
@@ -606,7 +835,15 @@ def main():
                 elif name == "BoardGame/BoardGameData.csv":
                     total_dates_ext += curate_board_game_data(rows)
                 elif name == "BoardGame/BoardGameCampaign.csv":
-                    pass  # Keep historical cam_content_005 rows expired; board game is unlocked offline without overlapping strip banners
+                    total_dates_ext += curate_board_game_campaigns(rows)
+                elif name == "AbyssalMaze/AbyssalMaze.csv":
+                    total_dates_ext += curate_abyssal_maze(rows)
+                elif name == "Guild/GuildQuestExSchedule.csv":
+                    pass  # Keep original 60 official schedule dates; in-game hook + offline_core selects active round 1..57
+                elif name == "Mission/LimitedMission.csv":
+                    total_dates_ext += curate_limited_missions(rows)
+                elif name == "Shop/ReShopTable.csv":
+                    curate_re_shop_table(rows)
                 elif name == "Quest/QuestDailyReward.csv":
                     pass  # Keep historical retired COOP_001 & old 2022 SP rows retired; current active rows have empty EndAt
                 else:
@@ -614,7 +851,6 @@ def main():
                 raw = dump_csv_bytes(has_bom, rows)
             entries.append((name, raw))
 
-        guid = LANG_GUIDS[lang]
         out_zip = os.path.join(OUT_DIR, f"master_{lang.lower().replace('-', '_')}.zip")
         write_encrypted_zip(out_zip, entries, PW)
 
@@ -628,6 +864,8 @@ def main():
 
         raw_zip = open(out_zip, "rb").read()
         md5 = hashlib.md5(raw_zip).hexdigest()
+        slot_idx = LANG_SLOT_INDEX[lang]
+        guid = f"6000{slot_idx:04x}-{md5[0:4]}-4{md5[4:7]}-8{md5[7:10]}-{md5[10:22]}"
         meta["languages"][lang] = {
             "guid": guid,
             "zip_file": os.path.basename(out_zip),

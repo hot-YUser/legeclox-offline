@@ -2,11 +2,13 @@
 // Thin ARM64 platform adapter over hook_common/il2cpp_hooks.c + libunity.so APK VFS switcher.
 #define _GNU_SOURCE
 #include <android/log.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <link.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -14,7 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "../hook_common/hook_platform.h"
@@ -49,6 +53,15 @@ static int patch_code(void* addr, const void* data, size_t len) {
 }
 
 int plat_patch_jmp(void* target, void* detour) {
+    // Guard against overwriting past the end of a <16-byte ARM64 leaf/thunk function
+    const uint32_t* orig = (const uint32_t*)target;
+    for (int i = 0; i < 3; i++) {
+        uint32_t insn = orig[i];
+        if (insn == 0xD65F03C0U || insn == 0xD65F0FFFU || insn == 0xD65F0BFFU) {
+            plat_log("[v6hook] REFUSED 16B patch at %p: function < 16B (RET at +%d)", target, i * 4);
+            return 0;
+        }
+    }
     uint32_t stub[4];
     stub[0] = 0x58000050U; // ldr x16, #8
     stub[1] = 0xD61F0200U; // br x16
@@ -113,6 +126,57 @@ void plat_open_console(void) {
     if (attached) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
     }
+}
+
+int plat_http_local(const char* method, const char* path, const char* body_json, char* resp_buf, size_t resp_cap) {
+    if (!resp_buf || resp_cap == 0) return -1;
+    resp_buf[0] = '\0';
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)g_hcfg.port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    size_t blen = body_json ? strlen(body_json) : 0;
+    char req[2048];
+    int n = snprintf(req, sizeof(req),
+        "%s %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
+        method, path, g_hcfg.port, blen);
+    if (n > 0) (void)send(fd, req, (size_t)n, 0);
+    if (blen > 0) (void)send(fd, body_json, blen, 0);
+
+    size_t cap = resp_cap + 2048;
+    char* raw = (char*)malloc(cap);
+    if (!raw) { close(fd); return -1; }
+    size_t tot = 0;
+    while (tot + 1 < cap) {
+        ssize_t r = recv(fd, raw + tot, cap - 1 - tot, 0);
+        if (r <= 0) break;
+        tot += (size_t)r;
+    }
+    raw[tot] = '\0';
+    close(fd);
+
+    char* body = strstr(raw, "\r\n\r\n");
+    if (!body) { free(raw); return -1; }
+    body += 4;
+    size_t out_len = strlen(body);
+    if (out_len >= resp_cap) out_len = resp_cap - 1;
+    memcpy(resp_buf, body, out_len);
+    resp_buf[out_len] = '\0';
+    free(raw);
+    return (int)out_len;
 }
 
 // ---- 2. Android-Specific Hook: Hide DMM Floating 'D' NavigationDrawer ----

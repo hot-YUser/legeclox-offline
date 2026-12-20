@@ -1013,36 +1013,38 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--plat", choices=["android", "pc", "all"], default="all")
     ap.add_argument("--lang", choices=["ja", "zh-TW", "en", "all"], default="all")
+    ap.add_argument("--pack-only", action="store_true", help="Only repack Android unity_core.zip from existing data.unity3d + global-metadata.dat")
     args = ap.parse_args()
 
     plats = ["android", "pc"] if args.plat == "all" else [args.plat]
     langs = ["ja", "zh-TW", "en"] if args.lang == "all" else [args.lang]
 
-    with tempfile.TemporaryDirectory(prefix="legeclo_u3d_src_") as td:
-        td_p = Path(td)
-        jp_and = td_p / "jp_and.unity3d"
-        tw_and = td_p / "tw_and.unity3d"
-        en_and = td_p / "en_and.unity3d"
+    if not args.pack_only:
+        with tempfile.TemporaryDirectory(prefix="legeclo_u3d_src_") as td:
+            td_p = Path(td)
+            jp_and = td_p / "jp_and.unity3d"
+            tw_and = td_p / "tw_and.unity3d"
+            en_and = td_p / "en_and.unity3d"
 
-        if "android" in plats:
-            with zipfile.ZipFile(JP_APK) as z:
-                jp_and.write_bytes(z.read("assets/bin/Data/data.unity3d"))
-        if "zh-TW" in langs:
-            with zipfile.ZipFile(TW_APK) as z:
-                tw_and.write_bytes(z.read("assets/bin/Data/data.unity3d"))
-        if "en" in langs:
-            with zipfile.ZipFile(EN_APK) as z:
-                en_and.write_bytes(z.read("assets/bin/Data/data.unity3d"))
+            if "android" in plats:
+                with zipfile.ZipFile(JP_APK) as z:
+                    jp_and.write_bytes(z.read("assets/bin/Data/data.unity3d"))
+            if "zh-TW" in langs:
+                with zipfile.ZipFile(TW_APK) as z:
+                    tw_and.write_bytes(z.read("assets/bin/Data/data.unity3d"))
+            if "en" in langs:
+                with zipfile.ZipFile(EN_APK) as z:
+                    en_and.write_bytes(z.read("assets/bin/Data/data.unity3d"))
 
-        for plat in plats:
-            jp_src = jp_and if plat == "android" else JP_PC_U3D
-            for lang in langs:
-                oth_src = None if lang == "ja" else (tw_and if lang == "zh-TW" else en_and)
-                out_p = OUT_ROOT / plat / lang / "data.unity3d"
-                res = build_one(plat, lang, jp_src, oth_src, out_p)
-                per_audit = OUT_ROOT / f"unity3d_audit_{plat}_{lang}.json"
-                per_audit.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-                print(f"Saved audit report -> {per_audit.relative_to(REPO)}", flush=True)
+            for plat in plats:
+                jp_src = jp_and if plat == "android" else JP_PC_U3D
+                for lang in langs:
+                    oth_src = None if lang == "ja" else (tw_and if lang == "zh-TW" else en_and)
+                    out_p = OUT_ROOT / plat / lang / "data.unity3d"
+                    res = build_one(plat, lang, jp_src, oth_src, out_p)
+                    per_audit = OUT_ROOT / f"unity3d_audit_{plat}_{lang}.json"
+                    per_audit.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+                    print(f"Saved audit report -> {per_audit.relative_to(REPO)}", flush=True)
 
     # Build ready-to-mount Android unity_core.zip (uncompressed data.unity3d + global-metadata.dat + unique unity_app_guid)
     if "android" in plats:

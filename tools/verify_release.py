@@ -94,13 +94,19 @@ def verify_masters():
             assert len(ch.splitlines()) > 800, f"{lang}: Character.csv truncated"
             char_samples[lang] = "\n".join(ch.splitlines()[:10])
             ev = zf.read("Event/Event.csv", pwd=PW).decode("utf-8-sig")
-            assert "9999" in ev, f"{lang}: Event.csv missing 9999 date extension"
+            ev_9999 = [ln for ln in ev.splitlines()[2:] if "9999" in ln]
+            assert len(ev_9999) == 1 and "Eve_Story_115" in ev_9999[0], f"{lang}: Event.csv must only extend Eve_Story_115, got {len(ev_9999)}"
+            rev_lines = zf.read("Event/ReEventGroup.csv", pwd=PW).decode("utf-8-sig").splitlines()
+            assert len(rev_lines) >= 115, f"{lang}: ReEventGroup.csv missing 2026/collab events ({len(rev_lines)} lines)"
             qc_lines = zf.read("QuestCampaign/QuestCampaign.csv", pwd=PW).decode("utf-8-sig").splitlines()
             active_9999 = [ln for ln in qc_lines[2:] if "9999" in ln]
-            assert 1 <= len(active_9999) <= 6, f"{lang}: expected 4 curated active QuestCampaign rows, got {len(active_9999)}"
+            assert 5 <= len(active_9999) <= 15, f"{lang}: expected curated active QuestCampaign rows (80/408/417/418/419), got {len(active_9999)}"
     assert char_samples["ja"] != char_samples["zh-TW"], "zh-TW Character.csv not localized"
     assert char_samples["ja"] != char_samples["en"], "en Character.csv not localized"
-    print("  PASS: 3 Master ZIPs verified (410 CSVs each, curated QuestCampaign, trilingual diff, 9999 dates)")
+    era = json.loads((REPO / "generated" / "seed" / "era_catalog.json").read_text(encoding="utf-8"))
+    assert len(era.get("guild_ex_schedules", [])) == 60, "era_catalog.json must have 60 Guild Ex schedules"
+    assert len(era.get("events", [])) >= 120, "era_catalog.json must have >=120 switchable events"
+    print("  PASS: 3 Master ZIPs + era_catalog.json verified (410 CSVs, curated Event/ReEvent/Campaign, 60 Guild Ex schedules)")
 
 
 def verify_assets_and_fonts():
@@ -238,12 +244,12 @@ def verify_live_http_api():
         assert st == 200 and raw.decode() == "prod", f"tell-me-domain failed: {st} {raw}"
         assert "x-server-timestamp" in h_low and "x-allowed-time-difference" in h_low and "date" in h_low
 
-        # 2. Switch across all 3 languages and verify master GUID + ZIP
-        expected_guids = {
-            "ja": "60000000-0000-4000-8000-000000000001",
-            "zh-TW": "60000000-0000-4000-8000-000000000002",
-            "en": "60000000-0000-4000-8000-000000000003",
-        }
+        # 2. Switch across all 3 languages and verify content-hashed master GUID + ZIP
+        meta_path = REPO / "generated" / "master" / "master_meta.json"
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            meta_langs = json.load(mf)["languages"]
+        expected_guids = {lang: meta_langs[lang]["guid"] for lang in ("ja", "zh-TW", "en")}
+        assert len(set(expected_guids.values())) == 3, f"duplicate language GUIDs: {expected_guids}"
         _, _, st_raw = http_req(f"{base}/console/api/status")
         cfg = json.loads(st_raw)["config"]
         for lang, exp_guid in expected_guids.items():
@@ -289,7 +295,11 @@ def verify_live_http_api():
         n_main = len(ud["CharacterList"]["mainCharacterList"])
         n_supp = len(ud["CharacterList"]["supportCharacterList"])
         assert n_main == 301 and n_supp == 138, f"Expected 301+138 chars, got {n_main}+{n_supp}"
-        assert ud["MissionProgressList"] == [] and ud["UserLoginBonusList"] == []
+        assert len(ud["MissionProgressList"]) > 0 and all(m.get("IsReceived") is True for m in ud["MissionProgressList"]), "All missions must be claimed (IsReceived=True) so entrances stay visible with 0 red dots"
+        assert len(ud.get("limited_mission_progress_list", [])) > 0, "Expected claimed limited_mission_progress_list"
+        assert ud["UserLoginBonusList"] == []
+        assert ud["UserMyPageBackgroundList"]["bgm_id"] == ["Item_MyPageBGM_0000"], "Lobby default BGM must be Item_MyPageBGM_0000"
+        assert ud["UserData"]["name"] == "Captain", f"Expected auto-localized EN default name 'Captain', got {ud['UserData']['name']}"
         assert len(ud.get("daily_reward_received_list", [])) == 15, "Expected 15 daily_reward_received_list entries"
         assert len(ud.get("TrainingNode", [])) > 10000, "Expected populated TrainingNode"
         lm = ud.get("legend_mastery_list", {})
@@ -374,6 +384,17 @@ def verify_live_http_api():
         for sub_ep in ("abyssal_maze/update", "board_game/roll", "slot/play"):
             st, _, _ = http_req(f"{base}/v1/{sub_ep}", "POST", {})
             assert st == 200
+        # Friend / Guild / Abyssal Maze / Offline Guild Ex & Event Switcher / Multi-Slot
+        st, _, raw = http_req(f"{base}/v1/friend/search_friend_candidate", "POST", {})
+        assert st == 200 and "user_list" in json.loads(raw)["result"]
+        st, _, raw = http_req(f"{base}/v1/guild/create", "POST", {"name": "VerifyGuild"})
+        assert st == 200 and json.loads(raw)["result"]["guild_internal_data"]["guild_id"] > 0
+        st, _, raw = http_req(f"{base}/offline/guild_ex/state")
+        assert st == 200 and len(json.loads(raw)["schedules"]) == 60
+        st, _, raw = http_req(f"{base}/offline/event/state")
+        assert st == 200 and len(json.loads(raw)["events"]) >= 120
+        st, _, raw = http_req(f"{base}/console/api/slots")
+        assert st == 200 and len(json.loads(raw)["slots"]) >= 1
 
         # Synthetic TW 4.3.0 personal save import normalizer check
         tw430_sample = {
@@ -443,6 +464,7 @@ def verify_apks():
                 "assets/offline_master/master_zh_tw.zip",
                 "assets/offline_master/master_en.zip",
                 "assets/offline_seed/full_max_user_data.json",
+                "assets/offline_seed/era_catalog.json",
                 "assets/offline_seed/master_load_ja.json.gz",
                 "assets/offline_asset_union/fileInfo_dgs_ja.json",
                 "assets/offline_locales/zh-TW/console.json",

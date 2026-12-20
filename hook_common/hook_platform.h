@@ -45,6 +45,9 @@ typedef void* (*fn_class_get_field_from_name)(void* klass, const char* name);
 typedef size_t (*fn_field_get_offset)(void* field);
 typedef void* (*fn_string_new)(const char* str);
 typedef void* (*fn_object_get_class)(void* obj);
+typedef void* (*fn_object_new)(void* klass);
+typedef void* (*fn_class_get_type)(void* klass);
+typedef void* (*fn_type_get_object)(void* type);
 typedef void* (*fn_runtime_invoke)(void* method, void* obj, void** params, void** exc);
 typedef void* (*fn_comp_get_go)(void* comp, void* method);
 typedef void (*fn_go_set_active)(void* go, uint8_t active, void* method);
@@ -55,14 +58,20 @@ extern fn_class_get_field_from_name p_class_get_field_from_name;
 extern fn_field_get_offset p_field_get_offset;
 extern fn_string_new p_string_new;
 extern fn_object_get_class p_object_get_class;
+extern fn_object_new p_object_new;
+extern fn_class_get_type p_class_get_type;
+extern fn_type_get_object p_type_get_object;
 extern fn_runtime_invoke p_runtime_invoke;
 extern fn_comp_get_go p_comp_get_go;
 extern fn_go_set_active p_go_set_active;
 
-// ---- Shared IL2CPP hook installer (hook_common/il2cpp_hooks.c) ----
+// ---- Shared IL2CPP helpers & hook installers ----
 void* hook_common_find_image(const char* target_name);
 void  hook_common_install_all(void* il2cpp_lib);
 int   hook_common_is_installed(void);
+int   hook_common_str_to_utf8(void* il2cpp_str, char* out, size_t out_sz);
+void  ingame_ui_bind_extra_symbols(void* il2cpp_lib);
+void  ingame_ui_install_hooks(void* app_img, void* core_img);
 
 // ---- Platform primitives implemented by windows_hook/version.c & android_hook/v6hook.c ----
 void  plat_log(const char* fmt, ...);
@@ -75,6 +84,7 @@ int   plat_patch_ret_void(void* target);
 int   plat_file_exists(const char* path);
 void  plat_delete_file(const char* path);
 void  plat_open_console(void);
+int   plat_http_local(const char* method, const char* path, const char* body_json, char* resp_buf, size_t resp_cap);
 void  plat_install_os_hooks(void* app_img);
 
 #endif // LEGECLO_HOOK_PLATFORM_H

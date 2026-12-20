@@ -210,6 +210,54 @@ func (gs *GameState) addOrIncrementItemLocked(itemID string, delta int) {
 	}
 }
 
+func (gs *GameState) addEquipmentInstanceLocked(masterID string, count int) {
+	if masterID == "" || count <= 0 {
+		return
+	}
+	res := gs.resultMapLocked()
+	il, _ := res["ItemList"].(map[string]any)
+	if il == nil {
+		il = map[string]any{"AllItemList": []any{}, "EquipmentList": []any{}, "amulet_list": []any{}}
+		res["ItemList"] = il
+	}
+	eqList, _ := il["EquipmentList"].([]any)
+	nextID := 300000
+	for _, it := range eqList {
+		if m, ok := it.(map[string]any); ok {
+			if id := toInt(m["Id"], 0); id >= nextID {
+				nextID = id + 1
+			}
+		}
+	}
+	now := time.Now().Unix()
+	for i := 0; i < count; i++ {
+		eqList = append(eqList, map[string]any{
+			"Id":                     nextID,
+			"MasterEquipmentId":      masterID,
+			"MaxLevel":               20,
+			"CurrentLevel":           1,
+			"MaxExp":                 1000,
+			"CurrentExp":             0,
+			"MaxBreakLimitCount":     5,
+			"break_limit":            1,
+			"OwnerCharacterCategory": 0,
+			"OwnerCharacterId":       nil,
+			"currentEnchantId":       nil,
+			"previewEnchantId":       nil,
+			"HasLocked":              false,
+			"DateOfAcquisition":      now,
+			"statusList": []any{
+				map[string]any{"type": 1, "Hp": 100, "PhysicalAttack": 15, "PhysicalDefence": 10, "MagicalAttack": 15, "MagicalDefence": 10, "Technique": 8, "PhysicalAndMagicalAttack": 0},
+				map[string]any{"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0, "PhysicalAndMagicalAttack": 0},
+				map[string]any{"type": 3, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0, "PhysicalAndMagicalAttack": 0},
+			},
+			"enchantList": []any{},
+		})
+		nextID++
+	}
+	il["EquipmentList"] = eqList
+}
+
 func strSliceFromAny(v any) []string {
 	arr, ok := v.([]any)
 	if !ok {
@@ -1034,6 +1082,7 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 	body := readJSONBody(r)
 	gs.mu.Lock()
 	res := gs.resultMapLocked()
+	var presetResp []any
 
 	switch {
 	case strings.HasPrefix(p, "baggage/"):
@@ -1241,26 +1290,221 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 
 	case strings.HasPrefix(p, "preset/"):
 		pid := strField(body, "presetMasterId", "preset_master_id")
-		if pid != "" {
-			arr, _ := res["preset_list"].([]any)
-			entry := map[string]any{
-				"preset_master_id": pid,
-				"formation":        body["formationParameter"],
-				"parameters":       body["parameters"],
-			}
-			updated := false
-			for i, it := range arr {
-				if m, ok := it.(map[string]any); ok && m["preset_master_id"] == pid {
-					arr[i] = entry
-					updated = true
-					break
+		isCreateEmpty := intField(body, 0, "isCreateEmpty", "is_create_empty")
+		arr := sanitizePresetList(res["preset_list"])
+
+		findIdx := -1
+		var curSlots []any
+		for i, it := range arr {
+			if pm, ok := it.(map[string]any); ok {
+				if sl, ok2 := pm["preset"].([]any); ok2 && len(sl) > 0 {
+					if s0, ok3 := sl[0].(map[string]any); ok3 && strField(s0, "master_preset_id") == pid {
+						findIdx = i
+						curSlots = sl
+						break
+					}
 				}
 			}
-			if !updated {
-				arr = append(arr, entry)
-			}
-			res["preset_list"] = arr
 		}
+
+		switch {
+		case strings.Contains(p, "update_formation"):
+			if fp, ok := body["formationParameter"].([]any); ok {
+				next := make([]any, 0, len(fp))
+				for idx, raw := range fp {
+					fm, ok := raw.(map[string]any)
+					if !ok {
+						continue
+					}
+					cid := strField(fm, "character_id", "master_main_character_id")
+					sn := intField(fm, idx+1, "slot_num")
+					fid := strField(fm, "formation_id")
+					var prev map[string]any
+					for _, os := range curSlots {
+						if om, ok := os.(map[string]any); ok && toInt(om["slot_num"], -1) == sn {
+							prev = om
+							break
+						}
+					}
+					slot := map[string]any{
+						"master_preset_id":            pid,
+						"master_main_character_id":    cid,
+						"master_support_character_id": "",
+						"slot_num":                    sn,
+						"skill_ids":                   []any{},
+						"equipment_ids":               []any{0, 0, 0, 0},
+						"amulet_ids":                  []any{0, 0, 0, 0},
+						"totalBattlePower":            10000,
+						"mainOnlyTotalBattlePower":    8000,
+						"formation_id":                fid,
+					}
+					if prev != nil {
+						for _, k := range []string{"master_support_character_id", "skill_ids", "equipment_ids", "amulet_ids", "totalBattlePower", "mainOnlyTotalBattlePower"} {
+							if v, exists := prev[k]; exists && v != nil {
+								slot[k] = v
+							}
+						}
+					}
+					next = append(next, slot)
+				}
+				curSlots = next
+			} else if fp2, ok := body["formation_parameter"].([]any); ok {
+				next := make([]any, 0, len(fp2))
+				for idx, raw := range fp2 {
+					fm, ok := raw.(map[string]any)
+					if !ok {
+						continue
+					}
+					next = append(next, map[string]any{
+						"master_preset_id":            pid,
+						"master_main_character_id":    strField(fm, "character_id", "master_main_character_id"),
+						"master_support_character_id": "",
+						"slot_num":                    intField(fm, idx+1, "slot_num"),
+						"skill_ids":                   []any{},
+						"equipment_ids":               []any{0, 0, 0, 0},
+						"amulet_ids":                  []any{0, 0, 0, 0},
+						"totalBattlePower":            10000,
+						"mainOnlyTotalBattlePower":    8000,
+						"formation_id":                strField(fm, "formation_id"),
+					})
+				}
+				curSlots = next
+			}
+
+		case strings.Contains(p, "restore"):
+			if params, ok := body["parameters"].([]any); ok {
+				next := make([]any, 0, len(params))
+				for idx, raw := range params {
+					pm, ok := raw.(map[string]any)
+					if !ok {
+						continue
+					}
+					skills, _ := pm["skills"].([]any)
+					if skills == nil {
+						skills = []any{}
+					}
+					equips, _ := pm["equipments"].([]any)
+					if equips == nil {
+						equips = []any{0, 0, 0, 0}
+					}
+					amulets, _ := pm["amulets"].([]any)
+					if amulets == nil {
+						amulets = []any{0, 0, 0, 0}
+					}
+					next = append(next, map[string]any{
+						"master_preset_id":            pid,
+						"master_main_character_id":    strField(pm, "master_main_character_id"),
+						"master_support_character_id": strField(pm, "master_support_character_id"),
+						"slot_num":                    intField(pm, idx+1, "slot_num"),
+						"skill_ids":                   skills,
+						"equipment_ids":               equips,
+						"amulet_ids":                  amulets,
+						"totalBattlePower":            10000,
+						"mainOnlyTotalBattlePower":    8000,
+						"formation_id":                "",
+					})
+				}
+				curSlots = next
+			}
+
+		default:
+			// preset/get_or_new: return existing slots or empty slice (safe for TemporarySlotExtend.AddOrUpdate)
+			if curSlots == nil && isCreateEmpty == 0 {
+				curSlots = []any{}
+			}
+			// If Guild Ex era_lock is active, strip out-of-era characters, equipment, and amulets from returned Guild Ex preset slots
+			if len(curSlots) > 0 && strings.Contains(strings.ToLower(pid), "guild") && gs.isGuildExEraLockLocked() && gs.Era != nil {
+				if sched := gs.findEraScheduleLocked(gs.activeGuildExScheduleLocked()); sched != nil && sched.Version != "" {
+					equipMasterByID := map[int]string{}
+					amuletMasterByID := map[int]string{}
+					if il, ok := res["ItemList"].(map[string]any); ok {
+						if eqs, ok := il["EquipmentList"].([]any); ok {
+							for _, it := range eqs {
+								if em, ok := it.(map[string]any); ok {
+									if id := toInt(em["Id"], 0); id > 0 {
+										equipMasterByID[id] = strField(em, "MasterEquipmentId")
+									}
+								}
+							}
+						}
+						if ams, ok := il["amulet_list"].([]any); ok {
+							for _, it := range ams {
+								if am, ok := it.(map[string]any); ok {
+									if id := toInt(am["id"], 0); id > 0 {
+										amuletMasterByID[id] = strField(am, "master_amulet_id")
+									}
+								}
+							}
+						}
+					}
+					filtered := make([]any, 0, len(curSlots))
+					for _, raw := range curSlots {
+						sm, ok := raw.(map[string]any)
+						if !ok {
+							continue
+						}
+						mcid := strField(sm, "master_main_character_id")
+						if mcid != "" {
+							if cv, exists := gs.Era.CharacterVersions[mcid]; exists && !versionLE(cv, sched.Version) {
+								continue
+							}
+						}
+						scid := strField(sm, "master_support_character_id")
+						if scid != "" {
+							if cv, exists := gs.Era.CharacterVersions[scid]; exists && !versionLE(cv, sched.Version) {
+								sm["master_support_character_id"] = ""
+							}
+						}
+						if eqArr, ok := sm["equipment_ids"].([]any); ok {
+							for k, v := range eqArr {
+								eid := toInt(v, 0)
+								if eid <= 0 {
+									continue
+								}
+								if mid, ok := equipMasterByID[eid]; ok && mid != "" {
+									if ev, exists := gs.Era.EquipmentVersions[mid]; exists && !versionLE(ev, sched.Version) {
+										eqArr[k] = 0
+									}
+								}
+							}
+						}
+						if amArr, ok := sm["amulet_ids"].([]any); ok {
+							for k, v := range amArr {
+								aid := toInt(v, 0)
+								if aid <= 0 {
+									continue
+								}
+								if mid, ok := amuletMasterByID[aid]; ok && mid != "" {
+									if av, exists := gs.Era.AmuletVersions[mid]; exists && !versionLE(av, sched.Version) {
+										amArr[k] = 0
+									}
+								}
+							}
+						}
+						filtered = append(filtered, sm)
+					}
+					curSlots = filtered
+				}
+			}
+		}
+
+		if curSlots == nil {
+			curSlots = []any{}
+		}
+		presetResp = curSlots
+		if pid != "" {
+			if len(curSlots) > 0 {
+				entry := map[string]any{"preset": curSlots}
+				if findIdx >= 0 {
+					arr[findIdx] = entry
+				} else {
+					arr = append(arr, entry)
+				}
+			} else if findIdx >= 0 {
+				arr = append(arr[:findIdx], arr[findIdx+1:]...)
+			}
+		}
+		res["preset_list"] = arr
 	}
 
 	_ = gs.saveUserDataLocked()
@@ -1273,6 +1517,9 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 	presets := res["preset_list"]
 	gs.mu.Unlock()
 
+	if presetResp == nil {
+		presetResp = []any{}
+	}
 	writeJSON(w, 200, map[string]any{"result": map[string]any{
 		"player_all_asset":              pa,
 		"userData":                      ud,
@@ -1281,11 +1528,25 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 		"memory_book":                   mb,
 		"master_rank_data":              mrd,
 		"legend_mastery_list":           lm,
+		"preset":                        presetResp,
 		"preset_list":                   presets,
 		"MissionProgressList":           []any{},
 		"limited_mission_progress_list": []any{},
 	}})
 	gs.addLog(r.Method, "/v1/"+p, 200)
+}
+
+func sanitizePresetList(raw any) []any {
+	arr, _ := raw.([]any)
+	clean := make([]any, 0, len(arr))
+	for _, it := range arr {
+		if pm, ok := it.(map[string]any); ok {
+			if sl, ok2 := pm["preset"].([]any); ok2 && len(sl) > 0 {
+				clean = append(clean, pm)
+			}
+		}
+	}
+	return clean
 }
 
 func (gs *GameState) handleShopV2(w http.ResponseWriter, r *http.Request, p string) {
@@ -1509,35 +1770,20 @@ func (gs *GameState) handleSubModes(w http.ResponseWriter, r *http.Request, p st
 		gs.handleBoardGame(w, r, p)
 		return
 	}
+	if strings.HasPrefix(p, "abyssal_maze/") {
+		gs.handleAbyssalMaze(w, r, p)
+		return
+	}
+	if strings.HasPrefix(p, "slot/") {
+		gs.handleSlot(w, r, p)
+		return
+	}
 
 	gs.mu.RLock()
 	pa := gs.buildPlayerAllAssetLocked()
-	ud := gs.resultMapLocked()["UserData"]
 	gs.mu.RUnlock()
 
 	switch {
-	case strings.HasPrefix(p, "abyssal_maze/"):
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
-			"abyssal_maze_info":                   map[string]any{"current_stage": 1, "is_playing": false},
-			"abyssal_maze_selectable_door_list":   []any{},
-			"abyssal_maze_selectable_effect_list": []any{},
-			"abyssal_maze_cleared_battle_list":    []any{},
-			"ranking_list":                        []any{},
-			"player_all_asset":                    pa,
-			"userData":                            ud,
-		}})
-	case strings.HasPrefix(p, "slot/"):
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
-			"slot_data": map[string]any{"play_count": 0, "bonus_point": 0},
-			"slot_bonus_result": map[string]any{
-				"play_count":                     1,
-				"added_count":                    1,
-				"design_reward_item_format_list": []any{},
-			},
-			"item_format_list": []any{},
-			"player_all_asset": pa,
-			"userData":         ud,
-		}})
 	case strings.HasPrefix(p, "recollection/"):
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
 			"recollection_cleard_characters": []any{},
@@ -1622,7 +1868,8 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 		}
 	}
 
-	// Sanitize ticket/dice expired_at so GachaPageBehaviour.Setup() Int64.Parse never fails
+	// Sanitize ticket/dice expired_at so GachaPageBehaviour.Setup() Int64.Parse never fails,
+	// and cap Legeroku dice at 9999 ("9,999") so the 5-char counter never wraps in UI.
 	if il, ok := res["ItemList"].(map[string]any); ok {
 		if arr, ok := il["AllItemList"].([]any); ok {
 			for _, it := range arr {
@@ -1633,10 +1880,25 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 						m["has_expired_at"] = true
 						m["expired_at"] = foreverUnix
 					}
+					if strings.HasPrefix(iid, "Item_Dice_") && toInt(m["amount"], 0) > 9999 {
+						m["amount"] = 9999
+					}
 				}
 			}
 		}
 	}
+
+	// Auto-repair legacy full_max saves that stuffed all 153 BGMs / 107 BGs into UserMyPageBackgroundList
+	// (which caused UserProfileUseCase.GetMyPageBgmQueName's .Last() to play a battle track instead of default MyPage BGM).
+	if bgMap, ok := res["UserMyPageBackgroundList"].(map[string]any); ok {
+		if bgms, ok := bgMap["bgm_id"].([]any); ok && len(bgms) > 10 {
+			bgMap["bgm_id"] = []any{"Item_MyPageBGM_0000"}
+		}
+		if bgs, ok := bgMap["background_id"].([]any); ok && len(bgs) > 10 {
+			bgMap["background_id"] = []any{"Item_MyPageBackground_0000"}
+		}
+	}
+
 	if ud, ok := res["UserData"].(map[string]any); ok {
 		now := time.Now().Unix()
 		ud["loginTime"] = now
@@ -1645,14 +1907,61 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 		if ud["isDeleted"] == true {
 			ud["isDeleted"] = false
 		}
+		custom, _ := res["offline_custom_player_name"].(bool)
+		if !custom && isDefaultPlayerName(strField(ud, "name")) {
+			ud["name"] = defaultNameForLang(gs.Cfg.Language)
+		}
 	}
 
-	// Auto-upgrade existing full_max saves to true JP 5.1.0 progression caps:
-	// 1. class_level -> 4 (Master IV)
-	// 2. memory_book_node_list -> Lv 10 across all 144 nodes
-	// 3. amulet_list -> Lv 50 across all rarities
-	// 4. EquipmentList -> Lv 50 across all rarities (N/R/SR/SSR)
+	// Auto-upgrade existing full_max saves to true JP 5.1.0 progression caps AND backfill completed missions / shop services
+	// so top-left MyPage entrances stay visible with 0 red dots without wiping existing saves:
 	if gs.Cfg.SaveMode == "full_max" {
+		needSeedBackfill := false
+		needLimitedRefresh := false
+		for _, k := range []string{"MissionProgressList", "limited_mission_progress_list", "mission_total_reward_list", "shop_service_available_list"} {
+			if arr, ok := res[k].([]any); !ok || len(arr) == 0 {
+				needSeedBackfill = true
+				break
+			}
+		}
+		// Detect legacy limited_mission_progress_list with string group_id or numeric start_at
+		if lmArr, ok := res["limited_mission_progress_list"].([]any); ok && len(lmArr) > 0 {
+			if m0, ok2 := lmArr[0].(map[string]any); ok2 {
+				if _, isStrGid := m0["group_id"].(string); isStrGid {
+					needLimitedRefresh = true
+				}
+				if _, isStrStart := m0["start_at"].(string); !isStrStart {
+					needLimitedRefresh = true
+				}
+			}
+		}
+		if needSeedBackfill || needLimitedRefresh {
+			if b, err := gs.CoreFS.ReadFile("seed", "full_max_user_data.json"); err == nil {
+				var seed map[string]any
+				if json.Unmarshal(b, &seed) == nil {
+					if sr, ok := seed["result"].(map[string]any); ok {
+						for _, k := range []string{"MissionProgressList", "limited_mission_progress_list", "mission_total_reward_list", "shop_service_available_list"} {
+							arr, ok := res[k].([]any)
+							if (!ok || len(arr) == 0) || (k == "limited_mission_progress_list" && needLimitedRefresh) {
+								if sv, ok2 := sr[k]; ok2 && sv != nil {
+									res[k] = sv
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		// Auto-fix BeginnerMission_* MissionType=3 (official IL2CPP _userMissionBeginnerDictionary key)
+		if mpArr, ok := res["MissionProgressList"].([]any); ok {
+			for _, it := range mpArr {
+				if mm, ok := it.(map[string]any); ok {
+					if mid, _ := mm["MissionId"].(string); strings.HasPrefix(mid, "BeginnerMission_") {
+						mm["MissionType"] = 3
+					}
+				}
+			}
+		}
 		if cl, ok := res["CharacterList"].(map[string]any); ok {
 			for _, key := range []string{"mainCharacterList", "supportCharacterList"} {
 				if arr, ok := cl[key].([]any); ok {
@@ -1709,6 +2018,9 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 				}
 			}
 		}
+	}
+	if _, ok := res["preset_list"]; ok {
+		res["preset_list"] = sanitizePresetList(res["preset_list"])
 	}
 	return parsed
 }

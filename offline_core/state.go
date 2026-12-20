@@ -12,16 +12,18 @@ import (
 )
 
 type Config struct {
-	Language            string `json:"language"`                       // "ja", "zh-TW", "en"
-	ConsoleLang         string `json:"console_lang"`                   // "zh-TW", "ja", "en", "zh-CN"
-	SaveMode            string `json:"save_mode"`                      // "full_max", "fresh"
-	HideRedDots         bool   `json:"hide_red_dots"`                  // default true
-	ShowAllGachas       bool   `json:"show_all_gachas"`                // default true
-	UiI18n              bool   `json:"ui_i18n"`                        // default true
-	UnlimitedStamina    bool   `json:"unlimited_stamina"`              // default true
-	ShowConsoleShortcut bool   `json:"show_console_shortcut"`          // Android in-game shortcut pill
-	AutoDownload        bool   `json:"auto_download"`                  // on-demand .lcpack fetch
-	AssetsBaseURL       string `json:"assets_base_url,omitempty"`      // override GitHub Release v6.0 base URL
+	Language            string `json:"language"`                        // "ja", "zh-TW", "en"
+	ConsoleLang         string `json:"console_lang"`                    // "zh-TW", "ja", "en", "zh-CN"
+	SaveMode            string `json:"save_mode"`                       // "full_max", "fresh"
+	HideRedDots         bool   `json:"hide_red_dots"`                   // default true
+	ShowAllGachas       bool   `json:"show_all_gachas"`                 // default true
+	UiI18n              bool   `json:"ui_i18n"`                         // default true
+	UnlimitedStamina    bool   `json:"unlimited_stamina"`               // default true
+	ShowConsoleShortcut bool   `json:"show_console_shortcut"`           // Android in-game shortcut pill
+	AutoDownload        bool   `json:"auto_download"`                   // on-demand .lcpack fetch
+	AssetsBaseURL       string `json:"assets_base_url,omitempty"`       // override GitHub Release v6.0 base URL
+	SocialServerURL     string `json:"social_server_url,omitempty"`     // optional future private server for Friend/Guild/Chat/Ranking
+	RemoteServerURL     string `json:"remote_server_url,omitempty"`     // optional future full private server URL
 }
 
 func DefaultConfig(sysLang, sysConsoleLang string) Config {
@@ -122,6 +124,8 @@ type GameState struct {
 	UserData    map[string]any // root object matching {"result": { ... }}
 	GachaHist   []any
 	Catalog     map[string]any
+	Era         *EraCatalog    // auto-derived Guild Ex 1-57 schedules, char/equip/amulet versions, 125 events
+	Slots       *SlotsIndex    // multi-slot save manager index
 	GachaRatios map[string]any // bundled 92 live-captured official gacha providing ratios
 	ActiveBtl   map[string]string // battleId -> questId
 	LogBuf      []RequestLogEntry
@@ -188,9 +192,15 @@ func NewGameState(opts Options) (*GameState, error) {
 		}
 	}
 
-	// Load game_catalog.json & gacha_ratios_bundle.json
+	// Load game_catalog.json, era_catalog.json & gacha_ratios_bundle.json
 	if b, err := coreFS.ReadFile("seed", "game_catalog.json"); err == nil {
 		_ = json.Unmarshal(b, &gs.Catalog)
+	}
+	if b, err := coreFS.ReadFile("seed", "era_catalog.json"); err == nil {
+		var era EraCatalog
+		if json.Unmarshal(b, &era) == nil {
+			gs.Era = &era
+		}
 	}
 	if b, err := coreFS.ReadFile("seed", "gacha_ratios_bundle.json"); err == nil {
 		_ = json.Unmarshal(b, &gs.GachaRatios)
@@ -208,33 +218,10 @@ func NewGameState(opts Options) (*GameState, error) {
 		_ = gs.saveConfigLocked()
 	}
 
-	// Load save_state.json if exists (auto-normalizing TW 4.3.0 / legacy schemas), else init seed
-	savePath := filepath.Join(opts.SaveDir, "save_state.json")
-	if b, err := os.ReadFile(savePath); err == nil {
-		var parsed map[string]any
-		if err := json.Unmarshal(b, &parsed); err == nil && (parsed["result"] != nil || parsed["UserData"] != nil) {
-			if parsed["result"] == nil && parsed["UserData"] != nil {
-				parsed = map[string]any{"result": parsed}
-			}
-			gs.UserData = gs.normalizeImportedSaveLocked(parsed)
-			_ = gs.saveUserDataLocked()
-		} else {
-			if err2 := gs.loadSeedLocked(gs.Cfg.SaveMode); err2 != nil {
-				_ = coreFS.Close()
-				return nil, err2
-			}
-		}
-	} else {
-		if err := gs.loadSeedLocked(gs.Cfg.SaveMode); err != nil {
-			_ = coreFS.Close()
-			return nil, err
-		}
-	}
-
-	// Load gacha_history.json if exists
-	ghPath := filepath.Join(opts.SaveDir, "gacha_history.json")
-	if b, err := os.ReadFile(ghPath); err == nil {
-		_ = json.Unmarshal(b, &gs.GachaHist)
+	// Initialize multi-slot save system (auto-migrates legacy root save_state.json -> slot_1 losslessly)
+	if err := gs.initSlotsLocked(); err != nil {
+		_ = coreFS.Close()
+		return nil, err
 	}
 
 	gs.Packs = NewPackManager(gs)
@@ -263,6 +250,8 @@ func (gs *GameState) NewHandler() http.Handler {
 			gs.serveConsoleUI(w, r)
 		case strings.HasPrefix(p, "/console/api/"):
 			gs.handleConsoleAPI(w, r)
+		case strings.HasPrefix(p, "/offline/"):
+			gs.handleOfflineInGameAPI(w, r)
 		case strings.HasPrefix(p, "/v1/") || strings.Contains(p, "/v1/"):
 			gs.handleV1(w, r)
 		case strings.HasPrefix(p, "/assets/"):
@@ -335,7 +324,16 @@ func (gs *GameState) saveUserDataLocked() error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(gs.SaveDir, "save_state.json"), b)
+	target := gs.activeSlotSavePathLocked()
+	_ = os.MkdirAll(filepath.Dir(target), 0o755)
+	if err := writeAtomic(target, b); err != nil {
+		return err
+	}
+	if gs.Slots != nil {
+		gs.refreshActiveSlotSummaryLocked()
+		_ = gs.saveSlotsIndexLocked()
+	}
+	return nil
 }
 
 func (gs *GameState) saveGachaHistLocked() error {
@@ -343,7 +341,9 @@ func (gs *GameState) saveGachaHistLocked() error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(gs.SaveDir, "gacha_history.json"), b)
+	target := gs.activeSlotGachaPathLocked()
+	_ = os.MkdirAll(filepath.Dir(target), 0o755)
+	return writeAtomic(target, b)
 }
 
 func (gs *GameState) writeHookIniLocked() {

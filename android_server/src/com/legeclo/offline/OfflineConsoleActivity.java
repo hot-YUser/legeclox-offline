@@ -15,7 +15,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -50,6 +52,7 @@ public final class OfflineConsoleActivity extends Activity {
     private boolean lastStoragePerm = false;
     private int currentTab = 0;
     private boolean pollingPacks = false;
+    private String pendingImportSlotId = "";
 
     private FrameLayout contentHost;
     private LinearLayout navBar;
@@ -96,7 +99,7 @@ public final class OfflineConsoleActivity extends Activity {
         port = OfflineConfig.resolvePort(this);
         ui = new M3Ui(this);
         lastStoragePerm = OfflineConfig.hasStorageAccess();
-        OfflineBootstrap.startCoreService(this, false);
+        OfflineBootstrap.bindCoreService(this, false);
 
         Window win = getWindow();
         if (win != null) {
@@ -117,8 +120,8 @@ public final class OfflineConsoleActivity extends Activity {
         boolean curPerm = OfflineConfig.hasStorageAccess();
         boolean permChanged = (curPerm != lastStoragePerm);
         lastStoragePerm = curPerm;
-        OfflineBootstrap.startCoreService(this, permChanged);
-        refreshFromCore(permChanged);
+        OfflineBootstrap.bindCoreService(this, permChanged);
+        refreshFromCore(true);
     }
 
     @Override
@@ -157,7 +160,7 @@ public final class OfflineConsoleActivity extends Activity {
     private void refreshFromCore(final boolean waitCore) {
         bg.execute(() -> {
             if (waitCore) {
-                CoreApiClient.waitReady(port, 5000);
+                OfflineBootstrap.ensureCoreReady(this, 3000);
             }
             try {
                 JSONObject st = CoreApiClient.getJson(port, "/console/api/status");
@@ -451,26 +454,52 @@ public final class OfflineConsoleActivity extends Activity {
         langCard.addView(langRow);
         body.addView(langCard);
 
-        String curMode = cfgJson.optString("save_mode", "full_max");
-        LinearLayout modeCard = ui.card(this);
-        modeCard.addView(ui.sectionTitle(this, t("section_mode", "存檔模式")));
-        LinearLayout modeRow = new LinearLayout(this);
-        modeRow.setOrientation(LinearLayout.HORIZONTAL);
-        String[][] modes = new String[][] {
-                {"full_max", t("mode_full_max", "全解鎖")},
-                {"fresh", t("mode_fresh", "從零開荒")}
-        };
-        for (String[] pair : modes) {
-            TextView c = ui.chip(this, pair[1], pair[0].equals(curMode));
-            c.setOnClickListener(v -> {
-                if (!pair[0].equals(curMode)) {
-                    confirmResetMode(pair[0], pair[1]);
-                }
-            });
-            modeRow.addView(c);
+        LinearLayout slotCard = ui.card(this);
+        slotCard.addView(ui.sectionTitle(this, t("section_slots", "多格存檔")));
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout slotRow = new LinearLayout(this);
+        slotRow.setOrientation(LinearLayout.HORIZONTAL);
+        JSONArray slots = statusJson.optJSONArray("slots");
+        if (slots != null) {
+            for (int i = 0; i < slots.length(); i++) {
+                JSONObject sm = slots.optJSONObject(i);
+                if (sm == null) continue;
+                final String sid = sm.optString("id");
+                final boolean isAct = sm.optBoolean("active", false);
+                String modeShort = "fresh".equals(sm.optString("mode"))
+                        ? t("mode_fresh", "從零開荒") : t("mode_full_max", "全解鎖");
+                TextView c = buildWrapChip(sm.optString("name", sid) + " · " + modeShort, isAct);
+                c.setOnClickListener(v -> {
+                    if (!isAct) selectSlot(sid);
+                });
+                slotRow.addView(c);
+            }
         }
-        modeCard.addView(modeRow);
-        body.addView(modeCard);
+        TextView addChip = buildWrapChip("+", false);
+        addChip.setOnClickListener(v -> showCreateSlotDialog());
+        slotRow.addView(addChip);
+        hsv.addView(slotRow);
+        slotCard.addView(hsv);
+        body.addView(slotCard);
+    }
+
+    private TextView buildWrapChip(String label, boolean selected) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tv.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        tv.setTextColor(selected ? ui.onPrimaryContainer : ui.onSurfaceVariant);
+        tv.setBackground(selected
+                ? ui.roundedBg(ui.primaryContainer, 16)
+                : ui.outlinedBg(android.graphics.Color.TRANSPARENT, ui.outlineVariant, 16));
+        tv.setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = ui.dp(8);
+        tv.setLayoutParams(lp);
+        return tv;
     }
 
     private LinearLayout buildProgressCard(JSONObject pk) {
@@ -562,14 +591,40 @@ public final class OfflineConsoleActivity extends Activity {
         swCard.addView(ui.sectionTitle(this, t("section_toggles", "離線功能")));
         addToggle(swCard, t("toggle_hide_red_dots", "隱藏紅點提示"), "hide_red_dots", true);
         swCard.addView(ui.divider(this));
-        addToggle(swCard, t("toggle_all_gachas", "顯示全部卡池 (993池)"), "show_all_gachas", true);
+        addToggle(swCard, t("toggle_all_gachas", "顯示全部卡池"), "show_all_gachas", true);
         swCard.addView(ui.divider(this));
         addToggle(swCard, t("toggle_unlimited_stamina", "無限體力"), "unlimited_stamina", true);
         swCard.addView(ui.divider(this));
         addToggle(swCard, t("toggle_console_shortcut", "浮動控制台捷徑 (≡)"), "show_console_shortcut", false);
         swCard.addView(ui.divider(this));
-        addToggle(swCard, "按需自動下載語音／影片", "auto_download", true);
+        addToggle(swCard, t("toggle_auto_download", "按需自動下載語音／影片"), "auto_download", true);
         body.addView(swCard);
+
+        LinearLayout netCard = ui.card(this);
+        netCard.addView(ui.sectionTitle(this, t("section_network", "私服連線")));
+        String curSocialUrl = cfgJson.optString("social_server_url", "").trim();
+        LinearLayout netRow = new LinearLayout(this);
+        netRow.setOrientation(LinearLayout.HORIZONTAL);
+        netRow.setGravity(Gravity.CENTER_VERTICAL);
+        netRow.setPadding(0, ui.dp(4), 0, ui.dp(4));
+
+        LinearLayout netCol = new LinearLayout(this);
+        netCol.setOrientation(LinearLayout.VERTICAL);
+        netCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView netLbl = new TextView(this);
+        netLbl.setText(t("label_private_server", "社群伺服器位址"));
+        netLbl.setTextColor(ui.onSurface);
+        netLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        TextView netVal = new TextView(this);
+        netVal.setText(curSocialUrl.isEmpty() ? t("hint_private_server_empty", "留空即為純離線") : curSocialUrl);
+        netVal.setTextColor(curSocialUrl.isEmpty() ? ui.onSurfaceVariant : ui.primary);
+        netVal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        netCol.addView(netLbl);
+        netCol.addView(netVal);
+        netRow.addView(netCol);
+        netRow.setOnClickListener(v -> showPrivateServerDialog(curSocialUrl));
+        netCard.addView(netRow);
+        body.addView(netCard);
 
         String curClang = cfgJson.optString("console_lang", OfflineConfig.detectSystemConsoleLang());
         LinearLayout clCard = ui.card(this);
@@ -605,48 +660,122 @@ public final class OfflineConsoleActivity extends Activity {
     }
 
     private void buildSaveTab(LinearLayout body) {
-        LinearLayout card = ui.card(this);
-        card.addView(ui.sectionTitle(this, t("section_save_actions", "存檔管理")));
+        Button newBtn = ui.filledButton(this, t("btn_new_slot", "+ 新增存檔"));
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        nlp.bottomMargin = ui.dp(12);
+        newBtn.setLayoutParams(nlp);
+        newBtn.setOnClickListener(v -> showCreateSlotDialog());
+        body.addView(newBtn);
+
+        JSONArray slots = statusJson.optJSONArray("slots");
+        int slotCount = slots != null ? slots.length() : 0;
+        if (slots != null) {
+            for (int i = 0; i < slotCount; i++) {
+                JSONObject sm = slots.optJSONObject(i);
+                if (sm == null) continue;
+                final String sid = sm.optString("id");
+                final String sname = sm.optString("name", sid);
+                final String smode = sm.optString("mode", "full_max");
+                final boolean isAct = sm.optBoolean("active", false);
+                final String pname = sm.optString("player_name", "隊長");
+                final int rank = sm.optInt("rank", 1);
+                final int chars = sm.optInt("main_chars", 0) + sm.optInt("supp_chars", 0);
+
+                LinearLayout card = ui.card(this);
+                if (isAct) {
+                    card.setBackground(ui.outlinedBg(ui.surfaceContainer, ui.primary, 20));
+                }
+
+                LinearLayout hdr = new LinearLayout(this);
+                hdr.setOrientation(LinearLayout.HORIZONTAL);
+                hdr.setGravity(Gravity.CENTER_VERTICAL);
+
+                TextView nameTv = new TextView(this);
+                nameTv.setText(sname);
+                nameTv.setTextColor(ui.onSurface);
+                nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+                nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+                nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                hdr.addView(nameTv);
+
+                String modeText = "fresh".equals(smode)
+                        ? t("mode_fresh", "從零開荒") : t("mode_full_max", "全解鎖");
+                TextView modeBadge = new TextView(this);
+                modeBadge.setText(modeText);
+                modeBadge.setTextColor(isAct ? ui.onPrimaryContainer : ui.onSurfaceVariant);
+                modeBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                modeBadge.setTypeface(Typeface.DEFAULT_BOLD);
+                modeBadge.setBackground(ui.roundedBg(isAct ? ui.primaryContainer : ui.surfaceContainerHigh, 10));
+                modeBadge.setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3));
+                hdr.addView(modeBadge);
+
+                if (isAct) {
+                    TextView actBadge = new TextView(this);
+                    actBadge.setText(t("slot_active", "使用中"));
+                    actBadge.setTextColor(ui.onPrimary);
+                    actBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                    actBadge.setTypeface(Typeface.DEFAULT_BOLD);
+                    actBadge.setBackground(ui.roundedBg(ui.primary, 10));
+                    actBadge.setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3));
+                    LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                    alp.leftMargin = ui.dp(6);
+                    actBadge.setLayoutParams(alp);
+                    hdr.addView(actBadge);
+                }
+                card.addView(hdr);
+
+                TextView metaTv = new TextView(this);
+                metaTv.setText(pname + " · Rank " + rank + " · " + chars + " " + t("label_characters", "持有角色"));
+                metaTv.setTextColor(ui.onSurfaceVariant);
+                metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                metaTv.setPadding(0, ui.dp(4), 0, ui.dp(10));
+                card.addView(metaTv);
+
+                LinearLayout actions = new LinearLayout(this);
+                actions.setOrientation(LinearLayout.HORIZONTAL);
+                if (!isAct) {
+                    Button useBtn = ui.tonalButton(this, t("btn_apply", "套用"));
+                    LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    ulp.rightMargin = ui.dp(8);
+                    useBtn.setLayoutParams(ulp);
+                    useBtn.setOnClickListener(v -> selectSlot(sid));
+                    actions.addView(useBtn);
+                } else {
+                    Button expBtn = ui.tonalButton(this, t("btn_export_save", "匯出"));
+                    LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    elp.rightMargin = ui.dp(6);
+                    expBtn.setLayoutParams(elp);
+                    expBtn.setOnClickListener(v -> exportSlot(sid));
+                    actions.addView(expBtn);
+
+                    Button impBtn = ui.outlinedButton(this, t("btn_import_save", "匯入"), ui.primary);
+                    LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    ilp.rightMargin = ui.dp(6);
+                    impBtn.setLayoutParams(ilp);
+                    impBtn.setOnClickListener(v -> pickOrImportSlot(sid));
+                    actions.addView(impBtn);
+                }
+
+                final boolean canDelete = slotCount > 1;
+                Button moreBtn = ui.outlinedButton(this, "⋯", ui.onSurfaceVariant);
+                moreBtn.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(48), LinearLayout.LayoutParams.WRAP_CONTENT));
+                moreBtn.setOnClickListener(v -> showSlotActionsDialog(sid, sname, canDelete));
+                actions.addView(moreBtn);
+                card.addView(actions);
+
+                body.addView(card);
+            }
+        }
 
         TextView pathTv = new TextView(this);
         pathTv.setText(statusJson.optString("save_dir", OfflineConfig.resolveSaveDir(this).getAbsolutePath()));
         pathTv.setTextColor(ui.onSurfaceVariant);
-        pathTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        card.addView(pathTv);
-
-        Button expBtn = ui.tonalButton(this, t("btn_export_save", "匯出存檔"));
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp1.topMargin = ui.dp(12);
-        expBtn.setLayoutParams(lp1);
-        expBtn.setOnClickListener(v -> exportSave());
-        card.addView(expBtn);
-
-        Button impBtn = ui.outlinedButton(this, t("btn_import_save", "匯入存檔 (.json)"), ui.primary);
-        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp2.topMargin = ui.dp(8);
-        impBtn.setLayoutParams(lp2);
-        impBtn.setOnClickListener(v -> pickOrImportSave());
-        card.addView(impBtn);
-
-        Button rstFull = ui.outlinedButton(this, t("btn_reset_full", "重置為全解鎖"), ui.error);
-        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp3.topMargin = ui.dp(14);
-        rstFull.setLayoutParams(lp3);
-        rstFull.setOnClickListener(v -> confirmResetMode("full_max", t("mode_full_max", "全解鎖")));
-        card.addView(rstFull);
-
-        Button rstFresh = ui.outlinedButton(this, t("btn_reset_fresh", "重置為從零開荒"), ui.error);
-        LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp4.topMargin = ui.dp(8);
-        rstFresh.setLayoutParams(lp4);
-        rstFresh.setOnClickListener(v -> confirmResetMode("fresh", t("mode_fresh", "從零開荒")));
-        card.addView(rstFresh);
-
-        body.addView(card);
+        pathTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        pathTv.setTypeface(Typeface.MONOSPACE);
+        pathTv.setPadding(ui.dp(4), ui.dp(4), ui.dp(4), ui.dp(8));
+        body.addView(pathTv);
     }
 
     private void buildAssetsTab(LinearLayout body) {
@@ -788,15 +917,215 @@ public final class OfflineConsoleActivity extends Activity {
         return String.format(Locale.US, "%.0f KB", n / 1e3);
     }
 
-    private void confirmResetMode(String mode, String label) {
+    private void relaunchConsoleIfUnityArmed() {
+        if (!NativeHook.isArmed()) return;
+        Intent relaunch = new Intent(this, OfflineConsoleActivity.class);
+        relaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        startActivity(relaunch);
+        finishAffinity();
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    private void showPrivateServerDialog(String currentUrl) {
+        EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setHint("https://...");
+        et.setText(currentUrl);
+        int pad = ui.dp(20);
+        FrameLayout box = new FrameLayout(this);
+        box.setPadding(pad, ui.dp(8), pad, 0);
+        box.addView(et);
+        new AlertDialog.Builder(this)
+                .setTitle(t("label_private_server", "社群伺服器位址"))
+                .setView(box)
+                .setPositiveButton("OK", (d, w) -> {
+                    try {
+                        JSONObject nc = new JSONObject(cfgJson.toString());
+                        nc.put("social_server_url", et.getText().toString().trim());
+                        postConfig(nc, false);
+                    } catch (Exception ignored) {
+                    }
+                })
+                .setNegativeButton(t("btn_cancel", "取消"), null)
+                .show();
+    }
+
+    private void showCreateSlotDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(4));
+
+        EditText nameEt = new EditText(this);
+        nameEt.setSingleLine(true);
+        nameEt.setHint(t("slot_name_hint", "存檔名稱"));
+        box.addView(nameEt);
+
+        final String[] chosenMode = new String[] {"full_max"};
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mlp.topMargin = ui.dp(12);
+        modeRow.setLayoutParams(mlp);
+
+        TextView cFull = ui.chip(this, t("mode_full_max", "全解鎖"), true);
+        TextView cFresh = ui.chip(this, t("mode_fresh", "從零開荒"), false);
+        cFull.setOnClickListener(v -> {
+            chosenMode[0] = "full_max";
+            cFull.setBackground(ui.roundedBg(ui.primaryContainer, 16));
+            cFull.setTextColor(ui.onPrimaryContainer);
+            cFresh.setBackground(ui.outlinedBg(android.graphics.Color.TRANSPARENT, ui.outlineVariant, 16));
+            cFresh.setTextColor(ui.onSurfaceVariant);
+        });
+        cFresh.setOnClickListener(v -> {
+            chosenMode[0] = "fresh";
+            cFresh.setBackground(ui.roundedBg(ui.primaryContainer, 16));
+            cFresh.setTextColor(ui.onPrimaryContainer);
+            cFull.setBackground(ui.outlinedBg(android.graphics.Color.TRANSPARENT, ui.outlineVariant, 16));
+            cFull.setTextColor(ui.onSurfaceVariant);
+        });
+        modeRow.addView(cFull);
+        modeRow.addView(cFresh);
+        box.addView(modeRow);
+
+        new AlertDialog.Builder(this)
+                .setTitle(t("btn_new_slot", "+ 新增存檔"))
+                .setView(box)
+                .setPositiveButton("OK", (d, w) -> createSlot(nameEt.getText().toString().trim(), chosenMode[0]))
+                .setNegativeButton(t("btn_cancel", "取消"), null)
+                .show();
+    }
+
+    private void createSlot(String name, String mode) {
+        bg.execute(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("name", name);
+                req.put("mode", mode);
+                req.put("switch", true);
+                CoreApiClient.postJson(port, "/console/api/slots/create", req.toString());
+                mainHandler.post(() -> {
+                    Toast.makeText(this, t("msg_slot_created", "已建立存檔"), Toast.LENGTH_SHORT).show();
+                    if (NativeHook.isArmed()) {
+                        relaunchConsoleIfUnityArmed();
+                        return;
+                    }
+                    refreshFromCore(false);
+                });
+            } catch (Throwable e) {
+                mainHandler.post(() -> Toast.makeText(this, "Create failed", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private void selectSlot(String slotId) {
+        bg.execute(() -> {
+            try {
+                JSONObject req = new JSONObject();
+                req.put("slot_id", slotId);
+                CoreApiClient.postJson(port, "/console/api/slots/select", req.toString());
+                mainHandler.post(() -> {
+                    Toast.makeText(this, t("msg_slot_switched", "已切換存檔"), Toast.LENGTH_SHORT).show();
+                    if (NativeHook.isArmed()) {
+                        relaunchConsoleIfUnityArmed();
+                        return;
+                    }
+                    refreshFromCore(false);
+                });
+            } catch (Throwable e) {
+                mainHandler.post(() -> Toast.makeText(this, "Switch failed", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private void showSlotActionsDialog(String slotId, String curName, boolean canDelete) {
+        java.util.ArrayList<String> items = new java.util.ArrayList<>();
+        items.add(t("btn_rename", "改名"));
+        items.add(t("btn_export_save", "匯出存檔"));
+        items.add(t("btn_import_save", "匯入存檔"));
+        items.add(t("btn_reset_full", "重置為全解鎖"));
+        items.add(t("btn_reset_fresh", "重置為從零開荒"));
+        if (canDelete) {
+            items.add(t("btn_delete", "刪除"));
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(curName)
+                .setItems(items.toArray(new String[0]), (d, which) -> {
+                    if (which == 0) showRenameSlotDialog(slotId, curName);
+                    else if (which == 1) exportSlot(slotId);
+                    else if (which == 2) pickOrImportSlot(slotId);
+                    else if (which == 3) confirmResetSlot(slotId, "full_max", t("mode_full_max", "全解鎖"));
+                    else if (which == 4) confirmResetSlot(slotId, "fresh", t("mode_fresh", "從零開荒"));
+                    else if (which == 5 && canDelete) confirmDeleteSlot(slotId, curName);
+                })
+                .show();
+    }
+
+    private void showRenameSlotDialog(String slotId, String curName) {
+        EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setText(curName);
+        FrameLayout box = new FrameLayout(this);
+        box.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), 0);
+        box.addView(et);
+        new AlertDialog.Builder(this)
+                .setTitle(t("btn_rename", "改名"))
+                .setView(box)
+                .setPositiveButton("OK", (d, w) -> {
+                    String nn = et.getText().toString().trim();
+                    if (nn.isEmpty()) return;
+                    bg.execute(() -> {
+                        try {
+                            JSONObject req = new JSONObject();
+                            req.put("slot_id", slotId);
+                            req.put("name", nn);
+                            CoreApiClient.postJson(port, "/console/api/slots/rename", req.toString());
+                            mainHandler.post(() -> refreshFromCore(false));
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                })
+                .setNegativeButton(t("btn_cancel", "取消"), null)
+                .show();
+    }
+
+    private void confirmDeleteSlot(String slotId, String curName) {
+        new AlertDialog.Builder(this)
+                .setTitle(curName)
+                .setMessage(t("confirm_delete_slot", "確定刪除此存檔？"))
+                .setPositiveButton(t("btn_delete", "刪除"), (d, w) -> bg.execute(() -> {
+                    try {
+                        JSONObject req = new JSONObject();
+                        req.put("slot_id", slotId);
+                        CoreApiClient.postJson(port, "/console/api/slots/delete", req.toString());
+                        mainHandler.post(() -> {
+                            Toast.makeText(this, t("msg_slot_deleted", "已刪除存檔"), Toast.LENGTH_SHORT).show();
+                            refreshFromCore(false);
+                        });
+                    } catch (Throwable e) {
+                        mainHandler.post(() -> Toast.makeText(this, "Delete failed", Toast.LENGTH_SHORT).show());
+                    }
+                }))
+                .setNegativeButton(t("btn_cancel", "取消"), null)
+                .show();
+    }
+
+    private void confirmResetSlot(String slotId, String mode, String label) {
         new AlertDialog.Builder(this)
                 .setTitle(label)
                 .setMessage(t("confirm_reset", "切換存檔模式將覆寫目前離線存檔，確定繼續？"))
                 .setPositiveButton("OK", (d, w) -> bg.execute(() -> {
                     try {
-                        CoreApiClient.postJson(port, "/console/api/save/reset", "{\"mode\":\"" + mode + "\"}");
+                        JSONObject req = new JSONObject();
+                        req.put("slot_id", slotId);
+                        req.put("mode", mode);
+                        CoreApiClient.postJson(port, "/console/api/slots/reset", req.toString());
                         mainHandler.post(() -> {
                             Toast.makeText(this, label, Toast.LENGTH_SHORT).show();
+                            if (NativeHook.isArmed() && slotId.equals(statusJson.optString("active_slot_id"))) {
+                                relaunchConsoleIfUnityArmed();
+                                return;
+                            }
                             refreshFromCore(false);
                         });
                     } catch (Throwable e) {
@@ -807,12 +1136,12 @@ public final class OfflineConsoleActivity extends Activity {
                 .show();
     }
 
-    private void exportSave() {
+    private void exportSlot(String slotId) {
         bg.execute(() -> {
             try {
-                byte[] data = CoreApiClient.getBytes(port, "/console/api/save/export", 15000);
+                byte[] data = CoreApiClient.getBytes(port, "/console/api/slots/export?slot_id=" + URLEncoder.encode(slotId, "UTF-8"), 15000);
                 String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-                File out = new File(OfflineConfig.resolveSaveDir(this), "export_" + ts + ".json");
+                File out = new File(OfflineConfig.resolveSaveDir(this), "export_" + slotId + "_" + ts + ".json");
                 OfflineConfig.writeAtomic(out, data);
                 mainHandler.post(() -> Toast.makeText(this, out.getName(), Toast.LENGTH_SHORT).show());
             } catch (Throwable e) {
@@ -821,7 +1150,8 @@ public final class OfflineConsoleActivity extends Activity {
         });
     }
 
-    private void pickOrImportSave() {
+    private void pickOrImportSlot(String slotId) {
+        pendingImportSlotId = slotId != null ? slotId : "";
         try {
             Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             it.addCategory(Intent.CATEGORY_OPENABLE);
@@ -834,6 +1164,7 @@ public final class OfflineConsoleActivity extends Activity {
     }
 
     private void importSaveFromUri(Uri uri) {
+        final String sid = pendingImportSlotId;
         bg.execute(() -> {
             try {
                 InputStream is = getContentResolver().openInputStream(uri);
@@ -846,7 +1177,9 @@ public final class OfflineConsoleActivity extends Activity {
                 } finally {
                     is.close();
                 }
-                CoreApiClient.postBytes(port, "/console/api/save/import", bos.toByteArray());
+                String path = sid.isEmpty() ? "/console/api/save/import"
+                        : "/console/api/slots/import?slot_id=" + URLEncoder.encode(sid, "UTF-8");
+                CoreApiClient.postBytes(port, path, bos.toByteArray());
                 mainHandler.post(() -> {
                     Toast.makeText(this, t("msg_import_ok", "已匯入"), Toast.LENGTH_SHORT).show();
                     refreshFromCore(false);
@@ -858,6 +1191,7 @@ public final class OfflineConsoleActivity extends Activity {
     }
 
     private void importFallbackFile() {
+        final String sid = pendingImportSlotId;
         bg.execute(() -> {
             try {
                 File f = new File(OfflineConfig.resolveSaveDir(this), "import.json");
@@ -865,7 +1199,9 @@ public final class OfflineConsoleActivity extends Activity {
                     mainHandler.post(() -> Toast.makeText(this, "import.json not found", Toast.LENGTH_SHORT).show());
                     return;
                 }
-                CoreApiClient.postBytes(port, "/console/api/save/import", OfflineConfig.readBytes(f));
+                String path = sid.isEmpty() ? "/console/api/save/import"
+                        : "/console/api/slots/import?slot_id=" + URLEncoder.encode(sid, "UTF-8");
+                CoreApiClient.postBytes(port, path, OfflineConfig.readBytes(f));
                 mainHandler.post(() -> {
                     Toast.makeText(this, t("msg_import_ok", "已匯入"), Toast.LENGTH_SHORT).show();
                     refreshFromCore(false);

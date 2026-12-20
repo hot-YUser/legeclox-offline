@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
@@ -14,10 +15,14 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/console/api/slots") {
+		gs.handleSlotsConsoleAPI(w, r)
+		return
+	}
 
 	switch r.URL.Path {
 	case "/console/api/status":
-		gs.mu.RLock()
+		gs.mu.Lock()
 		res := gs.resultMapLocked()
 		mainCnt, suppCnt, storyCnt := 0, 0, 0
 		if cl, ok := res["CharacterList"].(map[string]any); ok {
@@ -31,24 +36,31 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		if a, ok := res["UserCharacterStoryList"].([]any); ok {
 			storyCnt = len(a)
 		}
-		out := map[string]any{
-			"platform":    gs.Platform,
-			"port":        gs.Port,
-			"config":      gs.Cfg,
-			"main_chars":  mainCnt,
-			"supp_chars":  suppCnt,
-			"stories":     storyCnt,
-			"save_dir":    gs.SaveDir,
-			"base_dir":    gs.BaseDir,
-			"assets_root": gs.AssetsRoot,
-			"archive_dir": gs.ArchiveDir,
-			"game_exe":    gs.GameExe,
-			"assets_base": gs.IsBaseAssetsReady(),
-			"overlay_tw":  gs.hasOverlayDir("zh-TW"),
-			"overlay_en":  gs.hasOverlayDir("en"),
-			"logs":        gs.LogBuf,
+		activeSlotID := ""
+		if gs.Slots != nil {
+			activeSlotID = gs.Slots.ActiveSlotID
 		}
-		gs.mu.RUnlock()
+		slotsList := gs.listSlotsLocked()
+		out := map[string]any{
+			"platform":       gs.Platform,
+			"port":           gs.Port,
+			"config":         gs.Cfg,
+			"main_chars":     mainCnt,
+			"supp_chars":     suppCnt,
+			"stories":        storyCnt,
+			"save_dir":       gs.SaveDir,
+			"active_slot_id": activeSlotID,
+			"slots":          slotsList,
+			"base_dir":       gs.BaseDir,
+			"assets_root":    gs.AssetsRoot,
+			"archive_dir":    gs.ArchiveDir,
+			"game_exe":       gs.GameExe,
+			"assets_base":    gs.IsBaseAssetsReady(),
+			"overlay_tw":     gs.hasOverlayDir("zh-TW"),
+			"overlay_en":     gs.hasOverlayDir("en"),
+			"logs":           gs.LogBuf,
+		}
+		gs.mu.Unlock()
 		if gs.Packs != nil {
 			out["packs"] = gs.Packs.Status()
 		}
@@ -94,6 +106,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			nc.ConsoleLang = "zh-TW"
 		}
 		gs.Cfg = nc
+		gs.syncDefaultPlayerNameLocked()
 		_ = gs.saveConfigLocked()
 		gs.writeHookIniLocked()
 		gs.mu.Unlock()
@@ -115,9 +128,16 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		gs.Cfg.SaveMode = mode
 		gs.Cfg.UnlimitedStamina = (mode != "fresh")
+		if gs.Slots != nil {
+			if sm := gs.findSlotMetaLocked(gs.Slots.ActiveSlotID); sm != nil {
+				sm.Mode = mode
+			}
+		}
 		_ = gs.saveConfigLocked()
 		gs.writeHookIniLocked()
 		err := gs.loadSeedLocked(mode)
+		gs.GachaHist = []any{}
+		_ = gs.saveGachaHistLocked()
 		gs.mu.Unlock()
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})

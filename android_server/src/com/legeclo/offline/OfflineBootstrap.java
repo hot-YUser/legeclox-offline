@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.Parcel;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -34,33 +35,111 @@ public final class OfflineBootstrap {
     private static volatile WeakReference<Activity> sUnityActivity = new WeakReference<>(null);
     private static volatile Context sAppContext = null;
     private static volatile boolean sCoreBound = false;
+    private static volatile IBinder sCoreBinder = null;
+    private static volatile boolean sPendingForceRestart = false;
 
     private static final ServiceConnection sCoreConn = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder service) {
             sCoreBound = true;
+            sCoreBinder = service;
             Log.i(TAG, "Bound to OfflineCoreService (:core foreground priority active)");
+            if (sPendingForceRestart) {
+                sPendingForceRestart = false;
+                IO_EXEC.execute(() -> transactEnsureStarted(true));
+            }
         }
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
             sCoreBound = false;
+            sCoreBinder = null;
             Log.w(TAG, "OfflineCoreService disconnected; will rebind on resume");
+        }
+
+        @Override
+        public void onBindingDied(ComponentName name) {
+            sCoreBound = false;
+            sCoreBinder = null;
+            Log.w(TAG, "OfflineCoreService binding died; will rebind");
+        }
+
+        @Override
+        public void onNullBinding(ComponentName name) {
+            sCoreBound = false;
+            sCoreBinder = null;
+            Log.w(TAG, "OfflineCoreService null binding");
         }
     };
 
+    private static boolean transactEnsureStarted(boolean forceRestart) {
+        IBinder b = sCoreBinder;
+        if (b == null || !b.pingBinder()) {
+            return false;
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInt(forceRestart ? 1 : 0);
+            b.transact(OfflineCoreService.TRANSACT_ENSURE_STARTED, data, reply, 0);
+            reply.readException();
+            return reply.readInt() != 0;
+        } catch (Throwable t) {
+            Log.w(TAG, "transactEnsureStarted failed: " + t.getMessage());
+            return false;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
     public static void bindCoreService(Context ctx) {
+        bindCoreService(ctx, false);
+    }
+
+    public static void bindCoreService(Context ctx, boolean forceRestart) {
         if (ctx == null) return;
         Context app = ctx.getApplicationContext();
         sAppContext = app;
-        if (sCoreBound) return;
+        seedRootManifest(app, OfflineConfig.resolveSharedRoot(app));
+
+        IBinder b = sCoreBinder;
+        if (sCoreBound && b != null && b.pingBinder()) {
+            if (forceRestart) {
+                IO_EXEC.execute(() -> transactEnsureStarted(true));
+            }
+            return;
+        }
+        if (sCoreBound) {
+            try {
+                app.unbindService(sCoreConn);
+            } catch (Throwable ignored) {
+            }
+            sCoreBound = false;
+            sCoreBinder = null;
+        }
+        if (forceRestart) {
+            sPendingForceRestart = true;
+        }
         try {
             Intent it = new Intent(app, OfflineCoreService.class);
             boolean ok = app.bindService(it, sCoreConn, Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT);
-            Log.i(TAG, "bindCoreService(BIND_IMPORTANT) ok=" + ok);
+            Log.i(TAG, "bindCoreService(BIND_IMPORTANT) ok=" + ok + " forceRestart=" + forceRestart);
         } catch (Throwable t) {
             Log.e(TAG, "Failed to bind OfflineCoreService", t);
         }
+    }
+
+    public static boolean ensureCoreReady(Context ctx, int timeoutMs) {
+        if (ctx == null) return false;
+        Context app = ctx.getApplicationContext();
+        int port = OfflineConfig.resolvePort(app);
+        if (CoreApiClient.waitReady(port, 300)) {
+            return true;
+        }
+        bindCoreService(app, false);
+        transactEnsureStarted(false);
+        return CoreApiClient.waitReady(port, Math.max(500, timeoutMs));
     }
 
     public static void onUnityActivityResume(Context ctx) {
@@ -70,8 +149,23 @@ public final class OfflineBootstrap {
             }
             Context app = ctx.getApplicationContext();
             sAppContext = app;
-            startCoreService(app, false);
-            bindCoreService(app);
+            bindCoreService(app, false);
+            int port = OfflineConfig.resolvePort(app);
+            Future<Boolean> fut = IO_EXEC.submit(() -> {
+                if (CoreApiClient.waitReady(port, 500)) {
+                    return true;
+                }
+                transactEnsureStarted(false);
+                return CoreApiClient.waitReady(port, 2800);
+            });
+            try {
+                boolean ready = fut.get(3600, TimeUnit.MILLISECONDS);
+                if (!ready) {
+                    Log.w(TAG, "onUnityActivityResume: :core port " + port + " not ready within timeout");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "onUnityActivityResume waitReady interrupted: " + t.getMessage());
+            }
         } catch (Throwable t) {
             Log.e(TAG, "onUnityActivityResume failed", t);
         }
@@ -100,27 +194,20 @@ public final class OfflineBootstrap {
     }
 
     public static void startCoreService(Context ctx, boolean forceRestart) {
-        Context app = ctx.getApplicationContext();
-        File sharedRoot = OfflineConfig.resolveSharedRoot(app);
-        seedRootManifest(app, sharedRoot);
-        try {
-            Intent it = new Intent(app, OfflineCoreService.class);
-            if (forceRestart) {
-                it.putExtra(OfflineCoreService.EXTRA_RESTART, true);
-            }
-            app.startService(it);
-        } catch (Throwable t) {
-            Log.e(TAG, "Failed to start OfflineCoreService", t);
-        }
+        // Pure bound service (BIND_AUTO_CREATE | BIND_IMPORTANT) prevents Android 14/15 idle-kill.
+        bindCoreService(ctx, forceRestart);
     }
 
     public static JSONObject ensureStartedAndFetchConfig(Context ctx) {
         Context app = ctx.getApplicationContext();
         int port = OfflineConfig.resolvePort(app);
-        startCoreService(app, false);
+        bindCoreService(app, false);
         Future<JSONObject> fut = IO_EXEC.submit(() -> {
             if (!CoreApiClient.waitReady(port, 5000)) {
-                return null;
+                transactEnsureStarted(false);
+                if (!CoreApiClient.waitReady(port, 2000)) {
+                    return null;
+                }
             }
             try {
                 JSONObject st = CoreApiClient.getJson(port, "/console/api/status");

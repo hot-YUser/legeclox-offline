@@ -353,6 +353,15 @@ def load_official_jp_news_descriptions(char_names_jp):
     return desc_by_ggid
 
 
+def parse_semver_tuple(v: str):
+    """Parse '1.7.0' or '4.24.0' into a comparable (major, minor, patch) tuple; raise on invalid."""
+    s = (v or "").strip()
+    m = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?", s)
+    if not m:
+        raise ValueError(f"Unparseable Master CSV Version: {v!r}")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
 def build_master_load_for_lang(
     src_path,
     lang,
@@ -362,9 +371,12 @@ def build_master_load_for_lang(
     jp_news_descs,
     gacha_pools,
     ratios_bundle,
+    valid_item_ids=None,
+    fileinfo_paths=None,
 ):
     data = json.load(open(src_path, "r", encoding="utf-8"))
     mg = data["result"]["master_gacha"]
+    playable_set = set(all_main_ids) | set(all_supp_ids)
 
     # 0. Filter out 11 abnormal assetless gacha pools (missing artwork across all regions)
     mg["gacha_group"] = [
@@ -373,6 +385,7 @@ def build_master_load_for_lang(
     ]
 
     # 1. Extend all gacha schedule dates to 9999/12/30 (preserving / vs -) and remove buy limits
+    backfilled_blank = 0
     for gg in mg.get("gacha_group", []):
         for k in list(gg.keys()):
             kl = k.lower()
@@ -383,6 +396,25 @@ def build_master_load_for_lang(
                     gg[k] = FOREVER_UNIX
         if "is_end" in gg:
             gg["is_end"] = False
+        # Permanently eliminate blank gacha pages: if BOTH display image AND display character list are empty,
+        # backfill from this pool's official individual_introduction_id_list (or pickup pool).
+        disp_img = (gg.get("gacha_top_display_image_id") or "").strip()
+        disp_chars = gg.get("gacha_top_display_character_id_list") or []
+        if not disp_img and not disp_chars:
+            cands = []
+            for intro in gg.get("individual_introduction_id_list") or []:
+                mid = (intro.get("master_id") or "").strip()
+                if mid in playable_set and mid not in cands:
+                    cands.append(mid)
+            if not cands:
+                ggid = gg.get("gacha_group_id", "")
+                for mid in (gacha_pools.get(ggid) or {}).get("pickups") or []:
+                    if mid in playable_set and mid not in cands:
+                        cands.append(mid)
+            if cands:
+                gg["gacha_top_display_character_id_list"] = cands[:3]
+                gg["character_face_type_list"] = [3] * len(cands[:3])
+                backfilled_blank += 1
 
     for btn in mg.get("gacha_button_setting", []):
         btn["buy_limit"] = False
@@ -544,7 +576,46 @@ def build_master_load_for_lang(
             })
         synthesized_dp += 1
 
-    print(f"  [master_load/{lang}] groups={len(mg['gacha_group'])}, synthesized_display_parts={synthesized_dp}")
+    # 4. Hard build-time invariant assertions across ALL gacha groups (zero blank pages / missing assets / missing items)
+    active_ggids = set()
+    for gg in mg.get("gacha_group", []):
+        ggid = gg.get("gacha_group_id", "")
+        active_ggids.add(ggid)
+        disp_img = (gg.get("gacha_top_display_image_id") or "").strip()
+        disp_chars = gg.get("gacha_top_display_character_id_list") or []
+        assert disp_img or len(disp_chars) > 0, f"[Gacha Invariant] Blank gacha page detected: {ggid} ({gg.get('name')})"
+        for cid in disp_chars:
+            assert cid in playable_set, f"[Gacha Invariant] Unknown display char {cid} in {ggid}"
+        if fileinfo_paths:
+            bid = (gg.get("banner_resource_id") or "").strip()
+            if bid:
+                bp = f"ui/gacha/banner/{bid.lower()}.png"
+                assert bp in fileinfo_paths, f"[Gacha Invariant] Missing banner asset {bp} for {ggid}"
+            if disp_img:
+                # Some top display images live under ui/gacha/mainvisual/ or ui/gacha/banner/
+                p1 = f"ui/gacha/mainvisual/{disp_img.lower()}.png"
+                p2 = f"ui/gacha/banner/{disp_img.lower()}.png"
+                p3 = f"ui/gacha/top/{disp_img.lower()}.png"
+                assert (p1 in fileinfo_paths or p2 in fileinfo_paths or p3 in fileinfo_paths), \
+                    f"[Gacha Invariant] Missing top display image {disp_img} for {ggid}"
+
+    # Verify every active gacha's button cost items exist in ItemList.csv
+    if valid_item_ids:
+        active_gids = {gs["gacha_id"] for gs in mg.get("gacha_group_setting", []) if gs.get("gacha_group_id") in active_ggids}
+        used_btns = {di["button_setting"] for di in mg.get("gacha_detail_info", []) if di.get("gacha_id") in active_gids}
+        for btn in mg.get("gacha_button_setting", []):
+            if btn.get("button_setting") not in used_btns:
+                continue
+            for cost_key in ("cost_item", "cost_item_format", "substitute_item"):
+                ci = btn.get(cost_key)
+                if isinstance(ci, dict) and ci.get("sheet_type") == 1 and ci.get("master_id"):
+                    mid = ci["master_id"]
+                    assert mid in valid_item_ids, f"[Gacha Invariant] Missing cost item {mid} for button {btn.get('button_setting')}"
+
+    print(
+        f"  [master_load/{lang}] groups={len(mg['gacha_group'])}, "
+        f"backfilled_blank={backfilled_blank}, synthesized_display_parts={synthesized_dp} (invariants PASS)"
+    )
     return data
 
 
@@ -588,9 +659,26 @@ def main():
     bg_event_csv = read_csv_dicts(zf, "BoardGame/BoardGameEventData.csv")
     norm_missions = read_csv_dicts(zf, "Mission/NormalMissionContent.csv")
     beg_missions = read_csv_dicts(zf, "Mission/BeginnerMissionContent.csv")
+    beg_total_rewards = read_csv_dicts(zf, "Mission/BeginnerMissionTotalReward.csv")
+    lim_mission_groups = read_csv_dicts(zf, "Mission/LimitedMission.csv")
     lim_missions = read_csv_dicts(zf, "Mission/LimitedMissionContent.csv")
     rel_contents = read_csv_dicts(zf, "ReleaseContentsSetting/ReleaseContentsSetting.csv")
     char_talents = read_csv_dicts(zf, "Character/CharacterTalentSkill.csv")
+    tut_savepoints_csv = read_csv_dicts(zf, "Tutorial/TutorialSavePoint.csv")
+    eq_list_csv = read_csv_dicts(zf, "Item/EquipmentList.csv")
+    am_list_csv = read_csv_dicts(zf, "Item/AmuletList.csv")
+    guild_ex_sched_csv = read_csv_dicts(zf, "Guild/GuildQuestExSchedule.csv")
+    guild_ex_cl_csv = read_csv_dicts(zf, "Guild/GuildQuestExChallengeLevel.csv")
+    abyss_layers_csv = read_csv_dicts(zf, "AbyssalMaze/AbyssMazeLayer.csv")
+    abyss_bcat_slot_csv = read_csv_dicts(zf, "AbyssalMaze/BattleCategorySlot.csv")
+    abyss_bcat_gset_csv = read_csv_dicts(zf, "AbyssalMaze/BattleCategoryGroupSet.csv")
+    abyss_bcat_grp_csv = read_csv_dicts(zf, "AbyssalMaze/BattleCategoryGroup.csv")
+    abyss_quests_csv = read_csv_dicts(zf, "Quest/AbyssalMazeQuest.csv")
+    abyss_buff_slot_csv = read_csv_dicts(zf, "AbyssalMaze/BuffEffectSlot.csv")
+    abyss_buff_eff_csv = read_csv_dicts(zf, "AbyssalMaze/BuffEffect.csv")
+    slot_rates_csv = read_csv_dicts(zf, "Slot/SlotRateSetting.csv")
+    slot_designs_csv = read_csv_dicts(zf, "Slot/SlotDesignSetting.csv")
+    slot_reels_csv = read_csv_dicts(zf, "Slot/SlotReelSetting.csv")
 
     # Read additional progression / red-dot / gacha tables
     daily_rewards_csv = read_csv_dicts(zf, "Quest/QuestDailyReward.csv")
@@ -762,6 +850,9 @@ def main():
                 amt = 9_999_999
             elif iid == "Item_Currency_Gold":
                 amt = 999_999_999
+            elif iid.startswith("Item_Dice_"):
+                # Cap Legeroku dice at 9999 ("9,999") so 5-char single-line count never wraps in UI
+                amt = 9999
             else:
                 amt = min(99999, max(999, stack_max)) if stack_max > 0 else 9999
             mid_type = it.get("ItemMiddleType", "").strip()
@@ -807,6 +898,7 @@ def main():
         (14, "Quest/OtherWorldCorridor.csv", "QuestId"),
         (15, "Quest/ClassChallengeQuest.csv", "QuestId"),
         (16, "Quest/RecollectionTower.csv", "QuestId"),
+        (17, "Quest/AbyssalMazeQuest.csv", "QuestId"),
         (18, "Quest/OracleLiberatorQuest.csv", "QuestId"),
     ]
     user_quests_full = []
@@ -836,10 +928,12 @@ def main():
                 "gold": safe_int(r.get("Gold") or r.get("GetGold"), 1000),
             }
 
-    # All Missions marked Achieved + Received (ZERO red dots!)
+    # All Missions marked Achieved + Received (ZERO red dots while keeping top-left entrances intact!)
+    # Official IL2CPP UserAssetMissionDataStore.UpdateUserMissionList:
+    #   MissionType == 3 -> _userMissionBeginnerDictionary; 1/2 -> _userMissionNormalDictionary
     missions_full = []
     seen_m = set()
-    for mtype, mrows in [(1, beg_missions), (2, norm_missions), (3, lim_missions)]:
+    for mtype, mrows in [(3, beg_missions), (2, norm_missions)]:
         for r in mrows:
             mid = r.get("MissionId", "").strip()
             if not mid or mid in seen_m:
@@ -852,6 +946,62 @@ def main():
                 "IsReceived": True,
                 "MissionType": mtype,
             })
+
+    # Limited Missions (TemporaryLimitedMissionProgress schema) all Achieved + Received
+    # Official IL2CPP DTO: group_id is int32_t; start_at/end_at/reward_limit_at are DateTime.Parse() strings!
+    # Populate the 3 curated active 9999-extended trilingual LimitedMission groups (49/50/51).
+    active_lm_ids = {"LimitedMission_49", "LimitedMission_50", "LimitedMission_51"}
+    lm_group_meta = {}
+    for r in lim_mission_groups:
+        gid = r.get("MissionGroupId", "").strip()
+        if gid:
+            m_num = re.search(r"(\d+)$", gid)
+            lm_group_meta[gid] = {
+                "mission_type": safe_int(r.get("LimitedMissionType"), 1),
+                "group_num": int(m_num.group(1)) if m_num else 1,
+                "start_at": (r.get("StartDateTime") or "").strip() or "2026/07/01 0:00:00",
+            }
+    limited_missions_full = []
+    seen_lm = set()
+    for r in lim_missions:
+        mid = r.get("MissionId", "").strip()
+        gid = r.get("MissionGroupId", "").strip()
+        if not mid or mid in seen_lm or gid not in active_lm_ids:
+            continue
+        seen_lm.add(mid)
+        gm = lm_group_meta.get(gid, {"mission_type": 1, "group_num": 49, "start_at": "2026/07/01 0:00:00"})
+        limited_missions_full.append({
+            "mission_type": gm["mission_type"],
+            "group_id": gm["group_num"],
+            "mission_id": mid,
+            "start_at": gm["start_at"],
+            "end_at": "9999/12/30 23:59:59",
+            "reward_limit_at": "9999/12/30 23:59:59",
+            "mission_content_type": safe_int(r.get("MissionContentType"), 1),
+            "progress": 9999,
+            "is_achieved": True,
+            "is_received": True,
+        })
+
+    # Beginner Mission Total Rewards (TemporaryMissionTotalRewardList schema) all Received
+    mission_total_rewards_full = []
+    for r in beg_total_rewards:
+        trid = r.get("BeginnerMissionTotalRewardId", "").strip()
+        if trid:
+            mission_total_rewards_full.append({
+                "beginner_mission_total_reward_id": trid,
+                "is_received": True,
+            })
+
+    # Shop Services (TemporaryShopServiceAvailableInfo schema; int32-safe expired_at = 2114380799)
+    # Activates top-left Shop Service indicator (刻戻しの灯火 9x + monthly pass services)
+    shop_services_full = [
+        {"service_id": "Service_0001", "service_type": 1, "target_id": "", "available_count": 9, "start_at": 1700000000, "expired_at": 2114380799},
+        {"service_id": "ShopStoneService_FreeStone_Daily_100_30", "service_type": 5, "target_id": "Item_Stone_Free", "available_count": 100, "start_at": 1700000000, "expired_at": 2114380799},
+        {"service_id": "ShopStoneService_SP_EXP_DailyBonus_1_30", "service_type": 2, "target_id": "SP_EXP", "available_count": 1, "start_at": 1700000000, "expired_at": 2114380799},
+        {"service_id": "ShopStoneService_SP_Equipment_DailyBonus_1_30", "service_type": 2, "target_id": "SP_Equipment", "available_count": 1, "start_at": 1700000000, "expired_at": 2114380799},
+        {"service_id": "ShopStoneService_SP_Favorite_DailyBonus_1_30", "service_type": 2, "target_id": "SP_Favorite", "available_count": 1, "start_at": 1700000000, "expired_at": 2114380799},
+    ]
 
     # MemoryBook maxed (true max NodeLv from MemoryBookNodeUpStatus.csv -> Lv 10 across all 144 nodes!)
     mb_max_lv_by_node = {}
@@ -1004,7 +1154,7 @@ def main():
             "result": {
                 "UserData": {
                     "id": 100001,
-                    "name": "マスター",
+                    "name": "隊長",
                     "profileMessage": "Legend Clover X v6.0.0 Offline",
                     "profileCharacterMasterId": all_main_ids[0] if all_main_ids else "Ch000100101",
                     "profileFrameMasterId": "Item_PlayerIconFrame_0000",
@@ -1026,15 +1176,15 @@ def main():
                     "createdAt": "2026-10-28 00:00:00",
                     "lastLoginTime": "2026-12-17 00:00:00",
                     "isDeleted": False,
-                    "tutorialStage": 100,
-                    "tutorialCheck": True,
+                    "tutorialStage": 100 if maxed else 0,
+                    "tutorialCheck": True if maxed else False,
                 },
                 "master_rank_data": {
                     "master_rank": len(jewel_list) if maxed else 0,
                     "jewel_list": jewel_list if maxed else [],
                     "completed": maxed,
                 },
-                "TutorialProgress": {"Stage": 100, "TutorialEndTime": NOW_UNIX},
+                "TutorialProgress": {"Stage": 100, "TutorialEndTime": NOW_UNIX} if maxed else {"Stage": 0, "TutorialEndTime": 0},
                 "FavoriteUserCharacter": all_main_ids[:5] if maxed else starter_mains_ids[:1],
                 "engaged_character_id_list": engaged_ids if maxed else [],
                 "CharacterList": {
@@ -1049,9 +1199,11 @@ def main():
                     "EquipmentList": equip_list if maxed else equip_list[:4],
                     "amulet_list": amulet_list if maxed else [],
                     "AllItemList": all_items_full if maxed else [
-                        {"master_item_id": "Item_Stone_Free", "amount": 30000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                        {"master_item_id": "Item_Stone_Free", "amount": 3000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
                         {"master_item_id": "Item_Stone_Paid", "amount": 0, "has_expired_at": False, "expired_at": 0, "has_locked": False},
-                        {"master_item_id": "Item_Currency_Gold", "amount": 100000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                        {"master_item_id": "Item_Currency_Gold", "amount": 10000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                        {"master_item_id": "Item_MyPageBackground_0000", "amount": 1, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                        {"master_item_id": "Item_MyPageBGM_0000", "amount": 1, "has_expired_at": False, "expired_at": 0, "has_locked": False},
                     ],
                 },
                 "UserCharacterStoryList": char_stories_full if maxed else [],
@@ -1064,9 +1216,9 @@ def main():
                 "AchievementList": [],
                 "TrialList": [],
                 "MissionProgressList": missions_full if maxed else [],
-                "limited_mission_progress_list": [],
+                "limited_mission_progress_list": limited_missions_full if maxed else [],
                 "LoginDay": 365 if maxed else 1,
-                "mission_total_reward_list": [],
+                "mission_total_reward_list": mission_total_rewards_full if maxed else [],
                 "MonthlyPurchased": [],
                 "memory_book": {
                     "memory_book_page_list": mb_pages if maxed else [],
@@ -1074,7 +1226,7 @@ def main():
                 },
                 "friend_apply_list": [],
                 "block_player_list": [],
-                "shop_service_available_list": [],
+                "shop_service_available_list": shop_services_full if maxed else [],
                 "shop_stock_info": {"normal_goods": [], "shop_stone_product": [], "event_goods": []},
                 "contents_release_tutorial": [
                     {"tutorial_id": tid, "is_read": True}
@@ -1099,10 +1251,12 @@ def main():
                 "UserAssetBoxGachaGroupList": None,
                 "UserAssetSelectPickCharacterList": [],
                 "UserMyPageBackgroundList": {
-                    "background_id": mypage_bg_ids if maxed else ["Item_MyPageBackground_0000"],
+                    # Keep ONLY default BG & default MyPage BGM (bgm_page_0002) active in playlist;
+                    # UserProfileUseCase.GetMyPageBgmQueName plays bgm_id.Last(), while ownership lives in AllItemList.
+                    "background_id": ["Item_MyPageBackground_0000"],
                     "still_id": [],
                     "story_id": [],
-                    "bgm_id": mypage_bgm_ids if maxed else ["Item_MyPageBGM_0000"],
+                    "bgm_id": ["Item_MyPageBGM_0000"],
                 },
                 "TodayReceivedFragmentList": [],
                 "is_new_one_time_operation": False,
@@ -1320,7 +1474,228 @@ def main():
         first_table_to_group[ft] = ggid
         first_table_to_group[f"{ggid}_01"] = ggid
 
-    # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation, board game)
+    # Build TutorialSavePoint reward map from Tutorial/TutorialSavePoint.csv
+    tutorial_savepoints = {}
+    for r in tut_savepoints_csv:
+        if r.get("Flag", "True").strip().lower() == "false":
+            continue
+        sp_name = r.get("SavePointName", "").strip()
+        rid = r.get("RewardItemId", "").strip()
+        if not sp_name or not rid:
+            continue
+        tutorial_savepoints.setdefault(sp_name, []).append({
+            "sheet_type": safe_int(r.get("SheetType"), 1),
+            "item_id": rid,
+            "count": max(1, safe_int(r.get("Count"), 1)),
+            "level": safe_int(r.get("Level"), 1),
+            "exp": safe_int(r.get("Exp"), 0),
+        })
+
+    # Build AbyssalMaze Season 12 door & buff catalog directly from Master CSVs
+    abyss_q_by_grp = {}
+    for r in abyss_quests_csv:
+        qg = r.get("QuestGroupId", "").strip()
+        qid = r.get("QuestId", "").strip()
+        if qg and qid:
+            abyss_q_by_grp.setdefault(qg, []).append(qid)
+    abyss_buff_by_grp = {}
+    for r in abyss_buff_eff_csv:
+        bg = r.get("BuffEffectCategoryGroupId", "").strip()
+        sid = r.get("BuffEffectSkillId", "").strip()
+        if bg and sid:
+            abyss_buff_by_grp.setdefault(bg, []).append(sid)
+    abyss_bslot_by_id = {}
+    for r in abyss_buff_slot_csv:
+        msid = r.get("BuffEffectCategoryMaxNumGroupId", "").strip()
+        bg = r.get("BuffEffectCategoryGroupId", "").strip()
+        if msid and bg:
+            abyss_bslot_by_id.setdefault(msid, []).append(bg)
+    abyss_bcat_by_grp = {}
+    for r in abyss_bcat_grp_csv:
+        gid = r.get("BattleCategoryGroupId", "").strip()
+        cid = r.get("BattleCategoryId", "").strip()
+        qg = r.get("QuestGroupId", "").strip()
+        bsg = r.get("BuffEffectCategoryMaxNumGroupId", "").strip()
+        if gid and cid:
+            abyss_bcat_by_grp.setdefault(gid, []).append({
+                "battle_category_id": cid,
+                "battle_category": safe_int(r.get("BattleCategory"), 5),
+                "quest_group_id": qg,
+                "buff_slot_group_id": bsg,
+            })
+    abyss_gset_by_id = {}
+    for r in abyss_bcat_gset_csv:
+        gsid = r.get("BattleCategoryGroupSetId", "").strip()
+        gid = r.get("BattleCategoryGroupId", "").strip()
+        if gsid and gid:
+            abyss_gset_by_id.setdefault(gsid, []).append(gid)
+    abyss_slot_by_id = {}
+    for r in abyss_bcat_slot_csv:
+        slid = r.get("BattleCategorySlotGroupId", "").strip()
+        gsid = r.get("BattleCategoryGroupSetId", "").strip()
+        if slid and gsid:
+            abyss_slot_by_id.setdefault(slid, []).append({
+                "slots": max(1, safe_int(r.get("SlotOfLottery"), 3)),
+                "group_set_id": gsid,
+            })
+    abyss_s12_layers = []
+    for r in abyss_layers_csv:
+        if r.get("AbyssalMazeId", "").strip() != "AbyssalMaze_0012":
+            continue
+        abyss_s12_layers.append({
+            "start": safe_int(r.get("Start"), 1),
+            "end": safe_int(r.get("End"), 1),
+            "loop": safe_int(r.get("CalcLoopStage"), 1),
+            "slot_group_id": r.get("BattleCategorySlotGroupId", "").strip(),
+        })
+    abyssal_maze_catalog = {
+        "maze_id": "AbyssalMaze_0012",
+        "layers": abyss_s12_layers,
+        "slots": abyss_slot_by_id,
+        "group_sets": abyss_gset_by_id,
+        "category_groups": abyss_bcat_by_grp,
+        "quests_by_group": abyss_q_by_grp,
+        "buff_slots": abyss_bslot_by_id,
+        "buffs_by_group": abyss_buff_by_grp,
+    }
+
+    # Build Slot (れじぇスロ！) catalog from Slot/*.csv
+    slot_catalog = {
+        "rates": [
+            {
+                "id": safe_int(r.get("Id"), 0),
+                "reward_id": r.get("RewardId", "").strip(),
+                "name": r.get("name", "").strip(),
+                "design_id": safe_int(r.get("DesignId"), 0),
+                "oblique": r.get("Oblique", "").strip().lower() == "true",
+                "sub_bonus_count": safe_int(r.get("SubBonusCount"), 0),
+                "normal_rate": safe_int(r.get("NormalRate"), 0),
+                "bonus_rate": safe_int(r.get("BonusRate"), 0),
+                "max_bonus_rate": safe_int(r.get("MaxBonusRate"), 0),
+                "bonus_design": r.get("BonusDesign", "").strip().lower() == "true",
+            }
+            for r in slot_rates_csv if safe_int(r.get("Id"), 0) > 0
+        ],
+        "designs": [
+            {
+                "design_id": safe_int(r.get("DesignId"), 0),
+                "file": r.get("DesignFile", "").strip(),
+                "value": safe_int(r.get("Value"), 0),
+            }
+            for r in slot_designs_csv if safe_int(r.get("DesignId"), 0) > 0
+        ],
+    }
+
+    # Build auto-derived era_catalog.json (60 Guild Ex schedules / 57 rounds + Version map for 525 chars, 420 equips, 24 amulets + all 125 events)
+    cl_by_sched = {}
+    for r in guild_ex_cl_csv:
+        sid = safe_int(r.get("GuildQuestExScheduleId"), 0)
+        ft = safe_int(r.get("ForceType"), 0)
+        qid = r.get("QuestId", "").strip()
+        if sid > 0 and ft in (1, 2, 3) and qid:
+            cl_by_sched.setdefault(sid, {})[str(ft)] = qid
+
+    char_versions = {}
+    for cid in all_main_ids + all_supp_ids:
+        v = char_by_id[cid].get("Version", "").strip()
+        parse_semver_tuple(v)  # hard invariant: 0 unparseable versions
+        char_versions[cid] = v
+
+    equip_versions = {}
+    for r in eq_list_csv:
+        iid = r.get("ItemId", "").strip()
+        v = r.get("Version", "").strip()
+        if iid:
+            parse_semver_tuple(v)
+            equip_versions[iid] = v
+
+    amulet_versions = {}
+    for r in am_list_csv:
+        iid = r.get("ItemId", "").strip()
+        v = r.get("Version", "").strip()
+        if iid:
+            parse_semver_tuple(v)
+            amulet_versions[iid] = v
+
+    guild_ex_schedules = []
+    for r in guild_ex_sched_csv:
+        sid = safe_int(r.get("ID"), 0)
+        ver = r.get("Version", "").strip()
+        if sid <= 0:
+            continue
+        ver_tup = parse_semver_tuple(ver)
+        quests = cl_by_sched.get(sid, {})
+        assert len(quests) == 3, f"[Era Invariant] Guild Ex Schedule {sid} missing quests: {quests}"
+        # Derive canonical round_no from QuestId suffix (e.g., Guild_Ex_Zenith_57 -> 57)
+        m_rnd = re.search(r"_(\d+)$", quests.get("1", ""))
+        rnd_no = int(m_rnd.group(1)) if m_rnd else sid
+        n_chars = sum(1 for v in char_versions.values() if parse_semver_tuple(v) <= ver_tup)
+        n_equips = sum(1 for v in equip_versions.values() if parse_semver_tuple(v) <= ver_tup)
+        n_amulets = sum(1 for v in amulet_versions.values() if parse_semver_tuple(v) <= ver_tup)
+        guild_ex_schedules.append({
+            "schedule_id": sid,
+            "round_no": rnd_no,
+            "version": ver,
+            "start": r.get("StartDateTime", "").strip(),
+            "end": r.get("EndDateTime", "").strip(),
+            "challenge_max_lv": safe_int(r.get("ChallengeMaxLv"), 100),
+            "quests": quests,
+            "era_char_count": n_chars,
+            "era_equip_count": n_equips,
+            "era_amulet_count": n_amulets,
+        })
+    guild_ex_schedules.sort(key=lambda x: x["schedule_id"])
+    assert len(guild_ex_schedules) == 60, f"Expected 60 Guild Ex schedules, got {len(guild_ex_schedules)}"
+
+    # Load localized event names from TW & EN master ZIPs so the in-game switcher shows official trilingual titles
+    tw_ev_names, en_ev_names = {}, {}
+    tw_mzip = os.path.join(ARCHIVE, "master/apk1_cf_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
+    en_mzip = os.path.join(ARCHIVE, "en/master_en_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
+    if os.path.exists(tw_mzip):
+        with zipfile.ZipFile(tw_mzip) as zt:
+            for r in read_csv_dicts(zt, "Event/Event.csv"):
+                if r.get("EventId") and r.get("EventName"):
+                    tw_ev_names[r["EventId"].strip()] = r["EventName"].strip()
+    if os.path.exists(en_mzip):
+        with zipfile.ZipFile(en_mzip) as ze:
+            for r in read_csv_dicts(ze, "Event/Event.csv"):
+                if r.get("EventId") and r.get("EventName"):
+                    en_ev_names[r["EventId"].strip()] = r["EventName"].strip()
+
+    events_catalog = []
+    for e in events:
+        eid = e.get("EventId", "").strip()
+        if not eid:
+            continue
+        ja_nm = e.get("EventName", "").strip()
+        events_catalog.append({
+            "event_id": eid,
+            "pattern": safe_int(e.get("EventPattern"), 1),
+            "version": e.get("Version", "").strip(),
+            "start": e.get("Start", "").strip(),
+            "end": e.get("End", "").strip(),
+            "name_ja": ja_nm,
+            "name_zh_tw": tw_ev_names.get(eid, ja_nm),
+            "name_en": en_ev_names.get(eid, ja_nm),
+            "logo_id": e.get("LogoResourceId", "").strip(),
+            "shop_id": e.get("ShopId", "").strip(),
+        })
+    assert len(events_catalog) == 125, f"Expected 125 events, got {len(events_catalog)}"
+
+    era_catalog = {
+        "guild_ex_schedules": guild_ex_schedules,
+        "character_versions": char_versions,
+        "equipment_versions": equip_versions,
+        "amulet_versions": amulet_versions,
+        "events": events_catalog,
+    }
+    dump_json("era_catalog.json", era_catalog)
+    print(
+        f"Era catalog: schedules={len(guild_ex_schedules)}, chars={len(char_versions)}, "
+        f"equips={len(equip_versions)}, amulets={len(amulet_versions)}, events={len(events_catalog)}"
+    )
+
+    # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation, board game, abyssal maze, slot, tutorial)
     catalog = {
         "main_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": main_init[cid]} for cid in all_main_ids},
         "support_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": supp_init[cid]} for cid in all_supp_ids},
@@ -1333,16 +1708,33 @@ def main():
         "board_game_2026_10": bg_2026_10_spaces,
         "equip_max_exp": {str(k): v for k, v in eq_max_exp_by_rarity.items()},
         "amulet_max_exp": {str(k): v for k, v in am_max_exp_by_rarity.items()},
+        "tutorial_savepoints": tutorial_savepoints,
+        "abyssal_maze": abyssal_maze_catalog,
+        "slot": slot_catalog,
     }
     dump_json("game_catalog.json", catalog)
 
     jp_news_descs = load_official_jp_news_descriptions(char_names_jp)
+
+    # Load generated master_zh_tw.zip ItemList & fileInfo_dgs_zh_tw.json for strict build-time gacha invariants
+    valid_item_ids = None
+    gen_tw_mzip = "$LEGECLO_OFFLINE_DIR/generated/master/master_zh_tw.zip"
+    if os.path.exists(gen_tw_mzip):
+        with zipfile.ZipFile(gen_tw_mzip) as zgt:
+            valid_item_ids = {r.get("ItemId", "").strip() for r in read_csv_dicts(zgt, "Item/ItemList.csv") if r.get("ItemId")}
+    fileinfo_paths = None
+    gen_fi = "$LEGECLO_OFFLINE_DIR/generated/asset_union/fileInfo_dgs_zh_tw.json"
+    if os.path.exists(gen_fi):
+        fi_obj = json.load(open(gen_fi, "r", encoding="utf-8"))
+        fileinfo_paths = {e["Path"].lower() for e in fi_obj.get("FileInfoList", []) if isinstance(e, dict) and e.get("Path")}
 
     # Build trilingual /v1/master/load_master_data JSONs (all active gachas extended to 9999 + JP 4.5-4.23 NPicks)
     for lang, src in [("ja", TW_MASTER_LOAD), ("zh-TW", TW_MASTER_LOAD), ("en", EN_MASTER_LOAD)]:
         ml = build_master_load_for_lang(
             src, lang, all_main_ids, all_supp_ids, char_names_jp,
             jp_news_descs, gacha_pools, ratios_bundle,
+            valid_item_ids=valid_item_ids,
+            fileinfo_paths=fileinfo_paths,
         )
         dump_json(f"master_load_{lang.lower().replace('-', '_')}.json", ml)
 

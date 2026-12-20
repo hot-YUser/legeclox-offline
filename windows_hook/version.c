@@ -1,6 +1,8 @@
 // Legend Clover X v6.0.0 Offline - Windows x64 Platform Hook Shell (version.dll)
 // Thin Win64 platform adapter over hook_common/il2cpp_hooks.c + localized core IAT VFS redirect.
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <stdarg.h>
@@ -141,6 +143,60 @@ void plat_open_console(void) {
     char url[128];
     snprintf(url, sizeof(url), "http://127.0.0.1:%d/", g_hcfg.port);
     ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+}
+
+int plat_http_local(const char* method, const char* path, const char* body_json, char* resp_buf, size_t resp_cap) {
+    if (!resp_buf || resp_cap == 0) return -1;
+    resp_buf[0] = '\0';
+    static int wsa_ok = 0;
+    if (!wsa_ok) {
+        WSADATA wd;
+        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) wsa_ok = 1;
+    }
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return -1;
+    DWORD tv = 2000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((u_short)g_hcfg.port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        closesocket(s);
+        return -1;
+    }
+    size_t blen = body_json ? strlen(body_json) : 0;
+    char req[2048];
+    int n = snprintf(req, sizeof(req),
+        "%s %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
+        method, path, g_hcfg.port, blen);
+    if (n > 0) send(s, req, n, 0);
+    if (blen > 0) send(s, body_json, (int)blen, 0);
+
+    size_t cap = resp_cap + 2048;
+    char* raw = (char*)malloc(cap);
+    if (!raw) { closesocket(s); return -1; }
+    size_t tot = 0;
+    while (tot + 1 < cap) {
+        int r = recv(s, raw + tot, (int)(cap - 1 - tot), 0);
+        if (r <= 0) break;
+        tot += (size_t)r;
+    }
+    raw[tot] = '\0';
+    closesocket(s);
+
+    char* body = strstr(raw, "\r\n\r\n");
+    if (!body) { free(raw); return -1; }
+    body += 4;
+    size_t out_len = strlen(body);
+    if (out_len >= resp_cap) out_len = resp_cap - 1;
+    memcpy(resp_buf, body, out_len);
+    resp_buf[out_len] = '\0';
+    free(raw);
+    return (int)out_len;
 }
 
 // ---- 3. Windows-Specific Hook: DmmGamesPlayerCommandLineArgs.Parse ----

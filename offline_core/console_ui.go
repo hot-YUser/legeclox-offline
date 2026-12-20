@@ -46,10 +46,24 @@ body{font-family:system-ui,-apple-system,"Segoe UI","Microsoft JhengHei",sans-se
 .btn-primary:hover{background:var(--primary-hover)}
 .btn-tonal{background:var(--surface-alt);color:var(--text)}
 .btn-tonal:hover{background:#e2e7f0}
+.btn-danger{background:#fdecea;color:var(--err)}
+.btn-danger:hover{background:#fad7d3}
+.btn-sm{padding:6px 11px;font-size:12px;border-radius:8px}
 .btn-row{display:flex;gap:8px;flex-wrap:wrap}
 .seg{display:flex;gap:6px;flex-wrap:wrap}
 .chip{border:1px solid var(--border);background:var(--surface);color:var(--text);padding:8px 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer}
 .chip.active{background:var(--primary);border-color:var(--primary);color:#fff}
+.slot-card{border:1px solid var(--border);border-radius:12px;padding:13px 15px;margin-bottom:10px;background:var(--surface)}
+.slot-card.active{border-color:var(--primary);background:#f4f9f6}
+.slot-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px}
+.slot-title{font-size:15px;font-weight:700}
+.slot-meta{font-size:12px;color:var(--muted);margin-bottom:10px}
+.slot-badges{display:flex;gap:6px;align-items:center}
+.tag{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--surface-alt);color:var(--muted)}
+.tag.on{background:var(--primary);color:#fff}
+.input{border:1px solid var(--border);border-radius:9px;padding:8px 11px;font-size:13px;color:var(--text);background:var(--surface);width:100%}
+.input:focus{outline:none;border-color:var(--primary)}
+.inline-form{display:flex;gap:8px;align-items:center}
 input[type=checkbox]{width:18px;height:18px;accent-color:var(--primary);cursor:pointer}
 .pill-ok{color:var(--ok);font-weight:600;font-size:13px}
 .pill-warn{color:var(--warn);font-weight:600;font-size:13px}
@@ -113,6 +127,10 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--primary);cursor:p
       <button class="btn btn-primary" onclick="launchGame()" data-i18n="btn_launch">Launch Game</button>
     </div>
     <div class="card">
+      <h2 data-i18n="section_slots">Save Slots</h2>
+      <div class="seg" id="home-slots"></div>
+    </div>
+    <div class="card">
       <h2>API Log</h2>
       <div class="logbox" id="logbox"></div>
     </div>
@@ -128,31 +146,33 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--primary);cursor:p
       </div>
     </div>
     <div class="card">
-      <h2 data-i18n="section_mode">Save Mode</h2>
-      <div class="seg" id="mode-chips">
-        <button class="chip" data-val="full_max" onclick="setMode('full_max')" data-i18n="mode_full_max">Full Maxed</button>
-        <button class="chip" data-val="fresh" onclick="setMode('fresh')" data-i18n="mode_fresh">Fresh Start</button>
-      </div>
-    </div>
-    <div class="card">
       <h2 data-i18n="section_toggles">Offline Features</h2>
       <div class="row"><span data-i18n="toggle_hide_red_dots">Hide Red Dots</span><input type="checkbox" id="t-red" onchange="saveCfg()"></div>
       <div class="row"><span data-i18n="toggle_all_gachas">Show All Gachas</span><input type="checkbox" id="t-gacha" onchange="saveCfg()"></div>
       <div class="row"><span data-i18n="toggle_unlimited_stamina">Unlimited Stamina</span><input type="checkbox" id="t-stam" onchange="saveCfg()"></div>
-      <div class="row"><span>按需自動下載缺漏語音／影片</span><input type="checkbox" id="t-autodl" onchange="saveCfg()"></div>
+      <div class="row"><span data-i18n="toggle_auto_download">On-demand Audio / Video</span><input type="checkbox" id="t-autodl" onchange="saveCfg()"></div>
+    </div>
+    <div class="card">
+      <h2 data-i18n="section_network">Private Server</h2>
+      <div class="inline-form">
+        <input class="input" id="social-url" placeholder="https://..." />
+        <button class="btn btn-tonal" style="white-space:nowrap" onclick="saveSocialUrl()" data-i18n="btn_apply">Apply</button>
+      </div>
     </div>
   </div>
 
   <div id="tab-save" class="panel">
     <div class="card">
-      <h2 data-i18n="section_save_actions">Save Data</h2>
-      <div class="btn-row" style="margin-bottom:12px">
-        <button class="btn btn-tonal" onclick="window.location='/console/api/save/export'" data-i18n="btn_export_save">Export Save</button>
-        <button class="btn btn-tonal" onclick="document.getElementById('impFile').click()" data-i18n="btn_import_save">Import Save</button>
-        <input type="file" id="impFile" accept=".json" style="display:none" onchange="importSave(this)">
-        <button class="btn btn-tonal" onclick="resetSave()" data-i18n="btn_reset_save">Reset</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+        <h2 style="margin:0" data-i18n="section_slots">Save Slots</h2>
+        <div class="btn-row">
+          <button class="btn btn-tonal btn-sm" onclick="createSlotWithMode('full_max')">+ <span data-i18n="mode_full_max">Full Maxed</span></button>
+          <button class="btn btn-tonal btn-sm" onclick="createSlotWithMode('fresh')">+ <span data-i18n="mode_fresh">Fresh Start</span></button>
+        </div>
       </div>
-      <div class="mono" id="save-path"></div>
+      <div id="slots-list"></div>
+      <input type="file" id="impFile" accept=".json" style="display:none" onchange="importSlotFile(this)">
+      <div class="mono" id="save-path" style="margin-top:8px"></div>
     </div>
   </div>
 
@@ -179,7 +199,8 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--primary);cursor:p
 </div>
 <div class="toast" id="toast"></div>
 <script>
-let state = null, dict = {};
+let state = null, dict = {}, lastSlotsSig = '', pendingImportSlot = '';
+function escHtml(s){return String(s||'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmtBytes(n){
   if(!n) return '0 B';
   if(n >= 1e9) return (n/1e9).toFixed(2)+' GB';
@@ -236,8 +257,13 @@ async function refresh(){
   document.getElementById('t-gacha').checked = !!c.show_all_gachas;
   document.getElementById('t-stam').checked = !!c.unlimited_stamina;
   document.getElementById('t-autodl').checked = !!c.auto_download;
+  const su = document.getElementById('social-url');
+  if(su && document.activeElement !== su){
+    su.value = c.social_server_url || '';
+    su.placeholder = dict.hint_private_server_empty || 'https://...';
+  }
   document.querySelectorAll('#lang-chips .chip').forEach(b=>b.classList.toggle('active', b.dataset.val===c.language));
-  document.querySelectorAll('#mode-chips .chip').forEach(b=>b.classList.toggle('active', b.dataset.val===c.save_mode));
+  renderSlots(state.slots || []);
   const okTxt = dict.status_ready || 'Ready', missTxt = dict.status_missing || 'Missing';
   const setSt = (id,ok)=>{const e=document.getElementById(id); e.textContent=ok?okTxt:missTxt; e.className=ok?'pill-ok':'pill-err';};
   setSt('a-base', state.assets_base); setSt('a-tw', state.overlay_tw); setSt('a-en', state.overlay_en);
@@ -246,6 +272,41 @@ async function refresh(){
   renderPacks(state.packs);
   const lb = document.getElementById('logbox');
   lb.innerHTML = (state.logs||[]).slice(-30).reverse().map(x=>x.time+' '+x.method+' '+x.path+' ['+x.status+']').join('<br>');
+}
+function renderSlots(slots){
+  const sig = JSON.stringify(slots) + '|' + (dict.slot_active||'');
+  if(sig === lastSlotsSig) return;
+  lastSlotsSig = sig;
+  const fullLbl = dict.mode_full_max || 'Full Maxed';
+  const freshLbl = dict.mode_fresh || 'Fresh Start';
+  const actLbl = dict.slot_active || 'Active';
+  const hs = document.getElementById('home-slots');
+  if(hs){
+    hs.innerHTML = slots.map(s =>
+      '<button class="chip'+(s.active?' active':'')+'" onclick="selectSlot(\''+escHtml(s.id)+'\')">'+escHtml(s.name)+' · '+(s.mode==='fresh'?freshLbl:fullLbl)+'</button>'
+    ).join('') + '<button class="chip" onclick="showTab(\'save\',document.querySelectorAll(\'.tab\')[2])">+</button>';
+  }
+  const sl = document.getElementById('slots-list');
+  if(sl){
+    const canDel = slots.length > 1;
+    sl.innerHTML = slots.map(s => {
+      const mLbl = s.mode==='fresh' ? freshLbl : fullLbl;
+      const chars = (s.main_chars||0) + (s.supp_chars||0);
+      return '<div class="slot-card'+(s.active?' active':'')+'">'
+        + '<div class="slot-head"><span class="slot-title">'+escHtml(s.name)+'</span>'
+        + '<div class="slot-badges"><span class="tag">'+escHtml(mLbl)+'</span>'
+        + (s.active ? '<span class="tag on">'+escHtml(actLbl)+'</span>' : '') + '</div></div>'
+        + '<div class="slot-meta">'+escHtml(s.player_name)+' · Rank '+(s.rank||1)+' · '+chars+' '+escHtml(dict.label_characters||'Chars')+'</div>'
+        + '<div class="btn-row">'
+        + (!s.active ? '<button class="btn btn-tonal btn-sm" onclick="selectSlot(\''+escHtml(s.id)+'\')">'+escHtml(dict.btn_apply||'Apply')+'</button>' : '')
+        + '<button class="btn btn-tonal btn-sm" onclick="renameSlot(\''+escHtml(s.id)+'\')">'+escHtml(dict.btn_rename||'Rename')+'</button>'
+        + '<button class="btn btn-tonal btn-sm" onclick="window.location=\'/console/api/slots/export?slot_id='+encodeURIComponent(s.id)+'\'">'+escHtml(dict.btn_export_save||'Export')+'</button>'
+        + '<button class="btn btn-tonal btn-sm" onclick="triggerSlotImport(\''+escHtml(s.id)+'\')">'+escHtml(dict.btn_import_save||'Import')+'</button>'
+        + '<button class="btn btn-tonal btn-sm" onclick="resetSlot(\''+escHtml(s.id)+'\',\''+escHtml(s.mode)+'\')">'+escHtml(dict.btn_reset_save||'Reset')+'</button>'
+        + (canDel ? '<button class="btn btn-danger btn-sm" onclick="deleteSlot(\''+escHtml(s.id)+'\')">'+escHtml(dict.btn_delete||'Delete')+'</button>' : '')
+        + '</div></div>';
+    }).join('');
+  }
 }
 async function saveCfg(){
   const c = state.config;
@@ -257,27 +318,60 @@ async function saveCfg(){
   toast(dict.msg_saved || 'Saved');
   refresh();
 }
+async function saveSocialUrl(){
+  state.config.social_server_url = (document.getElementById('social-url').value || '').trim();
+  await saveCfg();
+}
 function setLang(l){state.config.language=l; saveCfg();}
-async function setMode(m){
-  if(state.config.save_mode===m) return;
-  const msg = dict.confirm_reset || '切換存檔模式將覆寫目前離線存檔，確定繼續？';
-  if(!confirm(msg)) return;
-  await fetch('/console/api/save/reset', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({mode:m})});
-  toast(dict.msg_reset_done || 'Reset');
-  refresh();
-}
 function switchConsoleLang(l){state.config.console_lang=l; saveCfg();}
-async function resetSave(){
-  await fetch('/console/api/save/reset', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({mode:state.config.save_mode})});
+async function selectSlot(id){
+  await fetch('/console/api/slots/select', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({slot_id:id})});
+  lastSlotsSig = '';
+  toast(dict.msg_slot_switched || 'Switched');
+  refresh();
+}
+async function createSlotWithMode(mode){
+  const name = prompt(dict.slot_name_hint || 'Slot name', '');
+  if(name === null) return;
+  await fetch('/console/api/slots/create', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:name.trim(), mode, switch:true})});
+  lastSlotsSig = '';
+  toast(dict.msg_slot_created || 'Created');
+  refresh();
+}
+async function renameSlot(id){
+  const found = (state && state.slots || []).find(x=>x.id===id);
+  const cur = found ? found.name : '';
+  const nn = prompt(dict.btn_rename || 'Rename', cur);
+  if(!nn || !nn.trim()) return;
+  await fetch('/console/api/slots/rename', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({slot_id:id, name:nn.trim()})});
+  lastSlotsSig = '';
+  refresh();
+}
+async function resetSlot(id, mode){
+  if(!confirm(dict.confirm_reset || 'Reset this save slot?')) return;
+  await fetch('/console/api/slots/reset', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({slot_id:id, mode})});
+  lastSlotsSig = '';
   toast(dict.msg_reset_done || 'Reset');
   refresh();
 }
-async function importSave(inp){
+async function deleteSlot(id){
+  if(!confirm(dict.confirm_delete_slot || 'Delete this save slot?')) return;
+  await fetch('/console/api/slots/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({slot_id:id})});
+  lastSlotsSig = '';
+  toast(dict.msg_slot_deleted || 'Deleted');
+  refresh();
+}
+function triggerSlotImport(id){
+  pendingImportSlot = id;
+  document.getElementById('impFile').click();
+}
+async function importSlotFile(inp){
   if(!inp.files.length) return;
   const txt = await inp.files[0].text();
-  const r = await fetch('/console/api/save/import', {method:'POST', headers:{'Content-Type':'application/json'}, body:txt});
+  const url = pendingImportSlot ? ('/console/api/slots/import?slot_id='+encodeURIComponent(pendingImportSlot)) : '/console/api/save/import';
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:txt});
   toast(r.ok ? (dict.msg_import_ok||'Imported') : (dict.msg_import_err||'Error'));
-  inp.value=''; refresh();
+  inp.value=''; lastSlotsSig=''; refresh();
 }
 async function startDownload(scope){
   const r = await fetch('/console/api/packs/download', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({scope})});

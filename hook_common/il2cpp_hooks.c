@@ -28,6 +28,9 @@ fn_class_get_field_from_name p_class_get_field_from_name = NULL;
 fn_field_get_offset p_field_get_offset = NULL;
 fn_string_new p_string_new = NULL;
 fn_object_get_class p_object_get_class = NULL;
+fn_object_new p_object_new = NULL;
+fn_class_get_type p_class_get_type = NULL;
+fn_type_get_object p_type_get_object = NULL;
 fn_runtime_invoke p_runtime_invoke = NULL;
 fn_comp_get_go p_comp_get_go = NULL;
 fn_go_set_active p_go_set_active = NULL;
@@ -66,6 +69,10 @@ static int il2cpp_str_to_utf8_impl(void* obj, char* out, size_t out_sz, int norm
 
 static int il2cpp_str_to_utf8(void* obj, char* out, size_t out_sz) {
     return il2cpp_str_to_utf8_impl(obj, out, out_sz, 1, 0);
+}
+
+int hook_common_str_to_utf8(void* il2cpp_str, char* out, size_t out_sz) {
+    return il2cpp_str_to_utf8_impl(il2cpp_str, out, out_sz, 0, 0);
 }
 
 static int is_il2cpp_str_empty(void* obj) {
@@ -604,7 +611,11 @@ void hook_common_install_all(void* il2cpp_lib) {
     p_field_get_offset = (fn_field_get_offset)plat_dlsym(il2cpp_lib, "il2cpp_field_get_offset");
     p_string_new = (fn_string_new)plat_dlsym(il2cpp_lib, "il2cpp_string_new");
     p_object_get_class = (fn_object_get_class)plat_dlsym(il2cpp_lib, "il2cpp_object_get_class");
+    p_object_new = (fn_object_new)plat_dlsym(il2cpp_lib, "il2cpp_object_new");
+    p_class_get_type = (fn_class_get_type)plat_dlsym(il2cpp_lib, "il2cpp_class_get_type");
+    p_type_get_object = (fn_type_get_object)plat_dlsym(il2cpp_lib, "il2cpp_type_get_object");
     p_runtime_invoke = (fn_runtime_invoke)plat_dlsym(il2cpp_lib, "il2cpp_runtime_invoke");
+    ingame_ui_bind_extra_symbols(il2cpp_lib);
 
     if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image || !p_image_get_name ||
         !p_class_from_name || !p_class_get_method_from_name || !p_class_get_field_from_name ||
@@ -956,6 +967,9 @@ void hook_common_install_all(void* il2cpp_lib) {
             plat_log("[v6hook] Hooked PathUtility.GetOpeningMoviePath ok=%d", ok);
         }
     }
+
+    // F2) Native In-Game UI & Dynamic Guild Quest Ex (1-57 + Era Lock) / Event Switcher (125) / Mission Entrances
+    ingame_ui_install_hooks(img, core_img);
 
     // G) Platform-specific hooks (Win64 DGP args / Android DMM NavigationDrawer)
     plat_install_os_hooks(img);

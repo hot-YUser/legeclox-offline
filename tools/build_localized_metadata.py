@@ -390,6 +390,26 @@ def build_translation_map(jp_lits, jp_body, jp_tbls, oth_lits, oth_body, oth_tbl
         else:
             conflicts.append({"jp": js, "candidates": ranked[:3]})
 
+    # Method-verified official NetworkErrorHelper communication error strings (literal indices differ
+    # between JP 5.1.0 and TW/EN 4.3.0 due to switch-table / init block differences; verified verbatim in official APKs).
+    oth_lit_set = set(oth_lits)
+    if lang_code == "zh-TW":
+        for jp_err, tw_err in (
+            ("通信エラーが発生しました。", "連線發生錯誤。"),
+            ("通信エラーが発生しました。タイトルに戻ります", "連線發生錯誤。返回主題畫面"),
+            ("通信エラーが発生しました。リトライを行いますか？", "連線發生錯誤。是否重試？"),
+        ):
+            if tw_err in oth_lit_set:
+                mapping[jp_err] = tw_err
+    elif lang_code == "en":
+        for jp_err, en_err in (
+            ("通信エラーが発生しました。", "Communication error."),
+            ("通信エラーが発生しました。タイトルに戻ります", "Communication error. Returning to title screen."),
+            ("通信エラーが発生しました。リトライを行いますか？", "Communication error. Retry?"),
+        ):
+            if en_err in oth_lit_set:
+                mapping[jp_err] = en_err
+
     # Method-verified official EN structural differences where JP uses 2 literals ("第"+"話")
     # and official EN collapses them into a single prefix ("Ch. " + "") or drops suffix ("まで" -> "").
     if lang_code == "en":

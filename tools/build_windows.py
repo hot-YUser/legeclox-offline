@@ -35,8 +35,8 @@ def build_version_dll():
         r"cd /d $LEGECLO_OFFLINE_DIR && "
         r"gcc -shared -O2 -Wall -Wextra -Werror "
         r"-o windows_hook\version.dll "
-        r"windows_hook\version.c hook_common\il2cpp_hooks.c "
-        r"windows_hook\version.def -lkernel32 -lshell32 -s"
+        r"windows_hook\version.c hook_common\il2cpp_hooks.c hook_common\ingame_ui.c "
+        r"windows_hook\version.def -lkernel32 -lshell32 -lws2_32 -s"
     )
     run(["cmd.exe", "/c", cmd], timeout=90)
     dll = REPO / "windows_hook" / "version.dll"
@@ -81,6 +81,7 @@ def build_core_data_zip(out_zip: Path):
             "full_max_user_data.json",
             "fresh_start_user_data.json",
             "game_catalog.json",
+            "era_catalog.json",
             "announcements_ja.json",
             "announcements_zh_tw.json",
             "announcements_en.json",
