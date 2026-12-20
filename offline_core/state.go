@@ -123,8 +123,9 @@ type GameState struct {
 	DgsOverlay  map[string]map[string]bool
 	UserData    map[string]any // root object matching {"result": { ... }}
 	GachaHist   []any
-	Catalog     map[string]any
-	Era         *EraCatalog    // auto-derived Guild Ex 1-57 schedules, char/equip/amulet versions, 125 events
+	Catalog      map[string]any
+	StatusTables *StatusTables  // exact JP 5.1.0 progression & status tables
+	Era          *EraCatalog    // auto-derived Guild Ex 1-57 schedules, char/equip/amulet versions, 125 events
 	Slots       *SlotsIndex    // multi-slot save manager index
 	GachaRatios map[string]any // bundled 92 live-captured official gacha providing ratios
 	ActiveBtl   map[string]string // battleId -> questId
@@ -195,6 +196,7 @@ func NewGameState(opts Options) (*GameState, error) {
 	// Load game_catalog.json, era_catalog.json & gacha_ratios_bundle.json
 	if b, err := coreFS.ReadFile("seed", "game_catalog.json"); err == nil {
 		_ = json.Unmarshal(b, &gs.Catalog)
+		gs.StatusTables = parseStatusTablesFromCatalog(gs.Catalog)
 	}
 	if b, err := coreFS.ReadFile("seed", "era_catalog.json"); err == nil {
 		var era EraCatalog

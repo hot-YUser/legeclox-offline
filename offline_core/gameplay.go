@@ -95,6 +95,13 @@ func (gs *GameState) charInitStatsLocked(cid string, isSupport bool) (int, int, 
 }
 
 func (gs *GameState) recalcCharStatusLocked(ch map[string]any, isSupport bool) {
+	if gs.StatusTables != nil && ch != nil {
+		snap := buildUserProgSnapshot(gs.resultMapLocked())
+		if r, ok := gs.ComputeExactCharStatus(snap, ch, isSupport, nil, ""); ok {
+			applyExactResultToCharMap(ch, isSupport, r)
+			return
+		}
+	}
 	cid, _ := ch["master_character_id"].(string)
 	bhp, batk, bdef, bmatk, bmdef, bdex := gs.charInitStatsLocked(cid, isSupport)
 	lv := toInt(ch["level"], 1)
@@ -1481,6 +1488,14 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 								}
 							}
 						}
+						// Enforce Cost 5 skill limit when character's class has no Master Class yet in this era
+						if mcid != "" && gs.StatusTables != nil {
+							if ci, ok := gs.StatusTables.Chars[mcid]; ok && sched.EraRules.ClassUpCapFor(ci.SoldierType) == 0 {
+								if skArr, ok := sm["skill_ids"].([]any); ok && len(skArr) > 0 {
+									sm["skill_ids"] = gs.trimSkillsForEraCostLocked(skArr, 5)
+								}
+							}
+						}
 						filtered = append(filtered, sm)
 					}
 					curSlots = filtered
@@ -1491,6 +1506,17 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 		if curSlots == nil {
 			curSlots = []any{}
 		}
+		// Compute real battle power for each preset slot (era-projected for Guild Ex when era_lock is active)
+		var eraRulesForBP *EraRules
+		var eraVerForBP string
+		if strings.Contains(strings.ToLower(pid), "guild") && gs.isGuildExEraLockLocked() && gs.Era != nil {
+			if sched := gs.findEraScheduleLocked(gs.activeGuildExScheduleLocked()); sched != nil && sched.Version != "" {
+				r := sched.EraRules
+				eraRulesForBP = &r
+				eraVerForBP = sched.Version
+			}
+		}
+		gs.refreshPresetSlotsBPLocked(curSlots, eraRulesForBP, eraVerForBP)
 		presetResp = curSlots
 		if pid != "" {
 			if len(curSlots) > 0 {
@@ -2022,5 +2048,7 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 	if _, ok := res["preset_list"]; ok {
 		res["preset_list"] = sanitizePresetList(res["preset_list"])
 	}
+	// Losslessly upgrade legacy rough-multiplier saves to exact JP 5.1.0 official StatusList
+	gs.migrateSaveStatusFormulaLocked(res)
 	return parsed
 }

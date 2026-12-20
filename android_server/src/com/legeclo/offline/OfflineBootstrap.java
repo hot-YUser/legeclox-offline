@@ -241,6 +241,7 @@ public final class OfflineBootstrap {
             boolean showShortcut = cfg != null && cfg.optBoolean("show_console_shortcut", false);
 
             File sharedRoot = OfflineConfig.resolveSharedRoot(app);
+            purgeStaleCachedOverlayFiles(app, sharedRoot, lang);
             String nativeDir = app.getApplicationInfo().nativeLibraryDir;
             String il2cppPath = nativeDir + "/libil2cpp.so";
             String unityPath = nativeDir + "/libunity.so";
@@ -358,6 +359,47 @@ public final class OfflineBootstrap {
             Log.i(TAG, "Seeded local dgs manifest (" + dst.length() + " B)");
         } catch (Throwable t) {
             Log.w(TAG, "seedRootManifest skipped: " + t.getMessage());
+        }
+    }
+
+    public static void purgeStaleCachedOverlayFiles(Context app, File sharedRoot, String normLang) {
+        if (app == null || sharedRoot == null || !OfflineConfig.hasStorageAccess()) return;
+        try {
+            File marker = new File(new File(sharedRoot, "dgs"), ".invalidate_cache.txt");
+            if (!marker.isFile() || !marker.canRead()) return;
+            File resDir = new File(app.getFilesDir(), "resource");
+            if (!resDir.isDirectory()) return;
+            String sub = "en".equals(normLang) ? "en_overlay" : "tw_overlay";
+            File ovRoot = new File(new File(sharedRoot, "dgs"), sub);
+            byte[] raw = new byte[(int) Math.min(marker.length(), 262144L)];
+            FileInputStream in = new FileInputStream(marker);
+            int n = 0;
+            try {
+                while (n < raw.length) {
+                    int r = in.read(raw, n, raw.length - n);
+                    if (r <= 0) break;
+                    n += r;
+                }
+            } finally {
+                in.close();
+            }
+            int purged = 0;
+            String text = new String(raw, 0, n, "UTF-8");
+            for (String line : text.split("\n")) {
+                String rel = line.trim();
+                if (rel.isEmpty() || rel.contains("..")) continue;
+                File cached = new File(resDir, rel);
+                if (!cached.isFile()) continue;
+                File ov = new File(ovRoot, rel);
+                if ("ja".equals(normLang) || (ov.isFile() && cached.length() != ov.length())) {
+                    if (cached.delete()) purged++;
+                }
+            }
+            if (purged > 0) {
+                Log.i(TAG, "Purged " + purged + " stale cached overlay file(s) from internal resource cache");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "purgeStaleCachedOverlayFiles skipped: " + t.getMessage());
         }
     }
 }

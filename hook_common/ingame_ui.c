@@ -34,14 +34,32 @@ typedef void* (*fn_class_get_elem_cls)(void* klass);
 typedef int (*fn_class_is_vt)(void* klass);
 typedef int32_t (*fn_arr_elem_size)(void* arr_klass);
 typedef int32_t (*fn_cls_arr_elem_size)(void* klass);
+typedef int32_t (*fn_cls_inst_size)(void* klass);
 typedef void* (*fn_class_get_nested_types)(void* klass, void** iter);
 typedef const char* (*fn_class_get_name)(void* klass);
+typedef void* (*fn_method_get_ret_type)(void* method);
+typedef void* (*fn_class_from_type)(void* type);
+typedef void* (*fn_object_unbox)(void* obj);
+typedef uint32_t (*fn_gchandle_new)(void* obj, uint8_t pinned);
+typedef uint32_t (*fn_gchandle_new_weak)(void* obj, uint8_t track_resurrection);
+typedef void* (*fn_gchandle_get_target)(uint32_t gchandle);
+typedef void (*fn_gchandle_free)(uint32_t gchandle);
+typedef void* (*fn_class_get_parent)(void* klass);
 static fn_class_get_elem_cls p_cls_get_elem_cls = NULL;
+static fn_class_get_parent p_cls_get_parent = NULL;
 static fn_class_is_vt p_cls_is_vt = NULL;
 static fn_arr_elem_size p_arr_elem_size = NULL;
 static fn_cls_arr_elem_size p_cls_arr_elem_size = NULL;
+static fn_cls_inst_size p_cls_inst_size = NULL;
 static fn_class_get_nested_types p_cls_get_nested = NULL;
 static fn_class_get_name p_cls_get_name = NULL;
+static fn_method_get_ret_type p_m_get_ret_type = NULL;
+static fn_class_from_type p_cls_from_type = NULL;
+static fn_object_unbox p_obj_unbox = NULL;
+static fn_gchandle_new p_gch_new = NULL;
+static fn_gchandle_new_weak p_gch_new_weak = NULL;
+static fn_gchandle_get_target p_gch_get_target = NULL;
+static fn_gchandle_free p_gch_free = NULL;
 
 // UnityEngine Core / UI / TMP method infos (invoked via p_runtime_invoke or direct ABI-safe _Injected fns)
 static void* g_cls_gameobject = NULL;
@@ -347,7 +365,7 @@ static int json_get_str(const char* src, const char* key, char* out, size_t cap)
 
 static int json_read_str_array(const char* src, const char* key, char* flat_out, int max_items, int stride) {
     const char* p = json_find_key(src, key);
-    if (!p || *p != '[') return 0;
+    if (!p || *p != '[') return -1;
     p++;
     int cnt = 0;
     while (*p && *p != ']' && cnt < max_items) {
@@ -355,6 +373,22 @@ static int json_read_str_array(const char* src, const char* key, char* flat_out,
         if (*p != '"') break;
         p = json_read_str_val(p, flat_out + (size_t)cnt * (size_t)stride, (size_t)stride);
         cnt++;
+    }
+    return cnt;
+}
+
+static int json_read_int6(const char* src, const char* key, int out[6]) {
+    for (int i = 0; i < 6; i++) out[i] = 0;
+    const char* p = json_find_key(src, key);
+    if (!p || *p != '[') return 0;
+    p++;
+    int cnt = 0;
+    while (*p && *p != ']' && cnt < 6) {
+        while (*p && *p != '-' && !isdigit((unsigned char)*p) && *p != ']') p++;
+        if (*p == ']' || !*p) break;
+        out[cnt++] = atoi(p);
+        if (*p == '-') p++;
+        while (isdigit((unsigned char)*p)) p++;
     }
     return cnt;
 }
@@ -404,6 +438,166 @@ static char g_allowed_equips[MAX_ALLOWED_EQUIPS][STR_ITEM_STRIDE];
 static int  g_allowed_equips_cnt = 0;
 static char g_allowed_amulets[MAX_ALLOWED_AMULETS][STR_ITEM_STRIDE];
 static int  g_allowed_amulets_cnt = 0;
+static char g_allowed_engages[MAX_ALLOWED_CHARS][STR_CHAR_STRIDE];
+static int  g_allowed_engages_cnt = 0;
+
+// Complete 8-system Guild Quest Ex era caps & read-only per-character projection cache
+typedef struct {
+    char  id[STR_CHAR_STRIDE];
+    int   is_main;
+    int   lv, cl, sc, en, al, bp;
+    int   tot[6], lvs[6], bls[6], tbv[6], tbp[6], mbp[6], fav[6], cls[6], tbs[6];
+    void* cached_status_orig;
+    void* cached_status_clone;
+    void* cached_char_orig;
+    void* cached_char_clone;
+} GxCharProj;
+
+static int g_gx_max_char_lv = 120;
+static int g_gx_class_caps[9] = { 0, 4, 4, 4, 4, 4, 4, 4, 4 };
+static int g_gx_allow_add_link = 1;
+static int g_gx_allow_mb_class_attr = 1;
+static int g_gx_allow_super_enchant = 1;
+
+static GxCharProj g_gx_projs[MAX_ALLOWED_CHARS];
+static int g_gx_proj_cnt = 0;
+static int g_gx_proj_sched_id = -1;
+#define MAX_GX_PINS 2048
+static uint32_t g_gx_pins[MAX_GX_PINS];
+static int g_gx_pin_cnt = 0;
+
+static void*  g_cached_amulet_orig = NULL;
+static void*  g_cached_amulet_filt = NULL;
+static int    g_cached_amulet_sched = -1;
+
+static void gx_pin_obj(void* obj) {
+    if (!obj || !p_gch_new || g_gx_pin_cnt >= MAX_GX_PINS) return;
+    uint32_t h = p_gch_new(obj, 0);
+    if (h) g_gx_pins[g_gx_pin_cnt++] = h;
+}
+
+static void gx_clear_proj_clones(void) {
+    if (p_gch_free) {
+        for (int i = 0; i < g_gx_pin_cnt; i++) {
+            if (g_gx_pins[i]) p_gch_free(g_gx_pins[i]);
+        }
+    }
+    g_gx_pin_cnt = 0;
+    g_cached_amulet_orig = NULL;
+    g_cached_amulet_filt = NULL;
+    g_cached_amulet_sched = -1;
+    for (int i = 0; i < g_gx_proj_cnt; i++) {
+        g_gx_projs[i].cached_status_orig = NULL;
+        g_gx_projs[i].cached_status_clone = NULL;
+        g_gx_projs[i].cached_char_orig = NULL;
+        g_gx_projs[i].cached_char_clone = NULL;
+    }
+}
+
+static int cmp_str_char(const void* a, const void* b);
+
+static int cmp_gx_proj(const void* a, const void* b) {
+    return strcmp(((const GxCharProj*)a)->id, ((const GxCharProj*)b)->id);
+}
+
+static GxCharProj* find_gx_proj(const char* cid) {
+    if (!cid || !cid[0] || g_gx_proj_cnt <= 0) return NULL;
+    GxCharProj key;
+    snprintf(key.id, sizeof(key.id), "%s", cid);
+    return (GxCharProj*)bsearch(&key, g_gx_projs, (size_t)g_gx_proj_cnt, sizeof(GxCharProj), cmp_gx_proj);
+}
+
+static void parse_era_caps_json(const char* buf) {
+    const char* ec = json_find_key(buf, "era_caps");
+    if (!ec || *ec != '{') return;
+    g_gx_max_char_lv = json_get_int(ec, "max_char_level", g_gx_max_char_lv);
+    if (g_gx_max_char_lv < 100 || g_gx_max_char_lv > 120) g_gx_max_char_lv = 120;
+    g_gx_allow_add_link = json_get_bool(ec, "allow_additional_link", g_gx_allow_add_link);
+    g_gx_allow_mb_class_attr = json_get_bool(ec, "allow_memory_book_class_attr", g_gx_allow_mb_class_attr);
+    g_gx_allow_super_enchant = json_get_bool(ec, "allow_super_enchant", g_gx_allow_super_enchant);
+    const char* cc = json_find_key(ec, "class_up_caps");
+    if (cc && *cc == '{') {
+        const char* cb = strchr(cc, '}');
+        char cc_buf[128];
+        size_t clen = cb ? (size_t)(cb - cc + 1) : strlen(cc);
+        if (clen >= sizeof(cc_buf)) clen = sizeof(cc_buf) - 1;
+        memcpy(cc_buf, cc, clen);
+        cc_buf[clen] = '\0';
+        for (int st = 1; st <= 8; st++) {
+            char ks[4];
+            snprintf(ks, sizeof(ks), "%d", st);
+            g_gx_class_caps[st] = json_get_int(cc_buf, ks, 4);
+        }
+    }
+}
+
+static void sync_gx_era_projection(void) {
+    char* buf = (char*)malloc(262144);
+    if (!buf) return;
+    int n = plat_http_local("GET", "/offline/guild_ex/era_projection", NULL, buf, 262144);
+    if (n > 0) {
+        const char* s = buf;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (s[0] == '{') {
+            gx_clear_proj_clones();
+            parse_era_caps_json(s);
+            int ng = json_read_str_array(s, "allowed_engages", (char*)g_allowed_engages, MAX_ALLOWED_CHARS, STR_CHAR_STRIDE);
+            if (ng >= 0) {
+                g_allowed_engages_cnt = ng;
+                if (ng > 1) qsort(g_allowed_engages, (size_t)ng, STR_CHAR_STRIDE, cmp_str_char);
+            }
+            g_gx_proj_cnt = 0;
+            const char* p = json_find_key(s, "chars");
+            if (p && *p == '[') {
+                p++;
+                while (*p && *p != ']' && g_gx_proj_cnt < MAX_ALLOWED_CHARS) {
+                    const char* ob = strchr(p, '{');
+                    if (!ob) break;
+                    const char* cb = strchr(ob, '}');
+                    if (!cb) break;
+                    size_t len = (size_t)(cb - ob + 1);
+                    char item[768];
+                    if (len >= sizeof(item)) len = sizeof(item) - 1;
+                    memcpy(item, ob, len);
+                    item[len] = '\0';
+                    GxCharProj* cp = &g_gx_projs[g_gx_proj_cnt];
+                    memset(cp, 0, sizeof(*cp));
+                    json_get_str(item, "id", cp->id, sizeof(cp->id));
+                    if (cp->id[0] != '\0') {
+                        cp->is_main = json_get_int(item, "m", 1);
+                        cp->lv = json_get_int(item, "lv", 100);
+                        cp->cl = json_get_int(item, "cl", 0);
+                        cp->sc = json_get_int(item, "sc", 5);
+                        cp->en = json_get_int(item, "en", 0);
+                        cp->al = json_get_int(item, "al", 0);
+                        cp->bp = json_get_int(item, "bp", 1000);
+                        json_read_int6(item, "tot", cp->tot);
+                        json_read_int6(item, "lvs", cp->lvs);
+                        json_read_int6(item, "bls", cp->bls);
+                        json_read_int6(item, "tbv", cp->tbv);
+                        json_read_int6(item, "tbp", cp->tbp);
+                        json_read_int6(item, "mbp", cp->mbp);
+                        json_read_int6(item, "fav", cp->fav);
+                        json_read_int6(item, "cls", cp->cls);
+                        json_read_int6(item, "tbs", cp->tbs);
+                        g_gx_proj_cnt++;
+                    }
+                    p = cb + 1;
+                    while (*p == ',' || *p == ' ' || *p == '\r' || *p == '\n') p++;
+                    if (*p == ']') break;
+                }
+                if (g_gx_proj_cnt > 1) {
+                    qsort(g_gx_projs, (size_t)g_gx_proj_cnt, sizeof(GxCharProj), cmp_gx_proj);
+                }
+            }
+            g_gx_proj_sched_id = g_gx_schedule_id;
+            plat_log("[v6ui] Synced era_projection sched=%d v%s Lv%d projs=%d engages=%d link=%d mbAttr=%d superEnch=%d",
+                     g_gx_schedule_id, g_gx_version, g_gx_max_char_lv, g_gx_proj_cnt, g_allowed_engages_cnt,
+                     g_gx_allow_add_link, g_gx_allow_mb_class_attr, g_gx_allow_super_enchant);
+        }
+    }
+    free(buf);
+}
 
 static int g_ev_loaded = 0;
 static char g_active_event_id[48] = "Eve_Story_115";
@@ -437,20 +631,27 @@ static void parse_gx_state_json(const char* buf, int parse_schedules) {
         g_gx_scores[3] = json_get_int(sc, "3", 0);
     }
 
+    parse_era_caps_json(buf);
+
     int nc = json_read_str_array(buf, "allowed_chars", (char*)g_allowed_chars, MAX_ALLOWED_CHARS, STR_CHAR_STRIDE);
-    if (nc > 0) {
+    if (nc >= 0) {
         g_allowed_chars_cnt = nc;
-        qsort(g_allowed_chars, (size_t)nc, STR_CHAR_STRIDE, cmp_str_char);
+        if (nc > 1) qsort(g_allowed_chars, (size_t)nc, STR_CHAR_STRIDE, cmp_str_char);
     }
     int ne = json_read_str_array(buf, "allowed_equips", (char*)g_allowed_equips, MAX_ALLOWED_EQUIPS, STR_ITEM_STRIDE);
-    if (ne > 0) {
+    if (ne >= 0) {
         g_allowed_equips_cnt = ne;
-        qsort(g_allowed_equips, (size_t)ne, STR_ITEM_STRIDE, cmp_str_char);
+        if (ne > 1) qsort(g_allowed_equips, (size_t)ne, STR_ITEM_STRIDE, cmp_str_char);
     }
     int na = json_read_str_array(buf, "allowed_amulets", (char*)g_allowed_amulets, MAX_ALLOWED_AMULETS, STR_ITEM_STRIDE);
-    if (na > 0) {
+    if (na >= 0) {
         g_allowed_amulets_cnt = na;
-        qsort(g_allowed_amulets, (size_t)na, STR_ITEM_STRIDE, cmp_str_char);
+        if (na > 1) qsort(g_allowed_amulets, (size_t)na, STR_ITEM_STRIDE, cmp_str_char);
+    }
+    int ng = json_read_str_array(buf, "allowed_engages", (char*)g_allowed_engages, MAX_ALLOWED_CHARS, STR_CHAR_STRIDE);
+    if (ng >= 0) {
+        g_allowed_engages_cnt = ng;
+        if (ng > 1) qsort(g_allowed_engages, (size_t)ng, STR_CHAR_STRIDE, cmp_str_char);
     }
 
     if (parse_schedules) {
@@ -763,9 +964,15 @@ static void refresh_gx_ui_labels(void) {
         set_btn_label(g_gx_btn_force[f], buf);
     }
     if (g_gx_btn_era) {
-        if (is_en_lang()) snprintf(buf, sizeof(buf), "Era Lock: %s", g_gx_era_lock ? "ON" : "OFF");
-        else if (is_tw_lang()) snprintf(buf, sizeof(buf), "\xE7\x95\xB6\xE6\x99\x82\xE7\x92\xB0\xE5\xA2\x83: %s", g_gx_era_lock ? "ON" : "OFF");
-        else snprintf(buf, sizeof(buf), "\xE5\xBD\x93\xE6\x99\x82\xE7\x92\xB0\xE5\xA2\x83: %s", g_gx_era_lock ? "ON" : "OFF");
+        if (g_gx_era_lock) {
+            if (is_en_lang()) snprintf(buf, sizeof(buf), "Era: ON Lv%d", g_gx_max_char_lv);
+            else if (is_tw_lang()) snprintf(buf, sizeof(buf), "\xE7\x95\xB6\xE6\x99\x82\xE7\x92\xB0\xE5\xA2\x83: ON Lv%d", g_gx_max_char_lv);
+            else snprintf(buf, sizeof(buf), "\xE5\xBD\x93\xE6\x99\x82\xE7\x92\xB0\xE5\xA2\x83: ON Lv%d", g_gx_max_char_lv);
+        } else {
+            if (is_en_lang()) snprintf(buf, sizeof(buf), "Era Lock: OFF");
+            else if (is_tw_lang()) snprintf(buf, sizeof(buf), "\xE7\x95\xB6\xE6\x99\x82\xE7\x92\xB0\xE5\xA2\x83: OFF");
+            else snprintf(buf, sizeof(buf), "\xE5\xBD\x93\xE6\x99\x82\xE7\x92\xB0\xE5\xA2\x83: OFF");
+        }
         set_btn_label(g_gx_btn_era, buf);
     }
     int max_page = (g_gx_sched_count > 0) ? ((g_gx_sched_count - 1) / 10) : 0;
@@ -870,7 +1077,7 @@ static void build_gx_ingame_ui(void* beh) {
     g_gx_btn_force[1] = clone_button(tpl, root_tr,  -65.0f, 316.0f, 108.0f, 40.0f, 0.92f, "Zenith");
     g_gx_btn_force[2] = clone_button(tpl, root_tr,   50.0f, 316.0f, 108.0f, 40.0f, 0.92f, "Origin");
     g_gx_btn_force[3] = clone_button(tpl, root_tr,  165.0f, 316.0f, 108.0f, 40.0f, 0.92f, "Nadir");
-    g_gx_btn_era      = clone_button(tpl, root_tr,  325.0f, 316.0f, 185.0f, 40.0f, 0.92f, "Era: ON");
+    g_gx_btn_era      = clone_button(tpl, root_tr,  332.0f, 316.0f, 204.0f, 40.0f, 0.92f, "Era: ON");
 
     reg_btn(g_gx_btn_round,    1, ACT_GX_TOGGLE_PANEL, 0);
     reg_btn(g_gx_btn_force[1], 1, ACT_GX_SET_FORCE, 1);
@@ -884,11 +1091,29 @@ static void build_gx_ingame_ui(void* beh) {
              g_gx_schedule_id, g_gx_round_no, g_gx_version, g_gx_sched_count, g_gx_era_lock);
 }
 
+static volatile int g_in_gx_battle = 0;
+static uint32_t g_gx_battle_weak_gch = 0;
+static uint32_t g_gx_battle_ctrl_weak_gch = 0;
+
+static void clear_gx_battle_state(void) {
+    g_in_gx_battle = 0;
+    if (g_gx_battle_weak_gch && p_gch_free) {
+        p_gch_free(g_gx_battle_weak_gch);
+    }
+    g_gx_battle_weak_gch = 0;
+    if (g_gx_battle_ctrl_weak_gch && p_gch_free) {
+        p_gch_free(g_gx_battle_ctrl_weak_gch);
+    }
+    g_gx_battle_ctrl_weak_gch = 0;
+}
+
 static void hook_GuildQuestExBehaviour_PeriodInitialize(void* self, void* method) {
     (void)method;
     if (!self) return;
+    clear_gx_battle_state();
     g_in_guild_ex_page = 1;
     sync_guild_ex_state();
+    sync_gx_era_projection();
     sync_join_guild_ex_scores(self);
 
     if (g_cur_gx_beh != self) {
@@ -998,7 +1223,7 @@ static size_t g_off_eqa_eq_id = 0;
 static size_t g_off_ama_am_id = 0;
 
 static void filter_list_by_str_field(void* list, size_t elem_str_off, const char* sorted_base, int sorted_cnt, int stride, const char* tag) {
-    if (!list || !elem_str_off || sorted_cnt <= 0 || !p_object_get_class) return;
+    if (!list || !elem_str_off || !p_object_get_class) return;
     void* lcls = p_object_get_class(list);
     void* f_items = lcls ? p_class_get_field_from_name(lcls, "_items") : NULL;
     void* f_size  = lcls ? p_class_get_field_from_name(lcls, "_size") : NULL;
@@ -1021,15 +1246,17 @@ static void filter_list_by_str_field(void* list, size_t elem_str_off, const char
 
         uint8_t* data = (uint8_t*)arr + 32;
         int32_t w = 0;
-        for (int32_t i = 0; i < cnt; i++) {
-            uint8_t* slot = data + (size_t)i * (size_t)esz;
-            void* id_str = *(void**)(slot + uoff);
-            if (!id_str) continue;
-            char buf[64];
-            hook_common_str_to_utf8(id_str, buf, sizeof(buf));
-            if (is_in_sorted_list(buf, sorted_base, sorted_cnt, stride)) {
-                if (w != i) memmove(data + (size_t)w * (size_t)esz, slot, (size_t)esz);
-                w++;
+        if (sorted_cnt > 0 && sorted_base) {
+            for (int32_t i = 0; i < cnt; i++) {
+                uint8_t* slot = data + (size_t)i * (size_t)esz;
+                void* id_str = *(void**)(slot + uoff);
+                if (!id_str) continue;
+                char buf[64];
+                hook_common_str_to_utf8(id_str, buf, sizeof(buf));
+                if (is_in_sorted_list(buf, sorted_base, sorted_cnt, stride)) {
+                    if (w != i) memmove(data + (size_t)w * (size_t)esz, slot, (size_t)esz);
+                    w++;
+                }
             }
         }
         if (w < cnt) memset(data + (size_t)w * (size_t)esz, 0, (size_t)(cnt - w) * (size_t)esz);
@@ -1041,14 +1268,16 @@ static void filter_list_by_str_field(void* list, size_t elem_str_off, const char
 
     void** elems = (void**)((uint8_t*)arr + 32);
     int32_t w = 0;
-    for (int32_t i = 0; i < cnt; i++) {
-        void* el = elems[i];
-        if (!el) continue;
-        void* id_str = *(void**)((uint8_t*)el + elem_str_off);
-        char buf[64];
-        hook_common_str_to_utf8(id_str, buf, sizeof(buf));
-        if (is_in_sorted_list(buf, sorted_base, sorted_cnt, stride)) {
-            elems[w++] = el;
+    if (sorted_cnt > 0 && sorted_base) {
+        for (int32_t i = 0; i < cnt; i++) {
+            void* el = elems[i];
+            if (!el) continue;
+            void* id_str = *(void**)((uint8_t*)el + elem_str_off);
+            char buf[64];
+            hook_common_str_to_utf8(id_str, buf, sizeof(buf));
+            if (is_in_sorted_list(buf, sorted_base, sorted_cnt, stride)) {
+                elems[w++] = el;
+            }
         }
     }
     for (int32_t i = w; i < cnt; i++) elems[i] = NULL;
@@ -1177,13 +1406,759 @@ static void* hook_EquipChangePopup_GetAmuletAccessors(void* self, void* method) 
     if (!self || !p_am_get_list) return NULL;
     int32_t at = g_off_ecp_am_type ? *(int32_t*)((uint8_t*)self + g_off_ecp_am_type) : 0;
     void* list = p_am_get_list(at, NULL);
-    if (list && is_gx_page_active() && g_gx_era_lock && g_allowed_amulets_cnt > 0) {
+    // NOTE: Must still filter when g_allowed_amulets_cnt == 0 (Rounds 1-3 had 0 amulets released!)
+    if (list && is_gx_page_active() && g_gx_era_lock && g_gx_loaded) {
         filter_list_by_str_field(list, g_off_ama_am_id, (const char*)g_allowed_amulets, g_allowed_amulets_cnt, STR_ITEM_STRIDE, "amulet");
     }
     int32_t cnt = list_get_size(list);
     if (g_off_ecp_fmax) *(int32_t*)((uint8_t*)self + g_off_ecp_fmax) = cnt;
     if (g_off_ecp_fcnt) *(int32_t*)((uint8_t*)self + g_off_ecp_fcnt) = cnt;
     return list;
+}
+
+// ---- 7d. Complete 8-System Non-Destructive Guild Quest Ex Era Rollback Hooks ----
+// Covers BOTH Guild Quest Ex formation UI and live BattleScene without mutating permanent player assets.
+
+static void*  g_cls_guild_quest_master = NULL;
+static size_t g_off_mr_quest_model = 0;
+static size_t g_off_mr_book_attr_dict = 0;
+static size_t g_off_qm_quest_type = 0;
+static size_t g_off_gqm_guild_quest_type = 0;
+static void*  g_cls_book_attr_val = NULL;
+static void*  g_mi_book_attr_val_ctor = NULL;
+
+static size_t g_off_uacs_dict = 0;
+static size_t g_off_uamc_dict = 0;
+static size_t g_off_uasc_dict = 0;
+static size_t g_off_uaee_dict = 0;
+
+static void*  g_cls_list_main_char = NULL;
+static void*  g_mi_list_main_ctor = NULL;
+static void*  g_mi_list_main_add = NULL;
+static void*  g_cls_list_supp_char = NULL;
+static void*  g_mi_list_supp_ctor = NULL;
+static void*  g_mi_list_supp_add = NULL;
+static void*  g_cls_list_enchant = NULL;
+static void*  g_mi_list_enchant_ctor = NULL;
+static void*  g_mi_list_enchant_add = NULL;
+static void*  g_cls_list_engage_skill = NULL;
+static void*  g_mi_list_engage_ctor = NULL;
+
+// UserCharacterStatus & UserCharacterStatusList field offsets
+static size_t g_off_ucs_hp = 0, g_off_ucs_patk = 0, g_off_ucs_pdef = 0;
+static size_t g_off_ucs_matk = 0, g_off_ucs_mdef = 0, g_off_ucs_dex = 0;
+static size_t g_off_ucsl_sub[9] = { 0 }; // tot, lvs, bls, tbv, tbp, mbp, fav, cls, tbs
+
+// UserMainCharacter & UserSupportCharacter & UserEquipmentEnchantEffect field offsets
+static size_t g_off_umc_cid = 0, g_off_umc_bp = 0, g_off_umc_lv = 0, g_off_umc_sc = 0;
+static size_t g_off_umc_cl = 0, g_off_umc_eng = 0, g_off_umc_lock = 0, g_off_umc_new = 0;
+static size_t g_off_usc_cid = 0, g_off_usc_link = 0, g_off_usc_bp = 0, g_off_usc_lv = 0;
+static size_t g_off_usc_cl = 0, g_off_usc_new = 0, g_off_usc_addlink = 0;
+static size_t g_off_uee_status_type = 0;
+
+// ClassUp & Engage direct reflection helpers (zero trampoline required)
+typedef void* (*fn_dsu_getter)(void* method);
+typedef void* (*fn_cu_get_lvl_param)(void* ds, int32_t char_type, int32_t lv, int32_t soldier_type, void* method);
+typedef void* (*fn_skill_get_acc)(void* skill_grp_id, int32_t lv, void* method);
+typedef void* (*fn_eds_get_skills)(void* ds, void* char_id, void* method);
+static fn_dsu_getter p_dsu_get_classup = NULL;
+static fn_cu_get_lvl_param p_cu_get_lvl_param = NULL;
+static fn_skill_get_acc p_skill_get_acc = NULL;
+static size_t g_off_culpm_skill_grp_id = 0;
+static fn_dsu_getter p_dsu_get_engage = NULL;
+static fn_eds_get_skills p_eds_get_skills = NULL;
+static fn_dsu_getter p_dsu_get_profile = NULL;
+static size_t g_off_uapds_profile = 0;
+static size_t g_off_upm_engaged_list = 0;
+
+// Early BattleScene Guild Ex arming (BattleController.SetupModelRoot runs BEFORE ModelRoot.SetupPartyModel!)
+static void*  g_cls_model_root = NULL;
+static void*  g_cls_quest_cache = NULL;
+static void*  g_mi_model_root_ctor2 = NULL;
+static size_t g_off_bc_model_root = 0;
+static void*  g_mi_core_get_cm = NULL;
+static size_t g_off_cm_def_cache = 0;
+static size_t g_off_qc_qtype = 0;
+static size_t g_off_qc_qid = 0;
+typedef void* (*fn_qds_get_quest)(void* ds, int32_t qtype, void* qid, void* method);
+static fn_dsu_getter p_dsu_get_quest = NULL;
+static fn_qds_get_quest p_qds_get_quest = NULL;
+
+// Unified AmuletHelper.GetUserAmuletList era filter
+static fn_dsu_getter p_dsu_get_amulet = NULL;
+static size_t g_off_uaad_dict = 0;
+static size_t g_off_ua_master_id = 0;
+static void*  g_cls_dict_amulet = NULL;
+static void*  g_mi_dict_amulet_ctor = NULL;
+static void*  g_mi_dict_amulet_add = NULL;
+
+// Adventure Movie double-scaling fix (prevents 20:9 AdjustScale + Utility.GetScreenRatio clipping burned-in TW/EN subtitles)
+static void*  g_cls_adjust_scale = NULL;
+static void*  g_mi_beh_set_enabled = NULL;
+static void*  g_mi_asm_get_inst = NULL;
+static void*  g_mi_asm_set_node = NULL;
+static size_t g_off_abmd_kind = 0;
+static size_t g_off_abmd_skip = 0;
+static size_t g_off_abmd_coro = 0;
+static void*  g_mi_abmd_play_coro = NULL;
+
+static int is_gx_battle_active(void) {
+    if (!g_in_gx_battle) return 0;
+    if (g_gx_battle_ctrl_weak_gch && p_gch_get_target) {
+        void* bc = p_gch_get_target(g_gx_battle_ctrl_weak_gch);
+        if (!bc
+            || (g_off_obj_cached_ptr && *(void**)((uint8_t*)bc + g_off_obj_cached_ptr) == NULL)
+            || (g_off_bc_model_root && *(void**)((uint8_t*)bc + g_off_bc_model_root) == NULL)) {
+            clear_gx_battle_state();
+            return 0;
+        }
+    }
+    if (g_gx_battle_weak_gch && p_gch_get_target && g_off_mr_quest_model) {
+        void* mr = p_gch_get_target(g_gx_battle_weak_gch);
+        if (!mr || *(void**)((uint8_t*)mr + g_off_mr_quest_model) == NULL) {
+            clear_gx_battle_state();
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_gx_era_active(void) {
+    return (is_gx_page_active() || is_gx_battle_active()) && g_gx_era_lock && g_gx_proj_cnt > 0;
+}
+
+static void* shallow_clone_il2cpp_obj(void* orig) {
+    if (!orig || !p_object_get_class || !p_object_new || !p_cls_inst_size) return NULL;
+    void* cls = p_object_get_class(orig);
+    if (!cls) return NULL;
+    int32_t isz = p_cls_inst_size(cls);
+    if (isz <= (int32_t)(2 * sizeof(void*)) || isz > 4096) return NULL;
+    void* cl = p_object_new(cls);
+    if (!cl) return NULL;
+    memcpy((uint8_t*)cl + 2 * sizeof(void*), (uint8_t*)orig + 2 * sizeof(void*), (size_t)isz - 2 * sizeof(void*));
+    return cl;
+}
+
+static void* make_empty_obj(void* cls, void* ctor0) {
+    if (!cls || !p_object_new) return NULL;
+    void* obj = p_object_new(cls);
+    if (obj && ctor0) invoke_0(ctor0, obj);
+    return obj;
+}
+
+// Generic-safe O(1)/zero-AOT-stripping Dictionary<TKey, TValue> lookups via _entries/_count
+typedef struct {
+    void*   arr;
+    int32_t cnt;
+    int32_t esz;
+    size_t  uoff_hc;
+    size_t  uoff_key;
+    size_t  uoff_val;
+} DictEntriesView;
+
+static int dict_open_entries(void* dict, DictEntriesView* out) {
+    memset(out, 0, sizeof(*out));
+    if (!dict || !p_object_get_class || !p_cls_get_elem_cls || !p_arr_elem_size) return 0;
+    void* dcls = p_object_get_class(dict);
+    void* f_ent = dcls ? p_class_get_field_from_name(dcls, "_entries") : NULL;
+    void* f_cnt = dcls ? p_class_get_field_from_name(dcls, "_count") : NULL;
+    if (!f_ent || !f_cnt) return 0;
+    void* arr = *(void**)((uint8_t*)dict + p_field_get_offset(f_ent));
+    int32_t cnt = *(int32_t*)((uint8_t*)dict + p_field_get_offset(f_cnt));
+    if (!arr || cnt <= 0 || cnt > 65536) return 0;
+    void* acls = p_object_get_class(arr);
+    void* ecls = acls ? p_cls_get_elem_cls(acls) : NULL;
+    if (!ecls) return 0;
+    int32_t esz = p_arr_elem_size(acls);
+    if (esz <= 0 && p_cls_arr_elem_size) esz = p_cls_arr_elem_size(ecls);
+    void* f_hc  = p_class_get_field_from_name(ecls, "hashCode");
+    void* f_key = p_class_get_field_from_name(ecls, "key");
+    void* f_val = p_class_get_field_from_name(ecls, "value");
+    if (esz <= 0 || !f_hc || !f_key || !f_val) return 0;
+    size_t hdr = 2 * sizeof(void*);
+    out->arr = arr;
+    out->cnt = cnt;
+    out->esz = esz;
+    out->uoff_hc  = p_field_get_offset(f_hc)  >= hdr ? p_field_get_offset(f_hc)  - hdr : 0;
+    out->uoff_key = p_field_get_offset(f_key) >= hdr ? p_field_get_offset(f_key) - hdr : 0;
+    out->uoff_val = p_field_get_offset(f_val) >= hdr ? p_field_get_offset(f_val) - hdr : 0;
+    return 1;
+}
+
+static void* dict_find_str(void* dict, void* key_str) {
+    if (!dict || !key_str) return NULL;
+    // Fast path: IL2CPP compiled ContainsKey + get_Item (O(1) hash lookup)
+    if (p_object_get_class && p_runtime_invoke && p_obj_unbox) {
+        void* dcls = p_object_get_class(dict);
+        void* m_ck = dcls ? p_class_get_method_from_name(dcls, "ContainsKey", 1) : NULL;
+        void* m_gi = dcls ? p_class_get_method_from_name(dcls, "get_Item", 1) : NULL;
+        if (m_ck && m_gi) {
+            void* boxed = invoke_1(m_ck, dict, key_str);
+            if (!boxed || !*(uint8_t*)p_obj_unbox(boxed)) return NULL;
+            return invoke_1(m_gi, dict, key_str);
+        }
+    }
+    // Fallback: direct _entries scan (works even if ContainsKey was AOT-stripped)
+    DictEntriesView dv;
+    if (!dict_open_entries(dict, &dv)) return NULL;
+    char want[64];
+    hook_common_str_to_utf8(key_str, want, sizeof(want));
+    uint8_t* data = (uint8_t*)dv.arr + 32;
+    for (int32_t i = 0; i < dv.cnt; i++) {
+        uint8_t* slot = data + (size_t)i * (size_t)dv.esz;
+        if (*(int32_t*)(slot + dv.uoff_hc) < 0) continue;
+        void* ks = *(void**)(slot + dv.uoff_key);
+        if (!ks) continue;
+        char cur[64];
+        hook_common_str_to_utf8(ks, cur, sizeof(cur));
+        if (strcmp(cur, want) == 0) return *(void**)(slot + dv.uoff_val);
+    }
+    return NULL;
+}
+
+static void* dict_find_i32(void* dict, int32_t key) {
+    DictEntriesView dv;
+    if (!dict_open_entries(dict, &dv)) return NULL;
+    uint8_t* data = (uint8_t*)dv.arr + 32;
+    for (int32_t i = 0; i < dv.cnt; i++) {
+        uint8_t* slot = data + (size_t)i * (size_t)dv.esz;
+        if (*(int32_t*)(slot + dv.uoff_hc) < 0) continue;
+        if (*(int32_t*)(slot + dv.uoff_key) == key) return *(void**)(slot + dv.uoff_val);
+    }
+    return NULL;
+}
+
+static void* dict_find_i64(void* dict, int64_t key) {
+    DictEntriesView dv;
+    if (!dict_open_entries(dict, &dv)) return NULL;
+    uint8_t* data = (uint8_t*)dv.arr + 32;
+    for (int32_t i = 0; i < dv.cnt; i++) {
+        uint8_t* slot = data + (size_t)i * (size_t)dv.esz;
+        if (*(int32_t*)(slot + dv.uoff_hc) < 0) continue;
+        if (*(int64_t*)(slot + dv.uoff_key) == key) return *(void**)(slot + dv.uoff_val);
+    }
+    return NULL;
+}
+
+static int is_qm_guild_quest_ex(void* qm) {
+    if (!qm || !g_off_qm_quest_type || !g_off_gqm_guild_quest_type) return 0;
+    if (*(int32_t*)((uint8_t*)qm + g_off_qm_quest_type) != 9) return 0;
+    if (!p_object_get_class || !g_cls_guild_quest_master || p_object_get_class(qm) != g_cls_guild_quest_master) return 0;
+    return *(int32_t*)((uint8_t*)qm + g_off_gqm_guild_quest_type) == 2;
+}
+
+static int detect_pending_gx_battle_from_cache(void) {
+    if (!g_mi_core_get_cm || !g_off_cm_def_cache || !g_cls_quest_cache || !g_off_qc_qtype || !g_off_qc_qid || !p_dsu_get_quest || !p_qds_get_quest) {
+        return 0;
+    }
+    void* cm = invoke_0(g_mi_core_get_cm, NULL);
+    if (!cm) return 0;
+    void* def_cache = *(void**)((uint8_t*)cm + g_off_cm_def_cache);
+    if (!def_cache || !p_object_get_class) return 0;
+    void* ccls = p_object_get_class(def_cache);
+    void* f_dict = ccls ? p_class_get_field_from_name(ccls, "_caches") : NULL;
+    if (!f_dict) return 0;
+    void* dict = *(void**)((uint8_t*)def_cache + p_field_get_offset(f_dict));
+    // Cache<CacheKey>._caches is Dictionary<string, object>; match QuestCache by exact runtime class.
+    void* qc = NULL;
+    DictEntriesView dv;
+    if (dict_open_entries(dict, &dv)) {
+        uint8_t* data = (uint8_t*)dv.arr + 32;
+        for (int32_t i = 0; i < dv.cnt; i++) {
+            uint8_t* slot = data + (size_t)i * (size_t)dv.esz;
+            if (*(int32_t*)(slot + dv.uoff_hc) < 0) continue;
+            void* val = *(void**)(slot + dv.uoff_val);
+            if (val && p_object_get_class(val) == g_cls_quest_cache) {
+                qc = val;
+                break;
+            }
+        }
+    }
+    if (!qc) return 0;
+    int32_t qtype = *(int32_t*)((uint8_t*)qc + g_off_qc_qtype);
+    if (qtype != 9) return 0;
+    void* qid = *(void**)((uint8_t*)qc + g_off_qc_qid);
+    if (!qid) return 0;
+    void* qds = p_dsu_get_quest(NULL);
+    if (!qds) return 0;
+    void* qm = p_qds_get_quest(qds, qtype, qid, NULL);
+    return is_qm_guild_quest_ex(qm);
+}
+
+// 1a. BattleScene.BattleController.SetupModelRoot() — arms g_in_gx_battle BEFORE ModelRoot.SetupPartyModel() builds units!
+static void hook_BattleController_SetupModelRoot(void* self, void* method) {
+    (void)method;
+    clear_gx_battle_state();
+    int is_gx = detect_pending_gx_battle_from_cache();
+    if (is_gx) {
+        g_in_gx_battle = 1;
+        if (g_gx_proj_cnt == 0 || g_gx_proj_sched_id != g_gx_schedule_id) {
+            sync_gx_era_projection();
+        }
+        plat_log("[v6ui] Armed Guild Quest Ex battle era BEFORE ModelRoot..ctor (sched=%d v%s era_lock=%d Lv%d)",
+                 g_gx_schedule_id, g_gx_version, g_gx_era_lock, g_gx_max_char_lv);
+    }
+    if (!self || !g_cls_model_root || !g_mi_model_root_ctor2 || !p_object_new || !p_runtime_invoke) return;
+    void* mr = p_object_new(g_cls_model_root);
+    if (!mr) return;
+    void* params[2] = { NULL, NULL };
+    void* exc = NULL;
+    p_runtime_invoke(g_mi_model_root_ctor2, mr, params, &exc);
+    if (exc) plat_log("[v6ui] WARN ModelRoot..ctor exc=%p", exc);
+    if (g_off_bc_model_root) {
+        *(void**)((uint8_t*)self + g_off_bc_model_root) = mr;
+    }
+    if (g_in_gx_battle && p_gch_new_weak) {
+        if (g_gx_battle_weak_gch && p_gch_free) {
+            p_gch_free(g_gx_battle_weak_gch);
+            g_gx_battle_weak_gch = 0;
+        }
+        if (g_gx_battle_ctrl_weak_gch && p_gch_free) {
+            p_gch_free(g_gx_battle_ctrl_weak_gch);
+            g_gx_battle_ctrl_weak_gch = 0;
+        }
+        g_gx_battle_weak_gch = p_gch_new_weak(mr, 0);
+        g_gx_battle_ctrl_weak_gch = p_gch_new_weak(self, 0);
+    }
+}
+
+// 1b. BattleScene.Model.ModelRoot.JudgeGuildQuestEx() — belt-and-suspenders lifecycle sync
+static uint8_t hook_ModelRoot_JudgeGuildQuestEx(void* self, void* method) {
+    (void)method;
+    uint8_t is_gx = 0;
+    if (self && g_off_mr_quest_model) {
+        void* qm = *(void**)((uint8_t*)self + g_off_mr_quest_model);
+        is_gx = is_qm_guild_quest_ex(qm) ? 1 : 0;
+    }
+    if (is_gx) {
+        if (!g_in_gx_battle) {
+            clear_gx_battle_state();
+            g_in_gx_battle = 1;
+            if (g_gx_proj_cnt == 0 || g_gx_proj_sched_id != g_gx_schedule_id) {
+                sync_gx_era_projection();
+            }
+            plat_log("[v6ui] Entered Guild Quest Ex battle (sched=%d v%s era_lock=%d Lv%d)",
+                     g_gx_schedule_id, g_gx_version, g_gx_era_lock, g_gx_max_char_lv);
+        }
+        if (p_gch_new_weak) {
+            void* cur_mr = (g_gx_battle_weak_gch && p_gch_get_target) ? p_gch_get_target(g_gx_battle_weak_gch) : NULL;
+            if (cur_mr != self) {
+                if (g_gx_battle_weak_gch && p_gch_free) p_gch_free(g_gx_battle_weak_gch);
+                g_gx_battle_weak_gch = p_gch_new_weak(self, 0);
+            }
+        }
+    } else if (g_in_gx_battle) {
+        clear_gx_battle_state();
+    }
+    return is_gx;
+}
+
+// 1c. Domains.User.Amulet.HelperMethod.AmuletHelper.GetUserAmuletList() — unified era amulet filter across all popups
+static void* hook_AmuletHelper_GetUserAmuletList(void* method) {
+    (void)method;
+    if (!p_dsu_get_amulet || !g_off_uaad_dict) return NULL;
+    void* ds = p_dsu_get_amulet(NULL);
+    if (!ds) return NULL;
+    void* orig = *(void**)((uint8_t*)ds + g_off_uaad_dict);
+    if (!orig || !is_gx_era_active() || !g_cls_dict_amulet || !g_mi_dict_amulet_ctor || !g_mi_dict_amulet_add || !g_off_ua_master_id) {
+        return orig;
+    }
+    if (g_cached_amulet_filt && g_cached_amulet_orig == orig && g_cached_amulet_sched == g_gx_proj_sched_id) {
+        return g_cached_amulet_filt;
+    }
+    void* filt = make_empty_obj(g_cls_dict_amulet, g_mi_dict_amulet_ctor);
+    if (!filt) return orig;
+    if (g_allowed_amulets_cnt > 0) {
+        DictEntriesView dv;
+        if (dict_open_entries(orig, &dv)) {
+            uint8_t* data = (uint8_t*)dv.arr + 32;
+            for (int32_t i = 0; i < dv.cnt; i++) {
+                uint8_t* slot = data + (size_t)i * (size_t)dv.esz;
+                if (*(int32_t*)(slot + dv.uoff_hc) < 0) continue;
+                int64_t key = *(int64_t*)(slot + dv.uoff_key);
+                void* val = *(void**)(slot + dv.uoff_val);
+                if (!val) continue;
+                void* mid_s = *(void**)((uint8_t*)val + g_off_ua_master_id);
+                if (!mid_s) continue;
+                char mid[STR_ITEM_STRIDE];
+                hook_common_str_to_utf8(mid_s, mid, sizeof(mid));
+                if (is_in_sorted_list(mid, (const char*)g_allowed_amulets, g_allowed_amulets_cnt, STR_ITEM_STRIDE)) {
+                    void* params[2] = { &key, val };
+                    void* exc = NULL;
+                    p_runtime_invoke(g_mi_dict_amulet_add, filt, params, &exc);
+                }
+            }
+        }
+    }
+    gx_pin_obj(filt);
+    g_cached_amulet_orig = orig;
+    g_cached_amulet_filt = filt;
+    g_cached_amulet_sched = g_gx_proj_sched_id;
+    return filt;
+}
+
+// 1d. Common.AdvBehaviourMovieDelegate.{SetMoviePlayNode,PlayMovie} — fix 20:9 double-scaling that cropped burned-in TW/EN subtitles
+static void hook_AdvBehaviourMovieDelegate_SetMoviePlayNode(void* self, void* node, void* method) {
+    (void)self; (void)method;
+    if (node && p_class_get_type && p_type_get_object && p_runtime_invoke) {
+        if (g_cls_adjust_scale && g_mi_go_getcomp && g_mi_beh_set_enabled) {
+            void* ty = p_type_get_object(p_class_get_type(g_cls_adjust_scale));
+            void* adj = ty ? invoke_1(g_mi_go_getcomp, node, ty) : NULL;
+            if (adj) {
+                uint8_t en = 0;
+                void* params[1] = { &en };
+                void* exc = NULL;
+                p_runtime_invoke(g_mi_beh_set_enabled, adj, params, &exc);
+            }
+        }
+        if (g_cls_recttransform && g_mi_go_getcomp && p_rt_set_sdelta) {
+            void* rty = p_type_get_object(p_class_get_type(g_cls_recttransform));
+            void* rt = rty ? invoke_1(g_mi_go_getcomp, node, rty) : NULL;
+            if (rt) {
+                Vec2 sz = { 1280.0f, 720.0f };
+                p_rt_set_sdelta(rt, &sz, NULL);
+            }
+        }
+        if (g_mi_go_get_tr && p_tr_set_scale) {
+            void* tr = invoke_0(g_mi_go_get_tr, node);
+            if (tr) {
+                Vec3 sc = { 1.0f, 1.0f, 1.0f };
+                p_tr_set_scale(tr, &sc, NULL);
+            }
+        }
+        plat_log("[v6ui] Normalized Adventure MoviePlayNode to 1280x720 (AdjustScale disabled, subtitle-safe)");
+    }
+    if (g_mi_asm_get_inst && g_mi_asm_set_node) {
+        void* inst = invoke_0(g_mi_asm_get_inst, NULL);
+        if (inst) invoke_1(g_mi_asm_set_node, inst, node);
+    }
+}
+
+static void hook_AdvBehaviourMovieDelegate_PlayMovie(void* self, void* asset_bundle, int32_t adv_movie_kind, void* method) {
+    (void)method;
+    if (!self) return;
+    if (g_off_abmd_kind) *(int32_t*)((uint8_t*)self + g_off_abmd_kind) = adv_movie_kind;
+    if (g_off_abmd_skip) *(uint8_t*)((uint8_t*)self + g_off_abmd_skip) = (adv_movie_kind == 2) ? 1 : 0;
+    if (!g_mi_abmd_play_coro || !g_off_abmd_coro || !p_runtime_invoke) return;
+    uint8_t loop_flag = (adv_movie_kind == 1) ? 1 : 0;
+    float ratio = 1.0f; // Avoid double-scaling (original Utility.GetScreenRatio() pushed burned-in subtitles off 20:9 screens)
+    void* cparams[3] = { asset_bundle, &loop_flag, &ratio };
+    void* exc = NULL;
+    void* coro = p_runtime_invoke(g_mi_abmd_play_coro, self, cparams, &exc);
+    if (exc || !coro) return;
+    void* del = *(void**)((uint8_t*)self + g_off_abmd_coro);
+    if (del && p_object_get_class) {
+        void* dcls = p_object_get_class(del);
+        void* m_inv = dcls ? p_class_get_method_from_name(dcls, "Invoke", 1) : NULL;
+        if (m_inv) invoke_1(m_inv, del, coro);
+    }
+}
+
+// 2. BattleScene.Model.ModelRoot.GetBookTotalClassAttributeEffectRate(PartyType) — disables <v1.42.0 class-attr book
+static void* hook_ModelRoot_GetBookTotalClassAttributeEffectRate(void* self, int32_t party_type, void* method) {
+    (void)method;
+    if (is_gx_era_active() && !g_gx_allow_mb_class_attr) {
+        return make_empty_obj(g_cls_book_attr_val, g_mi_book_attr_val_ctor);
+    }
+    if (self && g_off_mr_book_attr_dict) {
+        void* dict = *(void**)((uint8_t*)self + g_off_mr_book_attr_dict);
+        void* hit = dict_find_i32(dict, party_type);
+        if (hit) return hit;
+    }
+    return make_empty_obj(g_cls_book_attr_val, g_mi_book_attr_val_ctor);
+}
+
+// 3. UserAssetCharacterStatusDataStore.GetUserCharacterStatusListByCharacterId(string)
+static void write_ucs_vec(void* ucs, const int v[6]) {
+    if (!ucs) return;
+    if (g_off_ucs_hp)   *(int32_t*)((uint8_t*)ucs + g_off_ucs_hp)   = v[0];
+    if (g_off_ucs_patk) *(int32_t*)((uint8_t*)ucs + g_off_ucs_patk) = v[1];
+    if (g_off_ucs_pdef) *(int32_t*)((uint8_t*)ucs + g_off_ucs_pdef) = v[2];
+    if (g_off_ucs_matk) *(int32_t*)((uint8_t*)ucs + g_off_ucs_matk) = v[3];
+    if (g_off_ucs_mdef) *(int32_t*)((uint8_t*)ucs + g_off_ucs_mdef) = v[4];
+    if (g_off_ucs_dex)  *(int32_t*)((uint8_t*)ucs + g_off_ucs_dex)  = v[5];
+}
+
+static void* get_or_make_era_status_clone(void* orig, const char* cid) {
+    if (!orig) return NULL;
+    GxCharProj* cp = find_gx_proj(cid);
+    if (!cp) return orig;
+    if (cp->cached_status_clone && cp->cached_status_orig == orig) {
+        return cp->cached_status_clone;
+    }
+    void* cl = shallow_clone_il2cpp_obj(orig);
+    if (!cl) return orig;
+    const int* vecs[9] = { cp->tot, cp->lvs, cp->bls, cp->tbv, cp->tbp, cp->mbp, cp->fav, cp->cls, cp->tbs };
+    for (int i = 0; i < 9; i++) {
+        if (!g_off_ucsl_sub[i]) continue;
+        void* sub_orig = *(void**)((uint8_t*)orig + g_off_ucsl_sub[i]);
+        if (!sub_orig) continue;
+        void* sub_cl = shallow_clone_il2cpp_obj(sub_orig);
+        if (sub_cl) {
+            write_ucs_vec(sub_cl, vecs[i]);
+            *(void**)((uint8_t*)cl + g_off_ucsl_sub[i]) = sub_cl;
+        }
+    }
+    gx_pin_obj(cl);
+    cp->cached_status_orig = orig;
+    cp->cached_status_clone = cl;
+    return cl;
+}
+
+static void* hook_UACS_GetStatusListByCharId(void* self, void* char_id, void* method) {
+    (void)method;
+    if (!self || !char_id || !g_off_uacs_dict) return NULL;
+    void* dict = *(void**)((uint8_t*)self + g_off_uacs_dict);
+    void* orig = dict_find_str(dict, char_id);
+    if (!orig || !is_gx_era_active()) return orig;
+    char cid[STR_CHAR_STRIDE];
+    hook_common_str_to_utf8(char_id, cid, sizeof(cid));
+    return get_or_make_era_status_clone(orig, cid);
+}
+
+// 4. UserAssetMainCharacterDataStore.GetUserMainCharacter(string) & GetUserMainCharacterList()
+static void* get_or_make_era_main_clone(void* orig, const char* cid) {
+    if (!orig) return NULL;
+    GxCharProj* cp = find_gx_proj(cid);
+    if (!cp || !cp->is_main) return orig;
+    if (cp->cached_char_clone && cp->cached_char_orig == orig) {
+        // Keep mutable UI flags synced with live asset
+        if (g_off_umc_lock) *(uint8_t*)((uint8_t*)cp->cached_char_clone + g_off_umc_lock) = *(uint8_t*)((uint8_t*)orig + g_off_umc_lock);
+        if (g_off_umc_new)  *(uint8_t*)((uint8_t*)cp->cached_char_clone + g_off_umc_new)  = *(uint8_t*)((uint8_t*)orig + g_off_umc_new);
+        return cp->cached_char_clone;
+    }
+    void* cl = shallow_clone_il2cpp_obj(orig);
+    if (!cl) return orig;
+    if (g_off_umc_lv)  *(int32_t*)((uint8_t*)cl + g_off_umc_lv)  = cp->lv;
+    if (g_off_umc_cl)  *(int32_t*)((uint8_t*)cl + g_off_umc_cl)  = cp->cl;
+    if (g_off_umc_sc)  *(int32_t*)((uint8_t*)cl + g_off_umc_sc)  = cp->sc;
+    if (g_off_umc_eng) *(uint8_t*)((uint8_t*)cl + g_off_umc_eng) = (uint8_t)(cp->en ? 1 : 0);
+    if (g_off_umc_bp)  *(int32_t*)((uint8_t*)cl + g_off_umc_bp)  = cp->bp;
+    gx_pin_obj(cl);
+    cp->cached_char_orig = orig;
+    cp->cached_char_clone = cl;
+    return cl;
+}
+
+static void* hook_UAMC_GetUserMainCharacter(void* self, void* char_id, void* method) {
+    (void)method;
+    if (!self || !char_id || !g_off_uamc_dict) return NULL;
+    void* dict = *(void**)((uint8_t*)self + g_off_uamc_dict);
+    void* orig = dict_find_str(dict, char_id);
+    if (!orig || !is_gx_era_active()) return orig;
+    char cid[STR_CHAR_STRIDE];
+    hook_common_str_to_utf8(char_id, cid, sizeof(cid));
+    return get_or_make_era_main_clone(orig, cid);
+}
+
+static void* hook_UAMC_GetUserMainCharacterList(void* self, void* method) {
+    (void)method;
+    void* list = make_empty_obj(g_cls_list_main_char, g_mi_list_main_ctor);
+    if (!self || !list || !g_off_uamc_dict || !g_mi_list_main_add) return list;
+    void* dict = *(void**)((uint8_t*)self + g_off_uamc_dict);
+    DictEntriesView dv;
+    if (!dict_open_entries(dict, &dv)) return list;
+    int era_on = is_gx_era_active();
+    uint8_t* data = (uint8_t*)dv.arr + 32;
+    for (int32_t i = 0; i < dv.cnt; i++) {
+        uint8_t* slot = data + (size_t)i * (size_t)dv.esz;
+        if (*(int32_t*)(slot + dv.uoff_hc) < 0) continue;
+        void* val = *(void**)(slot + dv.uoff_val);
+        if (!val) continue;
+        if (era_on) {
+            void* ks = *(void**)(slot + dv.uoff_key);
+            if (ks) {
+                char cid[STR_CHAR_STRIDE];
+                hook_common_str_to_utf8(ks, cid, sizeof(cid));
+                val = get_or_make_era_main_clone(val, cid);
+            }
+        }
+        invoke_1(g_mi_list_main_add, list, val);
+    }
+    return list;
+}
+
+// 5. UserAssetSupportCharacterDataStore.GetUserSupportCharacter(string) & GetUserSupportCharacterList()
+static void* get_or_make_era_supp_clone(void* orig, const char* cid) {
+    if (!orig) return NULL;
+    GxCharProj* cp = find_gx_proj(cid);
+    if (!cp || cp->is_main) return orig;
+    if (cp->cached_char_clone && cp->cached_char_orig == orig) {
+        if (g_off_usc_link) *(void**)((uint8_t*)cp->cached_char_clone + g_off_usc_link) = *(void**)((uint8_t*)orig + g_off_usc_link);
+        if (g_off_usc_new)  *(uint8_t*)((uint8_t*)cp->cached_char_clone + g_off_usc_new) = *(uint8_t*)((uint8_t*)orig + g_off_usc_new);
+        return cp->cached_char_clone;
+    }
+    void* cl = shallow_clone_il2cpp_obj(orig);
+    if (!cl) return orig;
+    if (g_off_usc_lv) *(int32_t*)((uint8_t*)cl + g_off_usc_lv) = cp->lv;
+    if (g_off_usc_cl) *(int32_t*)((uint8_t*)cl + g_off_usc_cl) = cp->cl;
+    if (g_off_usc_bp) *(int32_t*)((uint8_t*)cl + g_off_usc_bp) = cp->bp;
+    if (!cp->al && g_off_usc_addlink) {
+        void* orig_al = *(void**)((uint8_t*)orig + g_off_usc_addlink);
+        if (orig_al && p_object_get_class) {
+            void* al_cls = p_object_get_class(orig_al);
+            void* al_ctor = al_cls ? p_class_get_method_from_name(al_cls, ".ctor", 0) : NULL;
+            void* empty_al = make_empty_obj(al_cls, al_ctor);
+            if (empty_al) *(void**)((uint8_t*)cl + g_off_usc_addlink) = empty_al;
+        }
+    }
+    gx_pin_obj(cl);
+    cp->cached_char_orig = orig;
+    cp->cached_char_clone = cl;
+    return cl;
+}
+
+static void* hook_UASC_GetUserSupportCharacter(void* self, void* char_id, void* method) {
+    (void)method;
+    if (!self || !char_id || !g_off_uasc_dict) return NULL;
+    void* dict = *(void**)((uint8_t*)self + g_off_uasc_dict);
+    void* orig = dict_find_str(dict, char_id);
+    if (!orig || !is_gx_era_active()) return orig;
+    char cid[STR_CHAR_STRIDE];
+    hook_common_str_to_utf8(char_id, cid, sizeof(cid));
+    return get_or_make_era_supp_clone(orig, cid);
+}
+
+static void* hook_UASC_GetUserSupportCharacterList(void* self, void* method) {
+    (void)method;
+    void* list = make_empty_obj(g_cls_list_supp_char, g_mi_list_supp_ctor);
+    if (!self || !list || !g_off_uasc_dict || !g_mi_list_supp_add) return list;
+    void* dict = *(void**)((uint8_t*)self + g_off_uasc_dict);
+    DictEntriesView dv;
+    if (!dict_open_entries(dict, &dv)) return list;
+    int era_on = is_gx_era_active();
+    uint8_t* data = (uint8_t*)dv.arr + 32;
+    for (int32_t i = 0; i < dv.cnt; i++) {
+        uint8_t* slot = data + (size_t)i * (size_t)dv.esz;
+        if (*(int32_t*)(slot + dv.uoff_hc) < 0) continue;
+        void* val = *(void**)(slot + dv.uoff_val);
+        if (!val) continue;
+        if (era_on) {
+            void* ks = *(void**)(slot + dv.uoff_key);
+            if (ks) {
+                char cid[STR_CHAR_STRIDE];
+                hook_common_str_to_utf8(ks, cid, sizeof(cid));
+                val = get_or_make_era_supp_clone(val, cid);
+            }
+        }
+        invoke_1(g_mi_list_supp_add, list, val);
+    }
+    return list;
+}
+
+// 6. ClassUpUseCase.GetMasterClassCharacteristic(int32 charType, int32 level, int32 soldierType)
+static void* hook_ClassUpUseCase_GetMasterClassCharacteristic(int32_t char_type, int32_t level, int32_t soldier_type, void* method) {
+    (void)method;
+    if (is_gx_era_active() && soldier_type >= 1 && soldier_type <= 8) {
+        int cap = g_gx_class_caps[soldier_type];
+        if (level > cap) level = cap;
+    }
+    if (level <= 0 || !p_dsu_get_classup || !p_cu_get_lvl_param || !p_skill_get_acc || !g_off_culpm_skill_grp_id) {
+        return NULL;
+    }
+    void* ds = p_dsu_get_classup(NULL);
+    if (!ds) return NULL;
+    void* model = p_cu_get_lvl_param(ds, char_type, level, soldier_type, NULL);
+    if (!model) return NULL;
+    void* sg_id = *(void**)((uint8_t*)model + g_off_culpm_skill_grp_id);
+    if (!sg_id) return NULL;
+    return p_skill_get_acc(sg_id, 1, NULL);
+}
+
+// 7. EngageUseCase.IsEngageCompleteCharacter(string) & GetSkillList(string)
+static uint8_t hook_EngageUseCase_IsEngageCompleteCharacter(void* char_id, void* method) {
+    (void)method;
+    if (!char_id) return 0;
+    char cid[STR_CHAR_STRIDE];
+    hook_common_str_to_utf8(char_id, cid, sizeof(cid));
+    if (cid[0] == '\0') return 0;
+    if (is_gx_era_active()) {
+        if (!is_in_sorted_list(cid, (const char*)g_allowed_engages, g_allowed_engages_cnt, STR_CHAR_STRIDE)) {
+            return 0;
+        }
+    }
+    if (!p_dsu_get_profile || !g_off_uapds_profile || !g_off_upm_engaged_list) return 0;
+    void* pds = p_dsu_get_profile(NULL);
+    if (!pds) return 0;
+    void* prof = *(void**)((uint8_t*)pds + g_off_uapds_profile);
+    if (!prof) return 0;
+    void* list = *(void**)((uint8_t*)prof + g_off_upm_engaged_list);
+    if (!list || !p_object_get_class) return 0;
+    void* lcls = p_object_get_class(list);
+    void* fi = lcls ? p_class_get_field_from_name(lcls, "_items") : NULL;
+    void* fs = lcls ? p_class_get_field_from_name(lcls, "_size") : NULL;
+    if (!fi || !fs) return 0;
+    void* arr = *(void**)((uint8_t*)list + p_field_get_offset(fi));
+    int32_t cnt = *(int32_t*)((uint8_t*)list + p_field_get_offset(fs));
+    if (!arr || cnt <= 0 || cnt > 2048) return 0;
+    void** elems = (void**)((uint8_t*)arr + 32);
+    for (int32_t i = 0; i < cnt; i++) {
+        if (!elems[i]) continue;
+        char cur[STR_CHAR_STRIDE];
+        hook_common_str_to_utf8(elems[i], cur, sizeof(cur));
+        if (strcmp(cur, cid) == 0) return 1;
+    }
+    return 0;
+}
+
+static void* hook_EngageUseCase_GetSkillList(void* char_id, void* method) {
+    (void)method;
+    if (char_id && is_gx_era_active()) {
+        char cid[STR_CHAR_STRIDE];
+        hook_common_str_to_utf8(char_id, cid, sizeof(cid));
+        if (!is_in_sorted_list(cid, (const char*)g_allowed_engages, g_allowed_engages_cnt, STR_CHAR_STRIDE)) {
+            return make_empty_obj(g_cls_list_engage_skill, g_mi_list_engage_ctor);
+        }
+    }
+    if (p_dsu_get_engage && p_eds_get_skills) {
+        void* ds = p_dsu_get_engage(NULL);
+        if (ds) {
+            void* res = p_eds_get_skills(ds, char_id, NULL);
+            if (res) return res;
+        }
+    }
+    return make_empty_obj(g_cls_list_engage_skill, g_mi_list_engage_ctor);
+}
+
+// 8. UserAssetEquipmentEnchantEffectDataStore.GetEquipmentEnchantEffectListByUserEquipmentId(int64)
+static void* hook_UAEE_GetEnchantListByEquipId(void* self, int64_t user_equip_id, void* method) {
+    (void)method;
+    void* orig = NULL;
+    if (self && g_off_uaee_dict) {
+        void* dict = *(void**)((uint8_t*)self + g_off_uaee_dict);
+        orig = dict_find_i64(dict, user_equip_id);
+    }
+    if (!orig) return make_empty_obj(g_cls_list_enchant, g_mi_list_enchant_ctor);
+    if (!is_gx_era_active() || g_gx_allow_super_enchant || !g_off_uee_status_type || !g_mi_list_enchant_add) {
+        return orig;
+    }
+    void* lcls = p_object_get_class ? p_object_get_class(orig) : NULL;
+    void* fi = lcls ? p_class_get_field_from_name(lcls, "_items") : NULL;
+    void* fs = lcls ? p_class_get_field_from_name(lcls, "_size") : NULL;
+    if (!fi || !fs) return orig;
+    void* arr = *(void**)((uint8_t*)orig + p_field_get_offset(fi));
+    int32_t cnt = *(int32_t*)((uint8_t*)orig + p_field_get_offset(fs));
+    if (!arr || cnt <= 0 || cnt > 64) return orig;
+
+    // Fast check: if no Super Enchant stat (>= 13), return orig directly with zero allocation
+    void** elems = (void**)((uint8_t*)arr + 32);
+    int has_super = 0;
+    for (int32_t i = 0; i < cnt; i++) {
+        if (elems[i] && *(int32_t*)((uint8_t*)elems[i] + g_off_uee_status_type) >= 13) {
+            has_super = 1;
+            break;
+        }
+    }
+    if (!has_super) return orig;
+
+    void* out = make_empty_obj(g_cls_list_enchant, g_mi_list_enchant_ctor);
+    if (!out) return orig;
+    for (int32_t i = 0; i < cnt; i++) {
+        if (elems[i] && *(int32_t*)((uint8_t*)elems[i] + g_off_uee_status_type) < 13) {
+            invoke_1(g_mi_list_enchant_add, out, elems[i]);
+        }
+    }
+    return out;
 }
 
 // ---- 8. Active Event Switcher (All 125 Events + Eve_Slot_001) ----
@@ -1468,6 +2443,7 @@ static void dispatch_injected_click(int action, int arg) {
         break;
     case ACT_GX_TOGGLE_ERA:
         post_guild_ex_select(g_gx_schedule_id, g_gx_force_type, !g_gx_era_lock);
+        sync_gx_era_projection();
         refresh_gx_ui_labels();
         break;
     case ACT_GX_PICK_ROW: {
@@ -1594,6 +2570,8 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
             g_mi_obj_destroy  = p_class_get_method_from_name(cls_obj, "Destroy", 1);
             g_mi_obj_get_name = p_class_get_method_from_name(cls_obj, "get_name", 0);
         }
+        void* cls_beh  = p_class_from_name(core_img, "UnityEngine", "Behaviour");
+        if (cls_beh) g_mi_beh_set_enabled = p_class_get_method_from_name(cls_beh, "set_enabled", 1);
         if (g_cls_recttransform) {
             void* m;
             if ((m = p_class_get_method_from_name(g_cls_recttransform, "set_anchorMin_Injected", 1)) && *(void**)m) p_rt_set_amin = (fn_set_vec2_inj)(*(void**)m);
@@ -1775,6 +2753,298 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
         }
     }
 
+    // 4b. Complete 8-System Guild Quest Ex Era Rollback Hooks (Formation UI + BattleScene)
+    {
+        void* cls_mr  = p_class_from_name(app_img, "BattleScene.Model", "ModelRoot");
+        void* cls_bc  = p_class_from_name(app_img, "BattleScene", "BattleController");
+        void* cls_qmb = p_class_from_name(app_img, "Domains.Master.Model", "QuestMasterModelBase");
+        void* cls_gqm = p_class_from_name(app_img, "Domains.Master.Model", "GuildQuestMasterModel");
+        void* cls_cor0 = p_class_from_name(app_img, "System", "Core");
+        void* cls_cm  = p_class_from_name(app_img, "Cache", "CacheManager");
+        void* cls_qc  = p_class_from_name(app_img, "Cache", "QuestCache");
+        void* cls_qds = p_class_from_name(app_img, "Domains.Master.DataStore", "QuestDataStore");
+        void* cls_dsu0 = p_class_from_name(app_img, "Domains.Utility.DataStore", "DataStoreUtility");
+        g_cls_model_root = cls_mr;
+        g_cls_quest_cache = cls_qc;
+        g_cls_guild_quest_master = cls_gqm;
+        if (cls_qmb) { void* f = p_class_get_field_from_name(cls_qmb, "_questType"); if (f) g_off_qm_quest_type = p_field_get_offset(f); }
+        if (cls_gqm) { void* f = p_class_get_field_from_name(cls_gqm, "GuildQuestType"); if (f) g_off_gqm_guild_quest_type = p_field_get_offset(f); }
+        if (cls_cor0) g_mi_core_get_cm = p_class_get_method_from_name(cls_cor0, "get_cacheManager", 0);
+        if (cls_cm) { void* f = p_class_get_field_from_name(cls_cm, "_defaultCache"); if (f) g_off_cm_def_cache = p_field_get_offset(f); }
+        if (cls_qc) {
+            void* f1 = p_class_get_field_from_name(cls_qc, "QuestType");
+            void* f2 = p_class_get_field_from_name(cls_qc, "QuestId");
+            if (f1) g_off_qc_qtype = p_field_get_offset(f1);
+            if (f2) g_off_qc_qid   = p_field_get_offset(f2);
+        }
+        if (cls_dsu0) { void* m = p_class_get_method_from_name(cls_dsu0, "GetQuestDataStore", 0); if (m && *(void**)m) p_dsu_get_quest = (fn_dsu_getter)(*(void**)m); }
+        if (cls_qds)  { void* m = p_class_get_method_from_name(cls_qds, "GetQuest", 2); if (m && *(void**)m) p_qds_get_quest = (fn_qds_get_quest)(*(void**)m); }
+        if (cls_mr) {
+            g_mi_model_root_ctor2 = p_class_get_method_from_name(cls_mr, ".ctor", 2);
+            void* f1 = p_class_get_field_from_name(cls_mr, "_questModel");
+            void* f2 = p_class_get_field_from_name(cls_mr, "_bookTotalClassAttributeEffectRateList");
+            if (f1) g_off_mr_quest_model = p_field_get_offset(f1);
+            if (f2) g_off_mr_book_attr_dict = p_field_get_offset(f2);
+            if (cls_bc) {
+                void* fb = p_class_get_field_from_name(cls_bc, "_modelRoot");
+                if (fb) g_off_bc_model_root = p_field_get_offset(fb);
+                void* m_smr = p_class_get_method_from_name(cls_bc, "SetupModelRoot", 0);
+                if (m_smr && *(void**)m_smr && g_mi_model_root_ctor2 && g_off_bc_model_root) {
+                    plat_patch_jmp(*(void**)m_smr, (void*)hook_BattleController_SetupModelRoot);
+                    plat_log("[v6ui] Hooked BattleController.SetupModelRoot (early battle era arming before SetupPartyModel)");
+                }
+            }
+            void* m_jg = p_class_get_method_from_name(cls_mr, "JudgeGuildQuestEx", 0);
+            if (m_jg && *(void**)m_jg && g_off_mr_quest_model && g_off_qm_quest_type && g_off_gqm_guild_quest_type) {
+                plat_patch_jmp(*(void**)m_jg, (void*)hook_ModelRoot_JudgeGuildQuestEx);
+                plat_log("[v6ui] Hooked ModelRoot.JudgeGuildQuestEx (battle era lifecycle)");
+            }
+            void* m_ba = p_class_get_method_from_name(cls_mr, "GetBookTotalClassAttributeEffectRate", 1);
+            if (m_ba && *(void**)m_ba && g_off_mr_book_attr_dict && p_m_get_ret_type && p_cls_from_type) {
+                void* rt = p_m_get_ret_type(m_ba);
+                g_cls_book_attr_val = rt ? p_cls_from_type(rt) : NULL;
+                g_mi_book_attr_val_ctor = g_cls_book_attr_val ? p_class_get_method_from_name(g_cls_book_attr_val, ".ctor", 0) : NULL;
+                if (g_cls_book_attr_val) {
+                    plat_patch_jmp(*(void**)m_ba, (void*)hook_ModelRoot_GetBookTotalClassAttributeEffectRate);
+                    plat_log("[v6ui] Hooked ModelRoot.GetBookTotalClassAttributeEffectRate (MemoryBook class-attr era)");
+                }
+            }
+        }
+
+        // AmuletHelper.GetUserAmuletList (unified era filter across ShowAmuletPopup, GuildExPartySetParts, FormationSaveAllChange, EquipmentChangePopup)
+        void* cls_ah   = p_class_from_name(app_img, "Domains.User.Amulet.HelperMethod", "AmuletHelper");
+        void* cls_uaad = p_class_from_name(app_img, "Domains.User.Equipment.DataStore", "UserAssetAmuletDataStore");
+        void* cls_ua   = p_class_from_name(app_img, "Domains.User.Amulet.Model", "UserAmulet");
+        if (!cls_ua) cls_ua = p_class_from_name(app_img, "Domains.User.Equipment.Model", "UserAmulet");
+        if (cls_dsu0 && cls_ah && cls_uaad && cls_ua) {
+            void* m_ad = p_class_get_method_from_name(cls_dsu0, "GetUserAssetAmuletDataStore", 0);
+            void* f_ad = p_class_get_field_from_name(cls_uaad, "_amuletDictionary");
+            void* f_am = p_class_get_field_from_name(cls_ua, "masterAmuletId");
+            void* m_al = p_class_get_method_from_name(cls_ah, "GetUserAmuletList", 0);
+            if (m_ad && *(void**)m_ad) p_dsu_get_amulet = (fn_dsu_getter)(*(void**)m_ad);
+            if (f_ad) g_off_uaad_dict = p_field_get_offset(f_ad);
+            if (f_am) g_off_ua_master_id = p_field_get_offset(f_am);
+            if (m_al && *(void**)m_al && p_dsu_get_amulet && g_off_uaad_dict && g_off_ua_master_id && p_m_get_ret_type && p_cls_from_type) {
+                void* rt = p_m_get_ret_type(m_al);
+                g_cls_dict_amulet     = rt ? p_cls_from_type(rt) : NULL;
+                g_mi_dict_amulet_ctor = g_cls_dict_amulet ? p_class_get_method_from_name(g_cls_dict_amulet, ".ctor", 0) : NULL;
+                g_mi_dict_amulet_add  = g_cls_dict_amulet ? p_class_get_method_from_name(g_cls_dict_amulet, "Add", 2) : NULL;
+                if (g_cls_dict_amulet && g_mi_dict_amulet_ctor && g_mi_dict_amulet_add) {
+                    plat_patch_jmp(*(void**)m_al, (void*)hook_AmuletHelper_GetUserAmuletList);
+                    plat_log("[v6ui] Hooked AmuletHelper.GetUserAmuletList (unified era amulet filter)");
+                }
+            }
+        }
+
+        // Adventure movie subtitle-safe scaling (prevents 20:9 AdjustScale + GetScreenRatio double-zoom)
+        g_cls_adjust_scale = p_class_from_name(app_img, "Alter.UI", "AdjustScale");
+        void* cls_abmd = p_class_from_name(app_img, "Common", "AdvBehaviourMovieDelegate");
+        void* cls_asm  = p_class_from_name(app_img, "Common.Movie", "AlterSofdecManager");
+        if (cls_asm) {
+            g_mi_asm_set_node = p_class_get_method_from_name(cls_asm, "SetMoviePlayNode", 1);
+            void* cur_c = cls_asm;
+            while (cur_c && !g_mi_asm_get_inst) {
+                g_mi_asm_get_inst = p_class_get_method_from_name(cur_c, "get_Instance", 0);
+                cur_c = p_cls_get_parent ? p_cls_get_parent(cur_c) : NULL;
+            }
+        }
+        if (cls_abmd) {
+            void* f1 = p_class_get_field_from_name(cls_abmd, "_advMovieKind");
+            void* f2 = p_class_get_field_from_name(cls_abmd, "_canSkipMovie");
+            void* f3 = p_class_get_field_from_name(cls_abmd, "_advCoroutine");
+            if (f1) g_off_abmd_kind = p_field_get_offset(f1);
+            if (f2) g_off_abmd_skip = p_field_get_offset(f2);
+            if (f3) g_off_abmd_coro = p_field_get_offset(f3);
+            g_mi_abmd_play_coro = p_class_get_method_from_name(cls_abmd, "PlayAdvMovieCoroutine", 3);
+            void* m_sn = p_class_get_method_from_name(cls_abmd, "SetMoviePlayNode", 1);
+            void* m_pm = p_class_get_method_from_name(cls_abmd, "PlayMovie", 2);
+            if (m_sn && *(void**)m_sn && g_mi_asm_get_inst && g_mi_asm_set_node) {
+                plat_patch_jmp(*(void**)m_sn, (void*)hook_AdvBehaviourMovieDelegate_SetMoviePlayNode);
+                plat_log("[v6ui] Hooked AdvBehaviourMovieDelegate.SetMoviePlayNode (subtitle-safe 1280x720)");
+            }
+            if (m_pm && *(void**)m_pm && g_mi_abmd_play_coro && g_off_abmd_coro) {
+                plat_patch_jmp(*(void**)m_pm, (void*)hook_AdvBehaviourMovieDelegate_PlayMovie);
+                plat_log("[v6ui] Hooked AdvBehaviourMovieDelegate.PlayMovie (ratio=1.0 subtitle-safe)");
+            }
+        }
+
+        // CharacterStatusList & CharacterStatus field offsets
+        void* cls_ucs  = p_class_from_name(app_img, "Domains.User.Character.Model", "UserCharacterStatus");
+        void* cls_ucsl = p_class_from_name(app_img, "Domains.User.Character.Model", "UserCharacterStatusList");
+        void* cls_uacs = p_class_from_name(app_img, "Domains.User.Character.DataStore", "UserAssetCharacterStatusDataStore");
+        if (cls_ucs) {
+            void* f;
+            if ((f = p_class_get_field_from_name(cls_ucs, "hp")))              g_off_ucs_hp   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ucs, "physicalAttack")))  g_off_ucs_patk = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ucs, "physicalDefence"))) g_off_ucs_pdef = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ucs, "magicalAttack")))   g_off_ucs_matk = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ucs, "magicalDefence")))  g_off_ucs_mdef = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ucs, "technique")))       g_off_ucs_dex  = p_field_get_offset(f);
+        }
+        if (cls_ucsl) {
+            static const char* sub_names[9] = {
+                "totalStatus", "levelStatus", "breakLimitStatus",
+                "trainingBoardStatusValue", "trainingBoardStatusPercent", "memoryBookStatusPercent",
+                "favorabilityStatus", "classUpStatus", "totalBaseStatus"
+            };
+            for (int i = 0; i < 9; i++) {
+                void* f = p_class_get_field_from_name(cls_ucsl, sub_names[i]);
+                if (f) g_off_ucsl_sub[i] = p_field_get_offset(f);
+            }
+        }
+        if (cls_uacs && g_off_ucs_hp && g_off_ucsl_sub[0]) {
+            void* f = p_class_get_field_from_name(cls_uacs, "_dictionary");
+            if (f) g_off_uacs_dict = p_field_get_offset(f);
+            void* m = p_class_get_method_from_name(cls_uacs, "GetUserCharacterStatusListByCharacterId", 1);
+            if (m && *(void**)m && g_off_uacs_dict) {
+                plat_patch_jmp(*(void**)m, (void*)hook_UACS_GetStatusListByCharId);
+                plat_log("[v6ui] Hooked UserAssetCharacterStatusDataStore.GetUserCharacterStatusListByCharacterId");
+            }
+        }
+
+        // UserMainCharacter & UserAssetMainCharacterDataStore
+        void* cls_umc  = p_class_from_name(app_img, "Domains.User.Character.Model", "UserMainCharacter");
+        void* cls_uamc = p_class_from_name(app_img, "Domains.User.Character.DataStore", "UserAssetMainCharacterDataStore");
+        if (cls_umc) {
+            void* f;
+            if ((f = p_class_get_field_from_name(cls_umc, "characterId")))      g_off_umc_cid  = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_umc, "totalBattlePower"))) g_off_umc_bp   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_umc, "level")))            g_off_umc_lv   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_umc, "skillMaxCost")))     g_off_umc_sc   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_umc, "classMasterLevel"))) g_off_umc_cl   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_umc, "isEngaged")))        g_off_umc_eng  = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_umc, "isLock")))           g_off_umc_lock = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_umc, "isNew")))            g_off_umc_new  = p_field_get_offset(f);
+        }
+        if (cls_uamc && g_off_umc_lv) {
+            void* f = p_class_get_field_from_name(cls_uamc, "_userMainCharacterDict");
+            if (f) g_off_uamc_dict = p_field_get_offset(f);
+            void* m1 = p_class_get_method_from_name(cls_uamc, "GetUserMainCharacter", 1);
+            void* m2 = p_class_get_method_from_name(cls_uamc, "GetUserMainCharacterList", 0);
+            if (m1 && *(void**)m1 && g_off_uamc_dict) {
+                plat_patch_jmp(*(void**)m1, (void*)hook_UAMC_GetUserMainCharacter);
+            }
+            if (m2 && *(void**)m2 && g_off_uamc_dict && p_m_get_ret_type && p_cls_from_type) {
+                void* rt = p_m_get_ret_type(m2);
+                g_cls_list_main_char = rt ? p_cls_from_type(rt) : NULL;
+                g_mi_list_main_ctor  = g_cls_list_main_char ? p_class_get_method_from_name(g_cls_list_main_char, ".ctor", 0) : NULL;
+                g_mi_list_main_add   = g_cls_list_main_char ? p_class_get_method_from_name(g_cls_list_main_char, "Add", 1) : NULL;
+                if (g_cls_list_main_char && g_mi_list_main_ctor && g_mi_list_main_add) {
+                    plat_patch_jmp(*(void**)m2, (void*)hook_UAMC_GetUserMainCharacterList);
+                }
+            }
+            plat_log("[v6ui] Hooked UserAssetMainCharacterDataStore (era Lv/Class/Cost/Engage/BP)");
+        }
+
+        // UserSupportCharacter & UserAssetSupportCharacterDataStore
+        void* cls_usc  = p_class_from_name(app_img, "Domains.User.Character.Model", "UserSupportCharacter");
+        void* cls_uasc = p_class_from_name(app_img, "Domains.User.Character.DataStore", "UserAssetSupportCharacterDataStore");
+        if (cls_usc) {
+            void* f;
+            if ((f = p_class_get_field_from_name(cls_usc, "characterId")))                   g_off_usc_cid     = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_usc, "linkedCharacterId")))             g_off_usc_link    = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_usc, "charaBattlePower")))              g_off_usc_bp      = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_usc, "level")))                         g_off_usc_lv      = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_usc, "classMasterLevel")))              g_off_usc_cl      = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_usc, "isNew")))                         g_off_usc_new     = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_usc, "additionalLinkSoldierTypeList"))) g_off_usc_addlink = p_field_get_offset(f);
+        }
+        if (cls_uasc && g_off_usc_lv) {
+            void* f = p_class_get_field_from_name(cls_uasc, "_userSupportCharacterDict");
+            if (f) g_off_uasc_dict = p_field_get_offset(f);
+            void* m1 = p_class_get_method_from_name(cls_uasc, "GetUserSupportCharacter", 1);
+            void* m2 = p_class_get_method_from_name(cls_uasc, "GetUserSupportCharacterList", 0);
+            if (m1 && *(void**)m1 && g_off_uasc_dict) {
+                plat_patch_jmp(*(void**)m1, (void*)hook_UASC_GetUserSupportCharacter);
+            }
+            if (m2 && *(void**)m2 && g_off_uasc_dict && p_m_get_ret_type && p_cls_from_type) {
+                void* rt = p_m_get_ret_type(m2);
+                g_cls_list_supp_char = rt ? p_cls_from_type(rt) : NULL;
+                g_mi_list_supp_ctor  = g_cls_list_supp_char ? p_class_get_method_from_name(g_cls_list_supp_char, ".ctor", 0) : NULL;
+                g_mi_list_supp_add   = g_cls_list_supp_char ? p_class_get_method_from_name(g_cls_list_supp_char, "Add", 1) : NULL;
+                if (g_cls_list_supp_char && g_mi_list_supp_ctor && g_mi_list_supp_add) {
+                    plat_patch_jmp(*(void**)m2, (void*)hook_UASC_GetUserSupportCharacterList);
+                }
+            }
+            plat_log("[v6ui] Hooked UserAssetSupportCharacterDataStore (era Lv/Class/AdditionalLink/BP)");
+        }
+
+        // ClassUpUseCase.GetMasterClassCharacteristic
+        void* cls_dsu   = p_class_from_name(app_img, "Domains.Utility.DataStore", "DataStoreUtility");
+        void* cls_cuds  = p_class_from_name(app_img, "Domains.Master.DataStore", "ClassUpDataStore");
+        void* cls_culpm = p_class_from_name(app_img, "Domains.Master.Model", "ClassUpLevelParameterModel");
+        void* cls_sku   = p_class_from_name(app_img, "Domains.UseCase.Skill", "SkillUseCase");
+        void* cls_cuuc  = p_class_from_name(app_img, "Domains.UseCase.ClassUp", "ClassUpUseCase");
+        if (cls_dsu && cls_cuds && cls_culpm && cls_sku && cls_cuuc) {
+            void* m_ds = p_class_get_method_from_name(cls_dsu, "GetClassUpDataStore", 0);
+            void* m_lp = p_class_get_method_from_name(cls_cuds, "GetLevelParameterModel", 3);
+            void* m_sa = p_class_get_method_from_name(cls_sku, "GetSkillAccessor", 2);
+            void* f_sg = p_class_get_field_from_name(cls_culpm, "SkillGroupID");
+            void* m_mc = p_class_get_method_from_name(cls_cuuc, "GetMasterClassCharacteristic", 3);
+            if (m_ds && *(void**)m_ds) p_dsu_get_classup = (fn_dsu_getter)(*(void**)m_ds);
+            if (m_lp && *(void**)m_lp) p_cu_get_lvl_param = (fn_cu_get_lvl_param)(*(void**)m_lp);
+            if (m_sa && *(void**)m_sa) p_skill_get_acc = (fn_skill_get_acc)(*(void**)m_sa);
+            if (f_sg) g_off_culpm_skill_grp_id = p_field_get_offset(f_sg);
+            if (m_mc && *(void**)m_mc && p_dsu_get_classup && p_cu_get_lvl_param && p_skill_get_acc && g_off_culpm_skill_grp_id) {
+                plat_patch_jmp(*(void**)m_mc, (void*)hook_ClassUpUseCase_GetMasterClassCharacteristic);
+                plat_log("[v6ui] Hooked ClassUpUseCase.GetMasterClassCharacteristic (era class cap)");
+            }
+        }
+
+        // EngageUseCase.IsEngageCompleteCharacter & GetSkillList
+        void* cls_euc   = p_class_from_name(app_img, "Domains.UseCase.Engage", "EngageUseCase");
+        void* cls_eds2  = p_class_from_name(app_img, "Domains.Master.DataStore", "EngageDataStore");
+        void* cls_uapds = p_class_from_name(app_img, "Domains.User.Profile.DataStore", "UserAssetProfileDataStore");
+        void* cls_upm   = p_class_from_name(app_img, "Domains.User.Profile.Model", "UserProfileModel");
+        if (cls_dsu && cls_euc && cls_eds2 && cls_uapds && cls_upm) {
+            void* m_ed = p_class_get_method_from_name(cls_dsu, "GetEngageDataStore", 0);
+            void* m_pd = p_class_get_method_from_name(cls_dsu, "GetUserAssetProfileDataStore", 0);
+            void* m_es = p_class_get_method_from_name(cls_eds2, "GetEngageSkillMasterList", 1);
+            void* f_pr = p_class_get_field_from_name(cls_uapds, "_userProfile");
+            void* f_el = p_class_get_field_from_name(cls_upm, "engagedCharacterIdList");
+            if (m_ed && *(void**)m_ed) p_dsu_get_engage = (fn_dsu_getter)(*(void**)m_ed);
+            if (m_pd && *(void**)m_pd) p_dsu_get_profile = (fn_dsu_getter)(*(void**)m_pd);
+            if (m_es && *(void**)m_es) p_eds_get_skills = (fn_eds_get_skills)(*(void**)m_es);
+            if (f_pr) g_off_uapds_profile = p_field_get_offset(f_pr);
+            if (f_el) g_off_upm_engaged_list = p_field_get_offset(f_el);
+            void* m_ic = p_class_get_method_from_name(cls_euc, "IsEngageCompleteCharacter", 1);
+            void* m_gs = p_class_get_method_from_name(cls_euc, "GetSkillList", 1);
+            if (m_ic && *(void**)m_ic && p_dsu_get_profile && g_off_uapds_profile && g_off_upm_engaged_list) {
+                plat_patch_jmp(*(void**)m_ic, (void*)hook_EngageUseCase_IsEngageCompleteCharacter);
+            }
+            if (m_gs && *(void**)m_gs && p_dsu_get_engage && p_eds_get_skills && p_m_get_ret_type && p_cls_from_type) {
+                void* rt = p_m_get_ret_type(m_gs);
+                g_cls_list_engage_skill = rt ? p_cls_from_type(rt) : NULL;
+                g_mi_list_engage_ctor   = g_cls_list_engage_skill ? p_class_get_method_from_name(g_cls_list_engage_skill, ".ctor", 0) : NULL;
+                if (g_cls_list_engage_skill) {
+                    plat_patch_jmp(*(void**)m_gs, (void*)hook_EngageUseCase_GetSkillList);
+                }
+            }
+            plat_log("[v6ui] Hooked EngageUseCase.{IsEngageCompleteCharacter,GetSkillList} (era engage cap)");
+        }
+
+        // UserAssetEquipmentEnchantEffectDataStore.GetEquipmentEnchantEffectListByUserEquipmentId (Super Enchant filter)
+        void* cls_uaee = p_class_from_name(app_img, "Domains.User.Equipment.DataStore", "UserAssetEquipmentEnchantEffectDataStore");
+        void* cls_uee  = p_class_from_name(app_img, "Domains.User.Equipment.Model", "UserEquipmentEnchantEffect");
+        if (cls_uaee && cls_uee) {
+            void* f1 = p_class_get_field_from_name(cls_uaee, "_equipmentEnchantEffectList");
+            void* f2 = p_class_get_field_from_name(cls_uee, "enumCharacterStatusType");
+            if (f1) g_off_uaee_dict = p_field_get_offset(f1);
+            if (f2) g_off_uee_status_type = p_field_get_offset(f2);
+            void* m_ge = p_class_get_method_from_name(cls_uaee, "GetEquipmentEnchantEffectListByUserEquipmentId", 1);
+            if (m_ge && *(void**)m_ge && g_off_uaee_dict && g_off_uee_status_type && p_m_get_ret_type && p_cls_from_type) {
+                void* rt = p_m_get_ret_type(m_ge);
+                g_cls_list_enchant      = rt ? p_cls_from_type(rt) : NULL;
+                g_mi_list_enchant_ctor  = g_cls_list_enchant ? p_class_get_method_from_name(g_cls_list_enchant, ".ctor", 0) : NULL;
+                g_mi_list_enchant_add   = g_cls_list_enchant ? p_class_get_method_from_name(g_cls_list_enchant, "Add", 1) : NULL;
+                if (g_cls_list_enchant && g_mi_list_enchant_ctor && g_mi_list_enchant_add) {
+                    plat_patch_jmp(*(void**)m_ge, (void*)hook_UAEE_GetEnchantListByEquipId);
+                    plat_log("[v6ui] Hooked UserAssetEquipmentEnchantEffectDataStore (Super Enchant era filter)");
+                }
+            }
+        }
+    }
+
     // 5. EventDataStore.GetOpenEventId & EventQuestTopBehaviour switcher UI
     void* cls_eds = p_class_from_name(app_img, "Domains.Master.DataStore", "EventDataStore");
     if (cls_eds) {
@@ -1857,9 +3127,18 @@ void ingame_ui_bind_extra_symbols(void* il2cpp_lib) {
     p_t_get_name        = (fn_type_get_name)plat_dlsym(il2cpp_lib, "il2cpp_type_get_name");
     p_il2_free          = (fn_il2cpp_free)plat_dlsym(il2cpp_lib, "il2cpp_free");
     p_cls_get_elem_cls  = (fn_class_get_elem_cls)plat_dlsym(il2cpp_lib, "il2cpp_class_get_element_class");
+    p_cls_get_parent    = (fn_class_get_parent)plat_dlsym(il2cpp_lib, "il2cpp_class_get_parent");
     p_cls_is_vt         = (fn_class_is_vt)plat_dlsym(il2cpp_lib, "il2cpp_class_is_valuetype");
     p_arr_elem_size     = (fn_arr_elem_size)plat_dlsym(il2cpp_lib, "il2cpp_array_element_size");
     p_cls_arr_elem_size = (fn_cls_arr_elem_size)plat_dlsym(il2cpp_lib, "il2cpp_class_array_element_size");
+    p_cls_inst_size     = (fn_cls_inst_size)plat_dlsym(il2cpp_lib, "il2cpp_class_instance_size");
     p_cls_get_nested    = (fn_class_get_nested_types)plat_dlsym(il2cpp_lib, "il2cpp_class_get_nested_types");
     p_cls_get_name      = (fn_class_get_name)plat_dlsym(il2cpp_lib, "il2cpp_class_get_name");
+    p_m_get_ret_type    = (fn_method_get_ret_type)plat_dlsym(il2cpp_lib, "il2cpp_method_get_return_type");
+    p_cls_from_type     = (fn_class_from_type)plat_dlsym(il2cpp_lib, "il2cpp_class_from_type");
+    p_obj_unbox         = (fn_object_unbox)plat_dlsym(il2cpp_lib, "il2cpp_object_unbox");
+    p_gch_new           = (fn_gchandle_new)plat_dlsym(il2cpp_lib, "il2cpp_gchandle_new");
+    p_gch_new_weak      = (fn_gchandle_new_weak)plat_dlsym(il2cpp_lib, "il2cpp_gchandle_new_weakref");
+    p_gch_get_target    = (fn_gchandle_get_target)plat_dlsym(il2cpp_lib, "il2cpp_gchandle_get_target");
+    p_gch_free          = (fn_gchandle_free)plat_dlsym(il2cpp_lib, "il2cpp_gchandle_free");
 }

@@ -421,3 +421,204 @@ func TestRemoteServerURLProxyAndFallback(t *testing.T) {
 		t.Fatalf("expected graceful fallback to local /v1/ping, got %#v", fallback)
 	}
 }
+
+func TestExactStatusFormulaAndGuildEx8SystemEraRollback(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	// 1. Verify exact bit-for-bit parity between Go ComputeExactCharStatus and Python full_max_user_data.json across ALL 439 chars
+	gs.mu.RLock()
+	res := gs.resultMapLocked()
+	cl := res["CharacterList"].(map[string]any)
+	snap := buildUserProgSnapshot(res)
+	mainList := cl["mainCharacterList"].([]any)
+	suppList := cl["supportCharacterList"].([]any)
+	if len(mainList) != 301 || len(suppList) != 138 {
+		gs.mu.RUnlock()
+		t.Fatalf("expected 301 mains & 138 supps, got %d / %d", len(mainList), len(suppList))
+	}
+	statKeys := [6]string{"Hp", "PhysicalAttack", "PhysicalDefence", "MagicalAttack", "MagicalDefence", "Technique"}
+	for _, spec := range []struct {
+		list   []any
+		isSupp bool
+	}{
+		{mainList, false},
+		{suppList, true},
+	} {
+		for _, raw := range spec.list {
+			ch := raw.(map[string]any)
+			got, ok := gs.ComputeExactCharStatus(snap, ch, spec.isSupp, nil, "")
+			if !ok {
+				gs.mu.RUnlock()
+				t.Fatalf("ComputeExactCharStatus failed for %v", ch["master_character_id"])
+			}
+			sl := ch["StatusList"].(map[string]any)
+			tot := sl["TotalStatus"].(map[string]any)
+			for i, k := range statKeys {
+				if want := toInt(tot[k], -1); got.Total[i] != want {
+					gs.mu.RUnlock()
+					t.Fatalf("Go vs Python TotalStatus mismatch for %v.%s: go=%d py=%d", ch["master_character_id"], k, got.Total[i], want)
+				}
+			}
+		}
+	}
+	// Snapshot permanent Ch000100101 Lv & TotalStatus before Guild Ex era rollback checks
+	ch0Before := mainList[0].(map[string]any)
+	ch0LvBefore := toInt(ch0Before["level"], 0)
+	ch0HpBefore := toInt(ch0Before["StatusList"].(map[string]any)["TotalStatus"].(map[string]any)["Hp"], 0)
+	ch0AtkBefore := toInt(ch0Before["StatusList"].(map[string]any)["TotalStatus"].(map[string]any)["PhysicalAttack"], 0)
+	gs.mu.RUnlock()
+
+	if ch0LvBefore != 120 || ch0AtkBefore <= 0 || ch0AtkBefore > 1600 {
+		t.Fatalf("unexpected official Ch000100101 full max baseline: lv=%d hp=%d atk=%d", ch0LvBefore, ch0HpBefore, ch0AtkBefore)
+	}
+
+	// 2. Verify all 8-system era rollback milestones across key schedules via /offline/guild_ex/era_projection
+	findCharProj := func(proj map[string]any, cid string) map[string]any {
+		for _, it := range proj["chars"].([]any) {
+			m := it.(map[string]any)
+			if m["id"] == cid {
+				return m
+			}
+		}
+		return nil
+	}
+
+	// Schedule 1 (v1.7.0, Round 1): Lv100, MR0, ClassUp all 0, Cost 5, TB3, link=0, 0 Amulets, 0 Engages, LM0/TM0, SE=0
+	doJSONReq(t, h, "POST", "/offline/guild_ex/select", map[string]any{"schedule_id": 1, "force_type": 1, "era_lock": true})
+	st1 := doJSONReq(t, h, "GET", "/offline/guild_ex/state", nil)
+	if len(st1["allowed_amulets"].([]any)) != 0 {
+		t.Fatalf("Schedule 1 (v1.7.0) must allow 0 amulets, got %d", len(st1["allowed_amulets"].([]any)))
+	}
+	if len(st1["allowed_engages"].([]any)) != 0 {
+		t.Fatalf("Schedule 1 (v1.7.0) must allow 0 engages, got %d", len(st1["allowed_engages"].([]any)))
+	}
+	p1 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection", nil)
+	caps1 := p1["era_caps"].(map[string]any)
+	if toInt(caps1["max_char_level"], 0) != 100 || toInt(caps1["max_training_board"], 0) != 3 ||
+		caps1["allow_additional_link"].(bool) || caps1["allow_memory_book_class_attr"].(bool) ||
+		caps1["allow_super_enchant"].(bool) || toInt(caps1["legend_mastery_max_group"], -1) != 0 {
+		t.Fatalf("Schedule 1 era_caps mismatch: %#v", caps1)
+	}
+	c1 := findCharProj(p1, "Ch000100101")
+	if c1 == nil || toInt(c1["lv"], 0) != 100 || toInt(c1["cl"], -1) != 0 || toInt(c1["sc"], 0) != 5 || toInt(c1["al"], -1) != 0 {
+		t.Fatalf("Schedule 1 Ch000100101 projection mismatch: %#v", c1)
+	}
+	c1Atk := toInt(c1["tot"].([]any)[1], 0)
+	if c1Atk <= 0 || c1Atk >= ch0AtkBefore {
+		t.Fatalf("Schedule 1 projected ATK (%d) must be strictly less than Lv120 ATK (%d)", c1Atk, ch0AtkBefore)
+	}
+
+	// Schedule 2 (v1.10.5): Soldier/Saint=3 (sc=6), Shooter(6)/Assassin(8)=0 (sc=5), still 0 amulets
+	p2 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection?schedule_id=2", nil)
+	caps2 := p2["era_caps"].(map[string]any)["class_up_caps"].(map[string]any)
+	if toInt(caps2["1"], -1) != 3 || toInt(caps2["4"], -1) != 3 || toInt(caps2["6"], -1) != 0 || toInt(caps2["8"], -1) != 0 {
+		t.Fatalf("Schedule 2 class_up_caps mismatch: %#v", caps2)
+	}
+	// Schedule 4 (v1.14.0): 6 amulets (0001..0002)
+	doJSONReq(t, h, "POST", "/offline/guild_ex/select", map[string]any{"schedule_id": 4, "force_type": 1, "era_lock": true})
+	st4 := doJSONReq(t, h, "GET", "/offline/guild_ex/state", nil)
+	if len(st4["allowed_amulets"].([]any)) != 6 {
+		t.Fatalf("Schedule 4 (v1.14.0) must allow 6 amulets, got %d", len(st4["allowed_amulets"].([]any)))
+	}
+	// Schedule 10 (v1.29.0) vs Schedule 11 (v1.31.1): TB3/link=false vs TB4/link=true
+	p10 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection?schedule_id=10", nil)
+	p11 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection?schedule_id=11", nil)
+	if p10["era_caps"].(map[string]any)["allow_additional_link"].(bool) || !p11["era_caps"].(map[string]any)["allow_additional_link"].(bool) {
+		t.Fatalf("TB4/AdditionalLink watershed failed between schedule 10 and 11")
+	}
+	// Schedule 24 (Lv115 + engages), 34 (SuperEnchant=true), 35 (Lv120), 45 (ClassUp 4), 51 (LM2/TM100), 60 (LM3/TM120)
+	p24 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection?schedule_id=24", nil)
+	p34 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection?schedule_id=34", nil)
+	p35 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection?schedule_id=35", nil)
+	p45 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection?schedule_id=45", nil)
+	p51 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection?schedule_id=51", nil)
+	p60 := doJSONReq(t, h, "GET", "/offline/guild_ex/era_projection?schedule_id=60", nil)
+	if toInt(p24["era_caps"].(map[string]any)["max_char_level"], 0) != 115 || len(p24["allowed_engages"].([]any)) == 0 {
+		t.Fatalf("Schedule 24 caps mismatch: %#v", p24["era_caps"])
+	}
+	if !p34["era_caps"].(map[string]any)["allow_super_enchant"].(bool) {
+		t.Fatalf("Schedule 34 must allow super enchant")
+	}
+	if toInt(p35["era_caps"].(map[string]any)["max_char_level"], 0) != 120 {
+		t.Fatalf("Schedule 35 must allow Lv120")
+	}
+	if toInt(p45["era_caps"].(map[string]any)["class_up_caps"].(map[string]any)["1"], 0) != 4 {
+		t.Fatalf("Schedule 45 must allow ClassUp 4")
+	}
+	if toInt(p51["era_caps"].(map[string]any)["legend_mastery_max_group"], 0) != 2 || toInt(p51["era_caps"].(map[string]any)["tenmei_max_level"], 0) != 100 {
+		t.Fatalf("Schedule 51 must cap LM=2, TM=100")
+	}
+	c60 := findCharProj(p60, "Ch000100101")
+	if c60 == nil || toInt(c60["tot"].([]any)[1], 0) != ch0AtkBefore {
+		t.Fatalf("Schedule 60 (v4.24.0) projected Ch000100101 ATK (%v) should equal full max ATK (%d)", c60, ch0AtkBefore)
+	}
+
+	// 3. Verify Cost 5 skill trimming in Guild Ex preset/get_or_new on Schedule 1 without mutating SetSkillList
+	doJSONReq(t, h, "POST", "/offline/guild_ex/select", map[string]any{"schedule_id": 1, "force_type": 1, "era_lock": true})
+	doJSONReq(t, h, "POST", "/v1/preset/restore", map[string]any{
+		"presetMasterId": "GuildEx_Zenith_01",
+		"parameters": []any{
+			map[string]any{
+				"slot_num":                    1,
+				"master_main_character_id":    "Ch000100101",
+				"master_support_character_id": "",
+				// 3 Cost-2 skills = total Cost 6 -> must trim to 2 skills (Cost 4 <= 5) on Schedule 1!
+				"skills":     []any{"1100001", "1100002", "1100003"},
+				"equipments": []any{0, 0, 0, 0},
+				"amulets":    []any{0, 0, 0, 0},
+			},
+		},
+	})
+	pgCost := doJSONReq(t, h, "POST", "/v1/preset/get_or_new", map[string]any{"presetMasterId": "GuildEx_Zenith_01"})["result"].(map[string]any)
+	slot0 := pgCost["preset"].([]any)[0].(map[string]any)
+	skOut := slot0["skill_ids"].([]any)
+	if len(skOut) != 2 {
+		t.Fatalf("Schedule 1 Cost 5 cap failed to trim 3xCost2 skills: got %#v", skOut)
+	}
+	if bpOut := toInt(slot0["totalBattlePower"], 0); bpOut <= 0 || bpOut == 10000 || bpOut != toInt(c1["bp"], 0) {
+		t.Fatalf("Schedule 1 preset slot totalBattlePower=%d expected exact era BP %v (not fake 10000)", bpOut, c1["bp"])
+	}
+
+	// 4. Verify ZERO permanent mutation to Ch000100101 in real save
+	gs.mu.RLock()
+	ch0After := gs.resultMapLocked()["CharacterList"].(map[string]any)["mainCharacterList"].([]any)[0].(map[string]any)
+	ch0LvAfter := toInt(ch0After["level"], 0)
+	ch0HpAfter := toInt(ch0After["StatusList"].(map[string]any)["TotalStatus"].(map[string]any)["Hp"], 0)
+	ch0AtkAfter := toInt(ch0After["StatusList"].(map[string]any)["TotalStatus"].(map[string]any)["PhysicalAttack"], 0)
+	gs.mu.RUnlock()
+	if ch0LvAfter != ch0LvBefore || ch0HpAfter != ch0HpBefore || ch0AtkAfter != ch0AtkBefore {
+		t.Fatalf("Permanent save mutated after Guild Ex era projection: before=(%d,%d,%d) after=(%d,%d,%d)",
+			ch0LvBefore, ch0HpBefore, ch0AtkBefore, ch0LvAfter, ch0HpAfter, ch0AtkAfter)
+	}
+
+	// 5. Verify legacy rough-multiplier save auto-migration
+	legacySave := map[string]any{
+		"result": map[string]any{
+			"UserData": map[string]any{"id": 100001, "name": "隊長", "level": 100, "master_rank": 20},
+			"CharacterList": map[string]any{
+				"mainCharacterList": []any{
+					map[string]any{
+						"id": 10000, "master_character_id": "Ch000100101",
+						"level": 120, "break_limit": 6, "favorability_level": 20, "class_level": 4,
+						"StatusList": map[string]any{"TotalStatus": map[string]any{"Hp": 99999, "PhysicalAttack": 9999}},
+					},
+				},
+				"supportCharacterList": []any{},
+			},
+			"TrainingNode": []any{},
+		},
+	}
+	gs.mu.Lock()
+	migrated := gs.normalizeImportedSaveLocked(legacySave)
+	gs.mu.Unlock()
+	mRes := migrated["result"].(map[string]any)
+	if toInt(mRes["offline_status_formula_ver"], 0) != 2 {
+		t.Fatalf("expected migrated save offline_status_formula_ver=2, got %v", mRes["offline_status_formula_ver"])
+	}
+	mCh0 := mRes["CharacterList"].(map[string]any)["mainCharacterList"].([]any)[0].(map[string]any)
+	mAtk := toInt(mCh0["StatusList"].(map[string]any)["TotalStatus"].(map[string]any)["PhysicalAttack"], 0)
+	if mAtk == 9999 || mAtk <= 0 {
+		t.Fatalf("legacy save migration failed to recompute exact status: atk=%d", mAtk)
+	}
+}

@@ -21,6 +21,7 @@ import csv
 import html
 import io
 import json
+import math
 import os
 import re
 import time
@@ -63,6 +64,26 @@ def safe_int(v, default=0):
         return default
 
 
+def safe_float(v, default=0.0):
+    try:
+        return float(str(v).strip())
+    except Exception:
+        return default
+
+
+def half_up(x: float) -> int:
+    return int(math.floor(x + 0.5))
+
+
+STAT_KEYS = ("Hp", "PhysicalAttack", "PhysicalDefence", "MagicalAttack", "MagicalDefence", "Technique")
+STAT_INIT_COLS = ("HP", "ATK", "DEF", "MATK", "MDEF", "DEX")
+STAT_UP_COLS = ("UpHP", "UpATK", "UpDEF", "UpMATK", "UpMDEF", "UpDEX")
+STAT_PER_COLS = ("UpHPPer", "UpATKPer", "UpDEFPer", "UpMATKPer", "UpMDEFPer", "UpDEXPer")
+# Official SoldierType enum (verified against ClassUpLevelParameter.csv & 240 official server characters):
+# 1=Soldier, 2=Lancer, 3=Rider, 4=Saint, 5=Sorcerer, 6=Shooter, 7=Aerial, 8=Assassin
+SOLDIER_TO_MB_PAGE = {1: 1, 2: 1, 3: 2, 7: 2, 4: 3, 5: 3, 6: 4, 8: 4}
+
+
 def build_status_block(hp, patk, pdef, matk, mdef, dex, pmatk=0):
     return {
         "Hp": hp,
@@ -75,43 +96,403 @@ def build_status_block(hp, patk, pdef, matk, mdef, dex, pmatk=0):
     }
 
 
-def make_main_char(uid, cid, init_row, maxed=True):
-    base_hp = max(100, safe_int(init_row.get("HP"), 300))
-    base_atk = max(20, safe_int(init_row.get("ATK"), 40))
-    base_def = max(15, safe_int(init_row.get("DEF"), 25))
-    base_matk = max(15, safe_int(init_row.get("MATK"), 25))
-    base_mdef = max(15, safe_int(init_row.get("MDEF"), 25))
-    base_dex = max(15, safe_int(init_row.get("DEX"), 25))
+def vec_to_status_block(v, pmatk=0):
+    return {
+        "Hp": int(v[0]),
+        "PhysicalAttack": int(v[1]),
+        "PhysicalDefence": int(v[2]),
+        "MagicalAttack": int(v[3]),
+        "MagicalDefence": int(v[4]),
+        "Technique": int(v[5]),
+        "PhysicalAndMagicalAttack": int(pmatk),
+    }
 
+
+def build_status_tables(zf, char_by_id, main_init, supp_init, all_main_ids, all_supp_ids):
+    """Build exact official JP 5.1.0 progression & status tables from Master CSVs (0 error on 240 official chars)."""
+    lv_main_csv = {r["CharacterID"]: r for r in read_csv_dicts(zf, "Character/MainCharacterLevelStatus.csv") if r.get("Code") == "ユーザ用1"}
+    lv_supp_csv = {r["CharacterID"]: r for r in read_csv_dicts(zf, "Character/SupportCharacterLevelStatus.csv") if r.get("Code") == "ユーザ用サポート1"}
+    bl_main_csv = {r["CharacterID"]: r for r in read_csv_dicts(zf, "Character/MainCharacterBreakLimitStatus.csv") if r.get("Code") == "ユーザ用1"}
+    bl_supp_csv = {r["CharacterID"]: r for r in read_csv_dicts(zf, "Character/SupportCharacterBreakLimitStatus.csv") if r.get("Code") == "ユーザ用サポート1"}
+    cls_up_csv = read_csv_dicts(zf, "ClassUp/ClassUpLevelParameter.csv")
+    fav_set_csv = {r["ReleaseTag"]: r for r in read_csv_dicts(zf, "FavoriteStatus/FavoriteStatusSetting.csv") if r.get("ReleaseTag")}
+    fav_cond_csv = read_csv_dicts(zf, "ReleaseTagCondition/FavoriteCondition.csv")
+    tb_nodes_csv = read_csv_dicts(zf, "TrainingBoard/TrainingNode.csv")
+    tb_nodetype_csv = read_csv_dicts(zf, "TrainingBoard/NodeType.csv")
+    tb_main_csv = read_csv_dicts(zf, "TrainingBoard/MainParameterUp.csv")
+    tb_supp_csv = read_csv_dicts(zf, "TrainingBoard/SupportParameterUp.csv")
+    mb_nodes_csv = read_csv_dicts(zf, "MemoryBook/MemoryBookNode.csv")
+    mb_up_csv = read_csv_dicts(zf, "MemoryBook/MemoryBookNodeUpStatus.csv")
+    mr_bonus_csv = read_csv_dicts(zf, "MasterRank/MasterRankBonus.csv")
+    lm_nodes_csv = read_csv_dicts(zf, "LegendMastery/LegendMastery.csv")
+    lm_eff_csv = {r["LegendMasteryEffectID"]: r for r in read_csv_dicts(zf, "LegendMastery/LegendMasteryEffect.csv") if r.get("LegendMasteryEffectID")}
+    lm_tenmei_csv = read_csv_dicts(zf, "LegendMastery/TenmeiMasteryGroup.csv")
+
+    # 1. TrainingBoard node metadata & per-char Board 1-3 vs Board 4 sums + per-node deltas
+    node_max_lv = {}
+    for r in tb_nodetype_csv:
+        nt = r.get("NodeType", "").strip()
+        dct = r.get("DefaultCharacterType", "").strip()
+        if nt and dct:
+            node_max_lv[(nt, dct)] = max(1, safe_int(r.get("MaxLv"), 1))
+    tb_node_meta = {}
+    tree_node_types = {}  # tree_id -> [(node_type, board_type)]
+    for r in tb_nodes_csv:
+        nid = r.get("NodeId", "").strip()
+        tid = r.get("TreeID", "").strip()
+        nt = r.get("NodeType", "").strip()
+        bt = safe_int(r.get("BoardType"), 1)
+        if nid and nt:
+            tb_node_meta[nid] = {"board": bt, "node_type": nt, "tree": tid}
+            tree_node_types.setdefault(tid, []).append((nt, bt))
+
+    # Map (cid, node_type) -> (val6, pct6)
+    tb_param_main = {}
+    main_tree_by_cid = {}
+    for r in tb_main_csv:
+        if r.get("Code") != "ユーザ用1":
+            continue
+        cid = r.get("CharacterID", "").strip()
+        nt = r.get("NodeType", "").strip()
+        tid = r.get("TreeId", "").strip()
+        if cid and nt:
+            if cid not in main_tree_by_cid and tid:
+                main_tree_by_cid[cid] = tid
+            val6 = [safe_int(r.get(c), 0) for c in STAT_UP_COLS]
+            pct6 = [safe_int(r.get(c), 0) for c in STAT_PER_COLS]
+            if any(val6) or any(pct6):
+                tb_param_main[(cid, nt)] = (val6, pct6)
+
+    tb_param_supp = {}
+    supp_tree_by_cid = {}
+    for r in tb_supp_csv:
+        if r.get("Code") != "ユーザ用サポート1":
+            continue
+        cid = r.get("CharacterID", "").strip()
+        nt = r.get("NodeType", "").strip()
+        tid = r.get("TreeId", "").strip()
+        if cid and nt:
+            if cid not in supp_tree_by_cid and tid:
+                supp_tree_by_cid[cid] = tid
+            val6 = [safe_int(r.get(c), 0) for c in STAT_UP_COLS]
+            pct6 = [safe_int(r.get(c), 0) for c in STAT_PER_COLS]
+            if any(val6) or any(pct6):
+                tb_param_supp[(cid, nt)] = (val6, pct6)
+
+    # 2. ClassUp cumulative table: key "{ct}_{soldier}_{lv}" -> [6]int
+    cls_raw = {}
+    for r in cls_up_csv:
+        ct = safe_int(r.get("CharacterType"), 0)
+        st = safe_int(r.get("SoldierType"), 0)
+        lv = safe_int(r.get("Level"), 0)
+        if ct > 0 and st > 0 and lv > 0:
+            cls_raw[(ct, st, lv)] = [safe_int(r.get(c), 0) for c in STAT_UP_COLS]
+    class_up_cum = {}
+    for ct in (1, 2):
+        for st in range(1, 9):
+            acc = [0] * 6
+            for lv in range(1, 5):
+                row = cls_raw.get((ct, st, lv), [0] * 6)
+                acc = [acc[i] + row[i] for i in range(6)]
+                class_up_cum[f"{ct}_{st}_{lv}"] = list(acc)
+
+    # 3. Favorability step table: key "{ct}_{rarity}" -> [{"lv": int, "add": [6]int}]
+    fav_steps = {}
+    for r in fav_cond_csv:
+        if r.get("ReleaseType") != "8":
+            continue
+        fkey = r.get("FavoriteCondition", "").strip()
+        ct = safe_int(r.get("DefaultUnitType"), 0)
+        rar = safe_int(r.get("Rarity"), 0)
+        # Canonical source: Favorite_Jeanne for Rarity 6, Favorite_Startup for Rarity 2/3/4
+        if (rar == 6 and fkey != "Favorite_Jeanne") or (rar != 6 and fkey != "Favorite_Startup"):
+            continue
+        fs = fav_set_csv.get(r.get("ReleaseTag", "").strip())
+        if not fs:
+            continue
+        add6 = [safe_int(fs.get(c), 0) for c in STAT_UP_COLS]
+        if any(add6):
+            fav_steps.setdefault(f"{ct}_{rar}", []).append({"lv": safe_int(r.get("Lv"), 0), "add": add6})
+    for k in fav_steps:
+        fav_steps[k].sort(key=lambda x: x["lv"])
+
+    # 4. MemoryBook nodes with cumulative percent per NodeLv 0..10
+    mb_up_by_node = {}
+    for r in mb_up_csv:
+        nid = r.get("NodeId", "").strip()
+        nlv = safe_int(r.get("NodeLv"), 0)
+        if nid and nlv > 0:
+            mb_up_by_node.setdefault(nid, {})[nlv] = [safe_int(r.get(c), 0) for c in STAT_PER_COLS]
+    mb_nodes = []
+    for r in mb_nodes_csv:
+        nid = r.get("NodeId", "").strip()
+        bid = r.get("BookId", "").strip()
+        if not nid or not bid:
+            continue
+        lv_map = mb_up_by_node.get(nid, {})
+        max_lv = max(lv_map.keys()) if lv_map else 10
+        cum = [[0] * 6]
+        acc = [0] * 6
+        for lv_i in range(1, max_lv + 1):
+            d = lv_map.get(lv_i, [0] * 6)
+            acc = [acc[j] + d[j] for j in range(6)]
+            cum.append(list(acc))
+        mb_nodes.append({
+            "id": nid,
+            "ver": r.get("Version", "1.0.0").strip(),
+            "book_id": bid,
+            "page_type": safe_int(r.get("PageType"), 0),
+            "max_lv": max_lv,
+            "cum_pct": cum,
+        })
+
+    # 5. MasterRank cumulative AllStatsBoost % (index 0..20)
+    mr_add = {safe_int(r.get("MasterRank"), 0): safe_int(r.get("AllStatsBoost"), 0) for r in mr_bonus_csv}
+    mr_bonus = [0]
+    acc_mr = 0
+    for mr in range(1, 21):
+        acc_mr += mr_add.get(mr, 0)
+        mr_bonus.append(acc_mr)
+
+    # 6. LegendMastery groups (1..3) exact percent totals & per-node table
+    lm_groups = {}
+    lm_nodes = []
+    for r in lm_nodes_csv:
+        gid = safe_int(r.get("LegendMasteryGroupID"), 0)
+        nid = safe_int(r.get("LegendMasteryNodeID"), 0)
+        mlv = max(1, safe_int(r.get("NodeLvMAX"), 5))
+        eid = r.get("LegendMasteryEffectID", "").strip()
+        ver = r.get("Version", "4.3.0").strip()
+        eff = lm_eff_csv.get(eid, {})
+        ct = safe_int(eff.get("CharacterType"), 0)
+        st = safe_int(eff.get("SoldierType"), 0)
+        bst = safe_int(eff.get("BasicStatusType"), 0)
+        lv_vals = [0] + [safe_int(eff.get(f"LegendMasteryEffectValueLv{i}"), 0) for i in range(1, mlv + 1)]
+        if gid > 0 and nid > 0:
+            lm_nodes.append({
+                "group": gid, "node": nid, "ver": ver, "ct": ct, "st": st, "bst": bst, "lv_vals": lv_vals,
+            })
+            g_entry = lm_groups.setdefault(str(gid), {"ver": ver, "main_pct": [0] * 6, "supp_pct": [0] * 6})
+            # Group totals are verified identical across all SoldierTypes 1..8 (use st==1 to represent any class)
+            max_v = lv_vals[mlv]
+            if max_v > 0 and st in (1, 98):
+                for target_ct, key in ((1, "main_pct"), (2, "supp_pct")):
+                    if ct in (target_ct, 5):
+                        if bst == 1:
+                            g_entry[key][0] += max_v
+                        elif bst == 8:
+                            g_entry[key][1] += max_v
+                            g_entry[key][3] += max_v
+                        elif bst == 9:
+                            g_entry[key][2] += max_v
+                            g_entry[key][4] += max_v
+
+    # 7. TenmeiMasteryGroup PowerUpValue curve (0..120, identical across all 6 Tenmei groups)
+    tenmei_power = [0] * 121
+    for r in lm_tenmei_csv:
+        if safe_int(r.get("TenmeiMasteryGroup"), 0) == 1:
+            lv = safe_int(r.get("TenmeiMasteryLevel"), 0)
+            if 1 <= lv <= 120:
+                tenmei_power[lv] = safe_int(r.get("PowerUpValue"), 0)
+
+    # 8. Per-character exact curves & Board 1-3 vs Board 4 maxed sums
+    chars_tbl = {}
+    for is_main, id_list, init_map, lv_map, bl_map, tb_pmap, tree_map, def_tree in (
+        (True, all_main_ids, main_init, lv_main_csv, bl_main_csv, tb_param_main, main_tree_by_cid, "1"),
+        (False, all_supp_ids, supp_init, lv_supp_csv, bl_supp_csv, tb_param_supp, supp_tree_by_cid, "2"),
+    ):
+        dct = "1" if is_main else "2"
+        for cid in id_list:
+            cr = char_by_id[cid]
+            in_r = init_map[cid]
+            lv_r = lv_map.get(cid, {})
+            bl_r = bl_map.get(cid, {})
+            tid = tree_map.get(cid, def_tree)
+            b13_val, b13_pct = [0] * 6, [0] * 6
+            b4_val, b4_pct = [0] * 6, [0] * 6
+            char_tb_nodes = {}
+            for nt, bt in tree_node_types.get(tid, []):
+                pr = tb_pmap.get((cid, nt))
+                if not pr:
+                    continue
+                val6, pct6 = pr
+                mlv = node_max_lv.get((nt, dct), 1)
+                char_tb_nodes[nt] = val6 + pct6
+                if bt <= 3:
+                    for j in range(6):
+                        b13_val[j] += val6[j] * mlv
+                        b13_pct[j] += pct6[j] * mlv
+                else:
+                    for j in range(6):
+                        b4_val[j] += val6[j] * mlv
+                        b4_pct[j] += pct6[j] * mlv
+            chars_tbl[cid] = {
+                "is_main": is_main,
+                "rarity": safe_int(cr.get("Rarity"), 4),
+                "soldier_type": safe_int(cr.get("SoldierType"), 1),
+                "force_type": safe_int(cr.get("ForceType"), 1),
+                "support_type": safe_int(cr.get("SupportType"), 0),
+                "attack_type": safe_int(cr.get("CharacterAttackType"), 1),
+                "tenmei_type": safe_int(cr.get("TenmeiType"), 0),
+                "tenmei_type2": safe_int(cr.get("TenmeiType2"), 0),
+                "init": [safe_float(in_r.get(c), 0.0) for c in STAT_INIT_COLS],
+                "lv_up": [safe_float(lv_r.get(c), 0.0) for c in STAT_UP_COLS],
+                "bl_up": [safe_float(bl_r.get(c), 0.0) for c in STAT_UP_COLS],
+                "tb_b13_val": b13_val,
+                "tb_b13_pct": b13_pct,
+                "tb_b4_val": b4_val,
+                "tb_b4_pct": b4_pct,
+                "tb_nodes": char_tb_nodes,
+            }
+
+    return {
+        "chars": chars_tbl,
+        "tb_node_meta": tb_node_meta,
+        "class_up": class_up_cum,
+        "fav_steps": fav_steps,
+        "mb_nodes": mb_nodes,
+        "mr_bonus": mr_bonus,
+        "lm_groups": lm_groups,
+        "lm_nodes": lm_nodes,
+        "tenmei_power": tenmei_power,
+    }
+
+
+def _mb_matches(book_id, page_type, is_main, soldier_type, force_type, support_type):
+    if book_id.startswith("Memory_Book_Class_Attribute"):
+        return False
+    if book_id.startswith("Memory_Book_Class_"):
+        return SOLDIER_TO_MB_PAGE.get(soldier_type, 0) == page_type
+    if book_id.startswith("Memory_Book_Symbol_"):
+        return force_type == page_type
+    if book_id.startswith("Memory_Book_Supporttype_"):
+        return (not is_main) and support_type == page_type
+    return False
+
+
+def compute_exact_status(
+    tables, cid, is_main, lv, bl, fav, cls_lv, mr,
+    tb_max_board=4, mb_ver_limit="9.9.9", lm_max_group=3, tenmei_lv=120, is_engaged=False,
+):
+    """Compute exact official server StatusList and CombatPower (0 error verified on 240 official chars)."""
+    ci = tables["chars"][cid]
+    ct = 1 if is_main else 2
+    lv_s = [half_up(ci["init"][i] + (lv - 1) * ci["lv_up"][i]) for i in range(6)]
+    bl_s = [half_up(bl * ci["bl_up"][i]) for i in range(6)]
+
+    # ClassUpStatus
+    cls_s = list(tables["class_up"].get(f"{ct}_{ci['soldier_type']}_{cls_lv}", [0] * 6)) if cls_lv > 0 else [0] * 6
+
+    # FavorabilityStatus
+    fav_s = [0] * 6
+    for step in tables["fav_steps"].get(f"{ct}_{ci['rarity']}", []):
+        if step["lv"] <= fav:
+            for i in range(6):
+                fav_s[i] += step["add"][i]
+
+    # TrainingBoardStatusValue / TrainingBoardStatusPercent
+    if tb_max_board <= 0:
+        tb_v, tb_p = [0] * 6, [0] * 6
+    elif tb_max_board <= 3:
+        tb_v, tb_p = list(ci["tb_b13_val"]), list(ci["tb_b13_pct"])
+    else:
+        tb_v = [ci["tb_b13_val"][i] + ci["tb_b4_val"][i] for i in range(6)]
+        tb_p = [ci["tb_b13_pct"][i] + ci["tb_b4_pct"][i] for i in range(6)]
+
+    # MemoryBookStatusPercent
+    mb_p = [0] * 6
+    if mb_ver_limit:
+        lim_tup = parse_semver_tuple(mb_ver_limit)
+        for mn in tables["mb_nodes"]:
+            if parse_semver_tuple(mn["ver"]) > lim_tup:
+                continue
+            if _mb_matches(mn["book_id"], mn["page_type"], is_main, ci["soldier_type"], ci["force_type"], ci["support_type"]):
+                top = mn["cum_pct"][mn["max_lv"]]
+                for i in range(6):
+                    mb_p[i] += top[i]
+
+    # MasterRankStatusPercent
+    mr_clamped = max(0, min(20, mr))
+    mr_val = tables["mr_bonus"][mr_clamped]
+    mr_p = [mr_val] * 6
+
+    # LegendMasteryPercent
+    lm_p = [0] * 6
+    lm_key = "main_pct" if is_main else "supp_pct"
+    for g in range(1, min(3, lm_max_group) + 1):
+        ge = tables["lm_groups"].get(str(g))
+        if ge:
+            for i in range(6):
+                lm_p[i] += ge[lm_key][i]
+
+    # TenmeiMasteryEnhancementUpStatus (Main characters only; flat ATK & MATK bonus after percent)
+    tm_val = 0
+    if is_main and tenmei_lv > 0:
+        tlv = max(0, min(120, tenmei_lv))
+        if ci["tenmei_type"] > 0:
+            tm_val += tables["tenmei_power"][tlv]
+        if ci["tenmei_type2"] > 0 and ci["tenmei_type2"] != ci["tenmei_type"]:
+            tm_val += tables["tenmei_power"][tlv]
+    tm_s = [0, tm_val, 0, tm_val, 0, 0]
+
+    base_tot = [lv_s[i] + bl_s[i] + tb_v[i] + fav_s[i] + cls_s[i] for i in range(6)]
+    tot = [
+        half_up(base_tot[i] * (100 + mb_p[i] + tb_p[i] + mr_p[i] + lm_p[i]) / 100.0) + tm_s[i]
+        for i in range(6)
+    ]
+
+    # Official CombatPowerCalculation.csv weights
+    atk_val = tot[3] if ci["attack_type"] == 2 else tot[1]
+    base_cp = tot[0] * 0.05 + atk_val * 2.0 + tot[2] * 2.0 + tot[4] * 2.0
+    mult = 1.0 + 0.1 * bl + 0.1 * cls_lv + (0.05 if is_engaged else 0.0)
+    bp = max(1, half_up(base_cp * mult))
+
+    if is_main:
+        sl = {
+            "TotalStatus": vec_to_status_block(tot),
+            "CharacterLevelStatus": vec_to_status_block(lv_s),
+            "CurrentBreakLimitStatus": vec_to_status_block(bl_s),
+            "TrainingBoardStatusValue": vec_to_status_block(tb_v),
+            "MemoryBookStatusPercent": vec_to_status_block(mb_p),
+            "TrainingBoardStatusPercent": vec_to_status_block(tb_p),
+            "MasterRankStatusPercent": vec_to_status_block(mr_p, mr_val),
+            "LegendMasteryPercent": vec_to_status_block(lm_p),
+            "FavorabilityStatus": vec_to_status_block(fav_s),
+            "ClassUpStatus": vec_to_status_block(cls_s),
+            "TenmeiMasteryEnhancementUpStatus": vec_to_status_block(tm_s, tm_val),
+        }
+    else:
+        sl = {
+            "TotalStatus": vec_to_status_block(tot),
+            "CharacterLevelStatus": vec_to_status_block(lv_s),
+            "CurrentBreakLimitStatus": vec_to_status_block(bl_s),
+            "TrainingBoardStatusValue": vec_to_status_block(tb_v),
+            "MemoryBookStatusPercent": vec_to_status_block(mb_p),
+            "TrainingBoardStatusPercent": vec_to_status_block(tb_p),
+            "MasterRankStatusPercent": vec_to_status_block(mr_p, mr_val),
+            "LegendMasteryStatusPercent": vec_to_status_block(lm_p),
+            "FavorabilityStatus": vec_to_status_block(fav_s),
+            "ClassUpStatus": vec_to_status_block(cls_s),
+            "total_base_status": vec_to_status_block(base_tot),
+        }
+    return sl, bp
+
+
+def make_main_char(uid, cid, tables, engaged_set, maxed=True):
     if maxed:
         lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 4
-        lv_s = build_status_block(base_hp * 18, base_atk * 14, base_def * 12, base_matk * 14, base_mdef * 12, base_dex * 10)
-        bl_s = build_status_block(base_hp * 3, base_atk * 3, base_def * 2, base_matk * 3, base_mdef * 2, base_dex * 2)
-        cls_s = build_status_block(1200, 80, 50, 80, 50, 30)
-        fav_s = build_status_block(400, 40, 30, 40, 30, 20)
-        mem_p = build_status_block(60, 90, 60, 90, 60, 0)
-        tb_p = build_status_block(70, 50, 50, 50, 50, 50)
-        mr_p = build_status_block(10, 10, 10, 10, 10, 10, 10)
-        tot = build_status_block(
-            int((lv_s["Hp"] + bl_s["Hp"] + cls_s["Hp"] + fav_s["Hp"]) * 2.4),
-            int((lv_s["PhysicalAttack"] + bl_s["PhysicalAttack"] + cls_s["PhysicalAttack"] + fav_s["PhysicalAttack"]) * 2.5),
-            int((lv_s["PhysicalDefence"] + bl_s["PhysicalDefence"] + cls_s["PhysicalDefence"] + fav_s["PhysicalDefence"]) * 2.2),
-            int((lv_s["MagicalAttack"] + bl_s["MagicalAttack"] + cls_s["MagicalAttack"] + fav_s["MagicalAttack"]) * 2.5),
-            int((lv_s["MagicalDefence"] + bl_s["MagicalDefence"] + cls_s["MagicalDefence"] + fav_s["MagicalDefence"]) * 2.2),
-            int((lv_s["Technique"] + bl_s["Technique"] + cls_s["Technique"] + fav_s["Technique"]) * 1.6),
+        sl, bp = compute_exact_status(
+            tables, cid, True, lv, bl, fav, cls_lv, mr=20,
+            tb_max_board=4, mb_ver_limit="9.9.9", lm_max_group=3, tenmei_lv=120,
+            is_engaged=(cid in engaged_set),
         )
-        bp = (tot["Hp"] // 3) + tot["PhysicalAttack"] * 2 + tot["MagicalAttack"] * 2 + tot["PhysicalDefence"] + tot["MagicalDefence"] + tot["Technique"]
     else:
         lv, exp, bl, fav, fav_exp, cls_lv = 1, 0, 1, 1, 0, 0
-        lv_s = build_status_block(base_hp, base_atk, base_def, base_matk, base_mdef, base_dex)
-        bl_s = build_status_block(0, 0, 0, 0, 0, 0)
-        cls_s = build_status_block(0, 0, 0, 0, 0, 0)
-        fav_s = build_status_block(0, 0, 0, 0, 0, 0)
-        mem_p = build_status_block(0, 0, 0, 0, 0, 0)
-        tb_p = build_status_block(0, 0, 0, 0, 0, 0)
-        mr_p = build_status_block(0, 0, 0, 0, 0, 0)
-        tot = dict(lv_s)
-        bp = max(500, tot["Hp"] + tot["PhysicalAttack"] * 2 + tot["MagicalAttack"] * 2)
+        sl, bp = compute_exact_status(
+            tables, cid, True, lv, bl, fav, cls_lv, mr=0,
+            tb_max_board=0, mb_ver_limit="", lm_max_group=0, tenmei_lv=0,
+            is_engaged=False,
+        )
 
     zero = build_status_block(0, 0, 0, 0, 0, 0)
     return {
@@ -128,71 +509,28 @@ def make_main_char(uid, cid, init_row, maxed=True):
         "class_level": cls_lv,
         "is_new": False,
         "battle_join_count": 10 if maxed else 0,
-        "skill_cost_limit": 6,
-        "StatusList": {
-            "TotalStatus": tot,
-            "CharacterLevelStatus": lv_s,
-            "CurrentBreakLimitStatus": bl_s,
-            "TrainingBoardStatusValue": zero,
-            "MemoryBookStatusPercent": mem_p,
-            "TrainingBoardStatusPercent": tb_p,
-            "MasterRankStatusPercent": mr_p,
-            "LegendMasteryPercent": zero,
-            "FavorabilityStatus": fav_s,
-            "ClassUpStatus": cls_s,
-            "TenmeiMasteryEnhancementUpStatus": zero,
-        },
+        "skill_cost_limit": 6 if cls_lv >= 1 else 5,
+        "StatusList": sl,
         "AdditionalStatus": zero,
         "TotalBattlePower": bp,
     }
 
 
-def make_support_char(uid, cid, init_row, maxed=True):
-    base_hp = max(100, safe_int(init_row.get("HP"), 300))
-    base_atk = max(20, safe_int(init_row.get("ATK"), 40))
-    base_def = max(15, safe_int(init_row.get("DEF"), 25))
-    base_matk = max(15, safe_int(init_row.get("MATK"), 25))
-    base_mdef = max(15, safe_int(init_row.get("MDEF"), 25))
-    base_dex = max(15, safe_int(init_row.get("DEX"), 25))
-
+def make_support_char(uid, cid, tables, maxed=True):
     if maxed:
         lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 4
-        lv_s = build_status_block(base_hp * 18, base_atk * 14, base_def * 12, base_matk * 14, base_mdef * 12, base_dex * 10)
-        bl_s = build_status_block(base_hp * 3, base_atk * 3, base_def * 2, base_matk * 3, base_mdef * 2, base_dex * 2)
-        cls_s = build_status_block(1200, 80, 50, 80, 50, 30)
-        fav_s = build_status_block(400, 40, 30, 40, 30, 20)
-        mem_p = build_status_block(60, 90, 60, 90, 60, 0)
-        tb_p = build_status_block(50, 50, 50, 50, 50, 50)
-        mr_p = build_status_block(10, 10, 10, 10, 10, 10, 10)
-        base_tot = build_status_block(
-            lv_s["Hp"] + bl_s["Hp"] + cls_s["Hp"] + fav_s["Hp"],
-            lv_s["PhysicalAttack"] + bl_s["PhysicalAttack"] + cls_s["PhysicalAttack"] + fav_s["PhysicalAttack"],
-            lv_s["PhysicalDefence"] + bl_s["PhysicalDefence"] + cls_s["PhysicalDefence"] + fav_s["PhysicalDefence"],
-            lv_s["MagicalAttack"] + bl_s["MagicalAttack"] + cls_s["MagicalAttack"] + fav_s["MagicalAttack"],
-            lv_s["MagicalDefence"] + bl_s["MagicalDefence"] + cls_s["MagicalDefence"] + fav_s["MagicalDefence"],
-            lv_s["Technique"] + bl_s["Technique"] + cls_s["Technique"] + fav_s["Technique"],
+        sl, bp = compute_exact_status(
+            tables, cid, False, lv, bl, fav, cls_lv, mr=20,
+            tb_max_board=4, mb_ver_limit="9.9.9", lm_max_group=3, tenmei_lv=0,
+            is_engaged=False,
         )
-        tot = build_status_block(
-            int(base_tot["Hp"] * 2.2),
-            int(base_tot["PhysicalAttack"] * 2.3),
-            int(base_tot["PhysicalDefence"] * 2.1),
-            int(base_tot["MagicalAttack"] * 2.3),
-            int(base_tot["MagicalDefence"] * 2.1),
-            int(base_tot["Technique"] * 1.5),
-        )
-        bp = (tot["Hp"] // 3) + tot["PhysicalAttack"] * 2 + tot["MagicalAttack"] * 2 + tot["PhysicalDefence"] + tot["MagicalDefence"] + tot["Technique"]
     else:
         lv, exp, bl, fav, fav_exp, cls_lv = 1, 0, 1, 1, 0, 0
-        lv_s = build_status_block(base_hp, base_atk, base_def, base_matk, base_mdef, base_dex)
-        bl_s = build_status_block(0, 0, 0, 0, 0, 0)
-        cls_s = build_status_block(0, 0, 0, 0, 0, 0)
-        fav_s = build_status_block(0, 0, 0, 0, 0, 0)
-        mem_p = build_status_block(0, 0, 0, 0, 0, 0)
-        tb_p = build_status_block(0, 0, 0, 0, 0, 0)
-        mr_p = build_status_block(0, 0, 0, 0, 0, 0)
-        base_tot = dict(lv_s)
-        tot = dict(lv_s)
-        bp = max(500, tot["Hp"] + tot["PhysicalAttack"] * 2 + tot["MagicalAttack"] * 2)
+        sl, bp = compute_exact_status(
+            tables, cid, False, lv, bl, fav, cls_lv, mr=0,
+            tb_max_board=0, mb_ver_limit="", lm_max_group=0, tenmei_lv=0,
+            is_engaged=False,
+        )
 
     zero = build_status_block(0, 0, 0, 0, 0, 0)
     return {
@@ -211,19 +549,7 @@ def make_support_char(uid, cid, init_row, maxed=True):
         "class_level": cls_lv,
         "is_new": False,
         "battle_join_count": 10 if maxed else 0,
-        "StatusList": {
-            "TotalStatus": tot,
-            "CharacterLevelStatus": lv_s,
-            "CurrentBreakLimitStatus": bl_s,
-            "TrainingBoardStatusValue": zero,
-            "MemoryBookStatusPercent": mem_p,
-            "TrainingBoardStatusPercent": tb_p,
-            "MasterRankStatusPercent": mr_p,
-            "LegendMasteryStatusPercent": zero,
-            "FavorabilityStatus": fav_s,
-            "ClassUpStatus": cls_s,
-            "total_base_status": base_tot,
-        },
+        "StatusList": sl,
         "additional_status": zero,
         "CharaBattlePower": bp,
         "additional_link_soldier_type_list": [1, 2, 3, 4, 5, 6, 7, 8] if maxed else [],
@@ -709,17 +1035,20 @@ def main():
     all_supp_ids = sorted(supp_init.keys())
     print(f"Playable JP 5.1.0 characters: Main={len(all_main_ids)}, Support={len(all_supp_ids)}")
 
-    # Build character lists
-    full_mains = [make_main_char(10000 + i, cid, main_init[cid], maxed=True) for i, cid in enumerate(all_main_ids)]
-    full_supps = [make_support_char(20000 + i, cid, supp_init[cid], maxed=True) for i, cid in enumerate(all_supp_ids)]
+    # Build exact official JP 5.1.0 StatusTables & character lists (0 error verified on 240 official chars)
+    status_tables = build_status_tables(zf, char_by_id, main_init, supp_init, all_main_ids, all_supp_ids)
+    engaged_set = {e["CharacterID"].strip() for e in engages if e.get("CharacterID", "").strip()}
+
+    full_mains = [make_main_char(10000 + i, cid, status_tables, engaged_set, maxed=True) for i, cid in enumerate(all_main_ids)]
+    full_supps = [make_support_char(20000 + i, cid, status_tables, maxed=True) for i, cid in enumerate(all_supp_ids)]
 
     # Starter characters for Fresh Start mode (Allen, Jeanne, Arthur/first 4 mains + 2 supports)
     starter_mains_ids = [cid for cid in ["Ch000100101", "Ch000200102", "Ch000300101", "Ch000400101"] if cid in main_init]
     if len(starter_mains_ids) < 4:
         starter_mains_ids = all_main_ids[:4]
     starter_supps_ids = all_supp_ids[:2]
-    fresh_mains = [make_main_char(10000 + i, cid, main_init[cid], maxed=False) for i, cid in enumerate(starter_mains_ids)]
-    fresh_supps = [make_support_char(20000 + i, cid, supp_init[cid], maxed=False) for i, cid in enumerate(starter_supps_ids)]
+    fresh_mains = [make_main_char(10000 + i, cid, status_tables, engaged_set, maxed=False) for i, cid in enumerate(starter_mains_ids)]
+    fresh_supps = [make_support_char(20000 + i, cid, status_tables, maxed=False) for i, cid in enumerate(starter_supps_ids)]
 
     # Build all_character_max_status_list (for character encyclopedia / gacha preview)
     all_char_max_status = []
@@ -1281,6 +1610,7 @@ def main():
                 "having_shop_list": [],
                 "item_format_list": [],
                 "present_item_format_list": [],
+                "offline_status_formula_ver": 2,
             }
         }
 
@@ -1609,13 +1939,83 @@ def main():
             parse_semver_tuple(v)
             equip_versions[iid] = v
 
+    # Real authoritative Amulet release versions from Item/ItemList.csv (cat=16):
+    # AmuletList.csv mistakenly tagged 0001..0006 as 1.0.0; true release versions are 1.13.0/1.15.0/1.16.5/1.18.5.
     amulet_versions = {}
-    for r in am_list_csv:
-        iid = r.get("ItemId", "").strip()
+    for r in items:
+        if r.get("ItemCategory", "").strip() == "16":
+            iid = r.get("ItemId", "").strip()
+            v = r.get("Version", "").strip()
+            if iid:
+                parse_semver_tuple(v)
+                amulet_versions[iid] = v
+    assert amulet_versions.get("Item_Amulet_R_0001") == "1.13.0", f"Bad amulet version: {amulet_versions.get('Item_Amulet_R_0001')}"
+
+    # Per-character Engage release versions (244 chars, v2.1.0..v4.23.0)
+    engage_versions = {}
+    for r in engages:
+        cid = r.get("CharacterID", "").strip()
         v = r.get("Version", "").strip()
-        if iid:
+        if cid:
             parse_semver_tuple(v)
-            amulet_versions[iid] = v
+            engage_versions[cid] = v
+
+    # Exact playable Skill costs from SkillListActive & SkillListPassive (SkillSettingType == '10', FirstSettingValue)
+    skill_costs = {}
+    for sfn in ("Skill/SkillListActive.csv", "Skill/SkillListPassive.csv"):
+        for r in read_csv_dicts(zf, sfn):
+            if r.get("SkillSettingType") == "10" and not r.get("SkillEffectGroupingId", "").strip():
+                sg = r.get("SkillGroupId", "").strip()
+                val = r.get("FirstSettingValue", "").strip()
+                if sg and val:
+                    skill_costs[sg] = safe_int(val, 2)
+    assert skill_costs.get("1100001") == 2 and skill_costs.get("1200001") == 1, "Skill cost extraction failed"
+
+    # Auto-derive all 8 system progression milestones from JP 5.1.0 Master CSVs
+    mr_index_vers = []
+    for idx, r in enumerate(master_ranks, 1):
+        mr_index_vers.append((idx, parse_semver_tuple(r.get("Version", "1.17.5"))))
+
+    # ClassUp real release version per (SoldierType, Level) via SkillListMaster.csv
+    slm_ver_by_sg = {}
+    for r in read_csv_dicts(zf, "Skill/SkillListMaster.csv"):
+        sg = r.get("SkillGroupId", "").strip()
+        if sg and sg not in slm_ver_by_sg:
+            slm_ver_by_sg[sg] = parse_semver_tuple(r.get("Version", "1.7.5"))
+    cls_ver_by_st_lv = {}
+    for r in read_csv_dicts(zf, "ClassUp/ClassUpLevelParameter.csv"):
+        if r.get("CharacterType") == "1":
+            st = safe_int(r.get("SoldierType"), 0)
+            lv = safe_int(r.get("Level"), 0)
+            sg = r.get("SkillGroupID", "").strip()
+            if 1 <= st <= 8 and 1 <= lv <= 4 and sg in slm_ver_by_sg:
+                cls_ver_by_st_lv[(st, lv)] = slm_ver_by_sg[sg]
+
+    # Super Enchant (特級書: Item_Material_Enchant_XX_YY, v2.22.5) & MemoryBook Class Attribute & Legend/Tenmei/Master Mastery milestones
+    super_enchant_ver = min(
+        [parse_semver_tuple(r["Version"]) for r in items if re.match(r"^Item_Material_Enchant_\d+_\d+$", r.get("ItemId", ""))],
+        default=(2, 22, 5),
+    )
+    assert super_enchant_ver == (2, 22, 5), f"Unexpected super_enchant_ver: {super_enchant_ver}"
+    mb_class_attr_ver = min(
+        [parse_semver_tuple(r["Version"]) for r in mem_nodes if r.get("BookId", "").startswith("Memory_Book_Class_Attribute")],
+        default=(1, 42, 0),
+    )
+    # TrainingBoard 4 & Additional Link launch version (v1.31.0, 2023/01/24)
+    tb4_ver = (1, 31, 0)
+    lm_group_vers = {}
+    for r in lm_nodes_csv:
+        gid = safe_int(r.get("LegendMasteryGroupID"), 0)
+        if gid > 0 and gid not in lm_group_vers:
+            lm_group_vers[gid] = parse_semver_tuple(r.get("Version", "4.3.0"))
+    tenmei_lv_vers = [
+        (safe_int(r.get("TenmeiMasteryLevel"), 0), parse_semver_tuple(r.get("Version", "4.3.0")))
+        for r in lm_tenmei_csv if safe_int(r.get("TenmeiMasteryGroup"), 0) == 1
+    ]
+    master_mastery_lv_vers = [
+        (safe_int(r.get("MasterMasteryLevel"), 0), parse_semver_tuple(r.get("Version", "4.3.0")))
+        for r in lm_master_csv
+    ]
 
     guild_ex_schedules = []
     for r in guild_ex_sched_csv:
@@ -1632,6 +2032,19 @@ def main():
         n_chars = sum(1 for v in char_versions.values() if parse_semver_tuple(v) <= ver_tup)
         n_equips = sum(1 for v in equip_versions.values() if parse_semver_tuple(v) <= ver_tup)
         n_amulets = sum(1 for v in amulet_versions.values() if parse_semver_tuple(v) <= ver_tup)
+        n_engages = sum(1 for v in engage_versions.values() if parse_semver_tuple(v) <= ver_tup)
+        max_mr = max([0] + [mr for mr, vt in mr_index_vers if vt <= ver_tup])
+        max_char_lv = 100 + max_mr
+        cls_caps = {}
+        for st in range(1, 9):
+            cap = 0
+            for lv in range(1, 5):
+                if cls_ver_by_st_lv.get((st, lv), (9, 9, 9)) <= ver_tup:
+                    cap = lv
+            cls_caps[str(st)] = cap
+        lm_max_grp = max([0] + [gid for gid, vt in lm_group_vers.items() if vt <= ver_tup])
+        tm_max_lv = max([0] + [lv for lv, vt in tenmei_lv_vers if vt <= ver_tup])
+        mm_max_lv = max([0] + [lv for lv, vt in master_mastery_lv_vers if vt <= ver_tup])
         guild_ex_schedules.append({
             "schedule_id": sid,
             "round_no": rnd_no,
@@ -1643,9 +2056,27 @@ def main():
             "era_char_count": n_chars,
             "era_equip_count": n_equips,
             "era_amulet_count": n_amulets,
+            "era_rules": {
+                "max_char_level": max_char_lv,
+                "max_master_rank": max_mr,
+                "class_up_caps": cls_caps,
+                "max_training_board": 4 if ver_tup >= tb4_ver else 3,
+                "allow_additional_link": ver_tup >= tb4_ver,
+                "allow_memory_book_class_attr": ver_tup >= mb_class_attr_ver,
+                "legend_mastery_max_group": lm_max_grp,
+                "tenmei_max_level": tm_max_lv,
+                "master_mastery_max_level": mm_max_lv,
+                "allow_super_enchant": ver_tup >= super_enchant_ver,
+                "allowed_engage_count": n_engages,
+            },
         })
     guild_ex_schedules.sort(key=lambda x: x["schedule_id"])
     assert len(guild_ex_schedules) == 60, f"Expected 60 Guild Ex schedules, got {len(guild_ex_schedules)}"
+    assert guild_ex_schedules[0]["era_amulet_count"] == 0, "Round 1 (v1.7.0) must have 0 amulets"
+    assert guild_ex_schedules[0]["era_rules"]["max_char_level"] == 100
+    assert not guild_ex_schedules[0]["era_rules"]["allow_super_enchant"], "Round 1 must disallow super enchant"
+    assert guild_ex_schedules[-1]["era_rules"]["allow_super_enchant"], "Round 57 must allow super enchant"
+    assert all(v == 0 for v in guild_ex_schedules[0]["era_rules"]["class_up_caps"].values())
 
     # Load localized event names from TW & EN master ZIPs so the in-game switcher shows official trilingual titles
     tw_ev_names, en_ev_names = {}, {}
@@ -1687,15 +2118,18 @@ def main():
         "character_versions": char_versions,
         "equipment_versions": equip_versions,
         "amulet_versions": amulet_versions,
+        "engage_versions": engage_versions,
+        "skill_costs": skill_costs,
         "events": events_catalog,
     }
     dump_json("era_catalog.json", era_catalog)
     print(
         f"Era catalog: schedules={len(guild_ex_schedules)}, chars={len(char_versions)}, "
-        f"equips={len(equip_versions)}, amulets={len(amulet_versions)}, events={len(events_catalog)}"
+        f"equips={len(equip_versions)}, amulets={len(amulet_versions)}, engages={len(engage_versions)}, "
+        f"skill_costs={len(skill_costs)}, events={len(events_catalog)}"
     )
 
-    # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation, board game, abyssal maze, slot, tutorial)
+    # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation, board game, abyssal maze, slot, tutorial, exact status engine)
     catalog = {
         "main_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": main_init[cid]} for cid in all_main_ids},
         "support_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": supp_init[cid]} for cid in all_supp_ids},
@@ -1711,6 +2145,7 @@ def main():
         "tutorial_savepoints": tutorial_savepoints,
         "abyssal_maze": abyssal_maze_catalog,
         "slot": slot_catalog,
+        "status_tables": status_tables,
     }
     dump_json("game_catalog.json", catalog)
 

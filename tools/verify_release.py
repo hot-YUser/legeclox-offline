@@ -357,6 +357,7 @@ def verify_live_http_api():
         fresh_ud = json.loads(fresh_raw)["result"]
         assert len(fresh_ud["CharacterList"]["mainCharacterList"]) < 20
         starter_cid = fresh_ud["CharacterList"]["mainCharacterList"][0]["master_character_id"]
+        starter_bp_lv1 = fresh_ud["CharacterList"]["mainCharacterList"][0]["TotalBattlePower"]
 
         st, _, raw = http_req(f"{base}/v1/quest/start", "POST", {"quest_id": "10101"})
         assert st == 200 and "quest_seed" in json.loads(raw)["result"]
@@ -372,7 +373,7 @@ def verify_live_http_api():
         assert st == 200
         enh_chars = json.loads(raw)["result"]["player_all_asset"]["MainCharacter"]
         c0 = [c for c in enh_chars if c["master_character_id"] == starter_cid][0]
-        assert c0["level"] >= 11 and c0["TotalBattlePower"] > 500
+        assert c0["level"] >= 11 and c0["TotalBattlePower"] > starter_bp_lv1, f"Lv11 BP {c0['TotalBattlePower']} <= Lv1 BP {starter_bp_lv1}"
         st, _, _ = http_req(f"{base}/v1/character/break_limit", "POST", {"characterId": starter_cid})
         assert st == 200
         st, _, _ = http_req(f"{base}/v1/preset/update_formation", "POST", {"presetMasterId": "P1", "formationParameter": []})
@@ -391,6 +392,9 @@ def verify_live_http_api():
         assert st == 200 and json.loads(raw)["result"]["guild_internal_data"]["guild_id"] > 0
         st, _, raw = http_req(f"{base}/offline/guild_ex/state")
         assert st == 200 and len(json.loads(raw)["schedules"]) == 60
+        st, _, raw = http_req(f"{base}/offline/guild_ex/era_projection?schedule_id=1")
+        p1 = json.loads(raw)
+        assert st == 200 and p1["era_caps"]["max_char_level"] == 100 and len(p1["chars"]) >= 4
         st, _, raw = http_req(f"{base}/offline/event/state")
         assert st == 200 and len(json.loads(raw)["events"]) >= 120
         st, _, raw = http_req(f"{base}/console/api/slots")

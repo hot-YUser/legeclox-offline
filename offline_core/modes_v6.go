@@ -67,6 +67,7 @@ type EraSchedule struct {
 	EraCharCount   int               `json:"era_char_count"`
 	EraEquipCount  int               `json:"era_equip_count"`
 	EraAmuletCount int               `json:"era_amulet_count"`
+	EraRules       EraRules          `json:"era_rules"`
 }
 
 type EraEvent struct {
@@ -87,6 +88,8 @@ type EraCatalog struct {
 	CharacterVersions map[string]string `json:"character_versions"`
 	EquipmentVersions map[string]string `json:"equipment_versions"`
 	AmuletVersions    map[string]string `json:"amulet_versions"`
+	EngageVersions    map[string]string `json:"engage_versions"`
+	SkillCosts        map[string]int    `json:"skill_costs"`
 	Events            []EraEvent        `json:"events"`
 }
 
@@ -171,8 +174,9 @@ func (gs *GameState) findEraScheduleLocked(sid int) *EraSchedule {
 }
 
 func (gs *GameState) eraAllowedListsLocked(ver string) (chars, equips, amulets []string) {
+	chars, equips, amulets = []string{}, []string{}, []string{}
 	if gs.Era == nil || ver == "" {
-		return []string{}, []string{}, []string{}
+		return
 	}
 	for cid, cv := range gs.Era.CharacterVersions {
 		if versionLE(cv, ver) {
@@ -336,11 +340,15 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 		sched := gs.findEraScheduleLocked(sid)
 		ver := "4.24.0"
 		rnd := 57
+		var eraCaps *EraRules
 		if sched != nil {
 			ver = sched.Version
 			rnd = sched.RoundNo
+			rc := sched.EraRules
+			eraCaps = &rc
 		}
 		chars, equips, amulets := gs.eraAllowedListsLocked(ver)
+		engages := gs.eraAllowedEngagesLocked(ver)
 		var schedOut []map[string]any
 		if gs.Era != nil {
 			schedOut = make([]map[string]any, 0, len(gs.Era.GuildExSchedules))
@@ -354,6 +362,7 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 					"era_char_count":   s.EraCharCount,
 					"era_equip_count":  s.EraEquipCount,
 					"era_amulet_count": s.EraAmuletCount,
+					"max_char_level":   s.EraRules.MaxCharLevel,
 					"best_total":       gs.guildExTotalScoreLocked(s.ScheduleID),
 				})
 			}
@@ -371,9 +380,11 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 			"lang":            lang,
 			"scores":          map[string]int{"1": scores[1], "2": scores[2], "3": scores[3]},
 			"best_total":      scores[1] + scores[2] + scores[3],
+			"era_caps":        eraCaps,
 			"allowed_chars":   chars,
 			"allowed_equips":  equips,
 			"allowed_amulets": amulets,
+			"allowed_engages": engages,
 			"schedules":       schedOut,
 		})
 
@@ -407,11 +418,15 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 		sched := gs.findEraScheduleLocked(sid)
 		ver := "4.24.0"
 		rnd := 57
+		var eraCaps *EraRules
 		if sched != nil {
 			ver = sched.Version
 			rnd = sched.RoundNo
+			rc := sched.EraRules
+			eraCaps = &rc
 		}
 		chars, equips, amulets := gs.eraAllowedListsLocked(ver)
+		engages := gs.eraAllowedEngagesLocked(ver)
 		scores := gs.guildExScoresForScheduleLocked(sid)
 		gs.mu.Unlock()
 		writeJSON(w, 200, map[string]any{
@@ -423,10 +438,24 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 			"version":         ver,
 			"scores":          map[string]int{"1": scores[1], "2": scores[2], "3": scores[3]},
 			"best_total":      scores[1] + scores[2] + scores[3],
+			"era_caps":        eraCaps,
 			"allowed_chars":   chars,
 			"allowed_equips":  equips,
 			"allowed_amulets": amulets,
+			"allowed_engages": engages,
 		})
+
+	case "/offline/guild_ex/era_projection":
+		reqSid := 0
+		if qs := strings.TrimSpace(r.URL.Query().Get("schedule_id")); qs != "" {
+			if n, err := strconv.Atoi(qs); err == nil && n >= 1 && n <= 60 {
+				reqSid = n
+			}
+		}
+		gs.mu.RLock()
+		proj := gs.buildGuildExEraProjectionLocked(reqSid)
+		gs.mu.RUnlock()
+		writeJSON(w, 200, proj)
 
 	case "/offline/event/state":
 		gs.mu.RLock()
