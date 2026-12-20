@@ -1074,7 +1074,9 @@ def main():
             with zipfile.ZipFile(tmp_z, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
                 for fn, (data, ct) in sorted(base_entries.items()):
                     zout.writestr(fn, data, compress_type=ct)
-                zout.writestr("assets/bin/Data/unity_app_guid", f"{base_guid}-{tag}".encode("ascii"), compress_type=zipfile.ZIP_DEFLATED)
+                h_md = hashlib.sha256(f"{base_guid}:{lang}:".encode("ascii") + md_p.read_bytes()).hexdigest()
+                lang_guid = f"{h_md[:8]}-{h_md[8:12]}-{h_md[12:16]}-{h_md[16:20]}-{h_md[20:32]}"
+                zout.writestr("assets/bin/Data/unity_app_guid", lang_guid.encode("ascii"), compress_type=zipfile.ZIP_DEFLATED)
                 zout.write(md_p, "assets/bin/Data/Managed/Metadata/global-metadata.dat", compress_type=zipfile.ZIP_DEFLATED)
                 zout.write(u3d_p, "assets/bin/Data/data.unity3d", compress_type=zipfile.ZIP_STORED)
             shutil.copy2(tmp_z, out_zip)

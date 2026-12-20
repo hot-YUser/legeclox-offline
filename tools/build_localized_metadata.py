@@ -296,10 +296,252 @@ def is_safe_pair(jp_s: str, other_s: str, lang_code: str) -> tuple[bool, str]:
     # Reject obvious symbol/code identifiers accidentally matched
     if re.fullmatch(r"[A-Za-z0-9_./:-]+", other_s) and len(jp_s) >= 6 and "_" in other_s:
         return False, "identifier_like"
+    # Reject malformed official rich-text tags (e.g. EN 4.3.0 "</color=#FF5B4C>" / "</color=#FF5000>")
+    if "</color=" in other_s:
+        return False, "malformed_richtext_tag"
     # For EN, reject if target still has Japanese kana (indicates misaligned JP string)
     if lang_code == "en" and re.search(r"[\u3040-\u30ff]", other_s):
         return False, "en_contains_kana"
     return True, "ok"
+
+
+_ANCHOR_TRANS = str.maketrans(
+    {
+        "「": '"',
+        "」": '"',
+        "『": '"',
+        "』": '"',
+        "、": ",",
+        "。": ".",
+        "，": ",",
+        "．": ".",
+        "：": ":",
+        "；": ";",
+        "！": "!",
+        "？": "?",
+        "【": "[",
+        "】": "]",
+        "（": "(",
+        "）": ")",
+        "×": "x",
+    }
+)
+_CSPACE_RE = re.compile(r"<cspace=[^>]+>", re.IGNORECASE)
+_ASCII_IDENT_RE = re.compile(r"[A-Za-z0-9_]+")
+_LONG_IDENT_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{8,}")
+
+
+def _norm_anchor(s: str) -> str:
+    s = _CSPACE_RE.sub("", s).translate(_ANCHOR_TRANS)
+    return re.sub(r"\s+", "", s)
+
+
+def _anchors_equiv(js: str, os_: str, lang_code: str) -> bool:
+    if js == os_:
+        return True
+    # Hard word-order guard: never allow a rich-text tag anchor to absorb CJK prose
+    # (blocks C# word-order splits like "<color=#ff9933>" -> "將失去道具<color=#ff9933>").
+    if ("<" in js or ">" in js) and CJK_RE.search(os_):
+        return False
+    if lang_code == "zh-TW" and js == "OK" and os_ == "確定":
+        return True
+    if _norm_anchor(js) == _norm_anchor(os_):
+        return True
+    # Bracketed placeholder templates (e.g. "【{0}F】{1}" <-> "{0}F {1}")
+    j_ph = PH_RE.findall(js)
+    if j_ph and j_ph == PH_RE.findall(os_):
+        j_bare = re.sub(r"[\[\]【】()（）\s]+", "", js)
+        o_bare = re.sub(r"[\[\]【】()（）\s]+", "", os_)
+        if j_bare == o_bare:
+            return True
+    return False
+
+
+# Method-verified official 4.3 <-> 5.1 len_diff UI pairs where JP 5.1.0 and TW/EN 4.3.0
+# differ in literal count or Clang basic-block ordering (e.g. QuestStageInfoPopupBehaviour
+# swaps positions 0 & 2). Every entry is dynamically asserted to exist verbatim inside
+# both JP 5.1.0 and official TW/EN 4.3.0 method bodies at build time.
+_VERIFIED_LEN_DIFF_PAIRS: dict[str, list[tuple[str, str, str]]] = {
+    "zh-TW": [
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "クエストをクリアしていないため、周回出撃できません",
+            "尚未過關關卡，無法自動出擊",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "星3クリアしていないため、スキップできません",
+            "尚未以3星過關，無法跳過",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "クリアしていないため、スキップできません",
+            "尚未過關，無法跳過",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "1Fをクリアすると選択できる様になります",
+            "通關1F後即可選擇",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "発生していた襲来は終了しました",
+            "來襲已結束",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "このバトルに出撃できるシンボルのキャラがいません",
+            "沒有可在本戰鬥出擊的陣營角色",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.PrivacyPolicyAndTermsPopupBehaviour::ChangeText/4",
+            "「利用規約」と「プライバシーポリシー」が更新されました。\n\n「利用規約」と「プライバシーポリシー」をご確認のうえ、\n「同意する」ボタンを押してください。",
+            "「使用規約」與「隱私權政策」已更新。\n\n請在檢視「使用規約」與「隱私權政策」過後，\n按下「我同意」按鈕。",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.PrivacyPolicyAndTermsPopupBehaviour::ChangeText/4",
+            "本ゲームをプレイするには\n「利用規約」と「プライバシーポリシー」に\n同意する必要があります。\n\n「利用規約」と「プライバシーポリシー」をご確認のうえ、\n「同意する」を押してください。",
+            "在遊玩本遊戲前，必須同意\n「使用規約」與\n「隱私權政策」。\n\n請在檢視「使用規約」與「隱私權政策」過後，\n按下「我同意」。",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.PrivacyPolicyAndTermsPopupBehaviour::ChangeText/4",
+            "「プライバシーポリシー」が更新されました。\n\n「プライバシーポリシー」をご確認のうえ、\n「同意する」ボタンを押してください。",
+            "「隱私權政策」已更新。\n\n請在檢視「隱私權政策」過後，\n按下「我同意」按鈕。",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.PrivacyPolicyAndTermsPopupBehaviour::ChangeText/4",
+            "本ゲームをプレイするには\n「ゲーム内仮想通貨に関する注意事項」に\n同意する必要があります。\n\n「ゲーム内仮想通貨に関する注意事項」をご確認のうえ、\n「同意する」を押してください。",
+            "在遊玩本遊戲前，\n必須同意\n「關於遊戲內虛擬貨幣的注意事項」。\n\n請在檢視「關於遊戲內虛擬貨幣的注意事項」過後，\n按下「我同意」。",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.PrivacyPolicyAndTermsPopupBehaviour::ChangeText/4",
+            "「ゲーム内仮想通貨に関する注意事項」が更新されました。\n\n「ゲーム内仮想通貨に関する注意事項」をご確認のうえ、\n｢同意する｣ボタンを押してください。",
+            "「關於遊戲內虛擬貨幣的注意事項」已更新。\n\n請在檢視「關於遊戲內虛擬貨幣的注意事項」過後，\n按下「我同意」按鈕。",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.SubPages.Guild.GuildQuestPartsBehaviour::Initialize/4",
+            "ギルドLv\n{0}で解放",
+            "公會Lv{0}後開放",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.SkillTestPopupViewModel::BuildForRecollectionTower/3",
+            "階層クエスト選択",
+            "選擇階層關卡",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.CharacterAllEnhanceSelectPopupBehaviour::Setup/1",
+            "強化可能なキャラがいません。",
+            "沒有可強化的角色。",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.ProductDetailPopupBehaviour::Setup/2",
+            "抽選内容",
+            "抽選內容",
+        ),
+        (
+            "Assembly-CSharp.dll|<>c__DisplayClass19_0::<OnClickEscapeButton>b__0/1",
+            "本当に撤退しますか？",
+            "確定撤離關卡嗎？",
+        ),
+    ],
+    "en": [
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "クエストをクリアしていないため、周回出撃できません",
+            "Skip unavailable because you have not cleared with this quest.",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "星3クリアしていないため、スキップできません",
+            "Skip unavailable because you have not cleared with 3 stars.",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "クリアしていないため、スキップできません",
+            "Skip unavailable because you have not cleared with this quest.",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "1Fをクリアすると選択できる様になります",
+            "You can select this option after clearing the 1F.",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "発生していた襲来は終了しました",
+            "The ambush has ended.",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.CommonPopup.QuestStageInfoPopupBehaviour::OnUpdateState/0",
+            "このバトルに出撃できるシンボルのキャラがいません",
+            "No characters with this symbol are available to fight this battle.",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.ProductDetailPopupBehaviour::Setup/2",
+            "抽選内容",
+            "Lottery Details",
+        ),
+        (
+            "Assembly-CSharp.dll|UI.Components.Popups.TrainingBoard.TrainingNodePopupBehaviour::UpdateRightTrainingBase/2",
+            "解放後の効果",
+            "Effect After Unlocking",
+        ),
+        (
+            "Assembly-CSharp.dll|LimitedMissionPageTabParts::Bind/1",
+            "開催期間終了",
+            "Event has ended",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.GachaPageDetailGroupView::Setup/2",
+            "開催期間 ",
+            "Event Ends ",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.AlbumListViewItemModel::Build/2",
+            "{0}部",
+            "Part {0}",
+        ),
+        (
+            "Assembly-CSharp.dll|<>c__DisplayClass37_0::<Bind>b__0/0",
+            "プレイヤーランク{0}到達で解放",
+            "Unlocked upon reaching Player Rank {0}",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.QuestIndexSubPageBehaviour::Setup/0",
+            "後に解放！</size>",
+            "Later released! </size>",
+        ),
+        (
+            "Assembly-CSharp.dll|Domains.UseCase.LegendMasteryUseCase::GetLegendMasteryEffectDescriptionText/3",
+            "「{0}」をもつ",
+            "Has {0}",
+        ),
+        (
+            "Assembly-CSharp.dll|Domains.UseCase.LegendMasteryUseCase::GetLegendMasteryEffectDescriptionText/3",
+            "{0}の",
+            "{0} ",
+        ),
+        (
+            "Assembly-CSharp.dll|Domains.UseCase.LegendMasteryUseCase::GetLegendMasteryEffectDescriptionText/3",
+            "{0}キャラの",
+            "{0} character's",
+        ),
+        (
+            "Assembly-CSharp.dll|Domains.UseCase.LegendMasteryUseCase::GetLegendMasteryEffectDescriptionText/3",
+            "{0}を",
+            "{0} ",
+        ),
+        (
+            "Assembly-CSharp.dll|Domains.UseCase.LegendMasteryUseCase::GetLegendMasteryEffectDescriptionText/3",
+            "<color=#ff5b4c>{0}％</color>アップ",
+            "<color=#ff5b4c> {0}%</color> Up",
+        ),
+        (
+            "Assembly-CSharp.dll|Domains.UseCase.LegendMasteryUseCase::GetLegendMasteryEffectDescriptionText/3",
+            "{0}％アップ",
+            " {0}% up",
+        ),
+    ],
+}
 
 
 def build_translation_map(jp_lits, jp_body, jp_tbls, oth_lits, oth_body, oth_tbls, lang_code: str):
@@ -322,41 +564,77 @@ def build_translation_map(jp_lits, jp_body, jp_tbls, oth_lits, oth_body, oth_tbl
                     if len(evidence[js]) < 3:
                         evidence[js].append(f"switch:{sig}")
 
+    def _try_aligned_vote(sig: str, jl_sub: list[int], ol_sub: list[int], tag: str, weight: int = 2) -> bool:
+        """Align equal-length literal lists with normalized non-CJK anchors and safe synonym-split handling."""
+        bad_anchors = []
+        for ji, oi in zip(jl_sub, ol_sub):
+            js, os_ = jp_lits[ji], oth_lits[oi]
+            if not CJK_RE.search(js) and not _anchors_equiv(js, os_, lang_code):
+                bad_anchors.append((js, os_))
+        if bad_anchors:
+            # Allow purely permuted ASCII constant identifiers (e.g. SP_EXP_ToughMan <-> SP_Favorite)
+            if not (
+                all(_ASCII_IDENT_RE.fullmatch(a) and _ASCII_IDENT_RE.fullmatch(b) for a, b in bad_anchors)
+                and sorted(a for a, _ in bad_anchors) == sorted(b for _, b in bad_anchors)
+            ):
+                return False
+        # Verify repetition structure:
+        # - Reject if target reuses an earlier literal for a DIFFERENT JP literal (of < pos and jf != of),
+        #   which catches Clang basic-block / switch reordering (e.g. <ShowErrorPopup>d__6::MoveNext/0).
+        # - Allow safe one-way official synonym splits where JP repeats a CJK literal and target translates
+        #   the repeated position differently (jf < pos and of == pos, e.g. TW 'サポート' -> '後援'/'支援');
+        #   skip voting at the divergent repeated position so global term remains consistent.
+        jp_first = {}
+        oth_first = {}
+        skip_positions = set()
+        for pos, (ji, oi) in enumerate(zip(jl_sub, ol_sub)):
+            jf = jp_first.setdefault(ji, pos)
+            of = oth_first.setdefault(oi, pos)
+            if jf != of:
+                if of < pos or not CJK_RE.search(jp_lits[ji]):
+                    return False
+                skip_positions.add(pos)
+        for pos, (ji, oi) in enumerate(zip(jl_sub, ol_sub)):
+            if pos in skip_positions:
+                continue
+            js, os_ = jp_lits[ji], oth_lits[oi]
+            ok, _ = is_safe_pair(js, os_, lang_code)
+            if ok:
+                votes[js][os_] += weight
+                if len(evidence[js]) < 3:
+                    evidence[js].append(f"{tag}:{sig}")
+        return True
+
     # 2. Exact method-body ordered lists with non-CJK anchor + equivalence-class verification
     for sig, jl in jp_body.items():
         ol = oth_body.get(sig)
         if not ol:
             continue
         if len(jl) == len(ol):
-            # Verify all non-CJK anchors match at the same positions
-            anchor_bad = 0
-            for ji, oi in zip(jl, ol):
-                js, os_ = jp_lits[ji], oth_lits[oi]
-                if not CJK_RE.search(js) and js != os_:
-                    anchor_bad += 1
-            if anchor_bad > 0:
-                continue
-            # Verify identical repetition structure: if JP repeats literal A at positions (p, q),
-            # TW/EN must not contradict it (guards against Clang reordering switch basic blocks!).
-            jp_first = {}
-            oth_first = {}
-            struct_mismatch = False
-            for pos, (ji, oi) in enumerate(zip(jl, ol)):
-                jf = jp_first.setdefault(ji, pos)
-                of = oth_first.setdefault(oi, pos)
-                if jf != of:
-                    struct_mismatch = True
-                    break
-            if struct_mismatch:
-                continue
-            for ji, oi in zip(jl, ol):
-                js, os_ = jp_lits[ji], oth_lits[oi]
-                ok, _ = is_safe_pair(js, os_, lang_code)
-                if ok:
-                    votes[js][os_] += 2
-                    if len(evidence[js]) < 3:
-                        evidence[js].append(f"body:{sig}")
+            _try_aligned_vote(sig, jl, ol, "body", weight=2)
         else:
+            aligned_len_diff = False
+            # 2b. Static .cctor constant tables with pure trailing additions (e.g. BackgroundTypeExtend, DownloadPopupBehaviour)
+            if sig.endswith("::.cctor/0"):
+                if len(jl) > len(ol) and all(not CJK_RE.search(jp_lits[ji]) for ji in jl[len(ol) :]):
+                    aligned_len_diff = _try_aligned_vote(sig, jl[: len(ol)], ol, "cctor_prefix", weight=2)
+                elif (
+                    len(ol) > len(jl)
+                    and len(jl) >= 6
+                    and not CJK_RE.search(jp_lits[jl[0]])
+                    and _anchors_equiv(jp_lits[jl[0]], oth_lits[ol[0]], lang_code)
+                ):
+                    aligned_len_diff = _try_aligned_vote(sig, jl, ol[: len(jl)], "cctor_prefix", weight=2)
+            # 2c. Extra target-only non-CJK ASCII identifier insertion (e.g. disablePlayStoreKidsComplianceInDelay)
+            if not aligned_len_diff and len(ol) > len(jl):
+                j_lit_set = {jp_lits[ji] for ji in jl}
+                ol_filtered = [
+                    oi for oi in ol if not (_LONG_IDENT_RE.fullmatch(oth_lits[oi]) and oth_lits[oi] not in j_lit_set)
+                ]
+                if len(ol_filtered) == len(jl):
+                    aligned_len_diff = _try_aligned_vote(sig, jl, ol_filtered, "ident_filter", weight=2)
+            if aligned_len_diff:
+                continue
             # 3. Single-CJK-literal fallback when method differs only in non-CJK literals
             j_cjk_pos = [ji for ji in jl if CJK_RE.search(jp_lits[ji])]
             j_set = {jp_lits[ji] for ji in jl}
@@ -428,6 +706,19 @@ def build_translation_map(jp_lits, jp_body, jp_tbls, oth_lits, oth_body, oth_tbl
             en_lm = [oth_lits[i] for i in oth_body[lm_sig]]
             if "まで" in jp_lm and not any("まで" in s for s in en_lm):
                 mapping["まで"] = ""
+
+    # Method-verified official 4.3 <-> 5.1 len_diff UI entries (asserted verbatim in both APKs).
+    for sig, jp_s, oth_s in _VERIFIED_LEN_DIFF_PAIRS.get(lang_code, ()):
+        assert sig in jp_body and sig in oth_body, f"Verified method missing for {lang_code}: {sig}"
+        jp_m_lits = {jp_lits[i] for i in jp_body[sig]}
+        oth_m_lits = {oth_lits[i] for i in oth_body[sig]}
+        assert jp_s in jp_m_lits, f"JP literal {jp_s!r} missing from {sig}"
+        assert oth_s in oth_m_lits, f"Official {lang_code} literal {oth_s!r} missing from {sig}"
+        ok, reason = is_safe_pair(jp_s, oth_s, lang_code)
+        assert ok, f"Verified pair rejected ({reason}): {jp_s!r} -> {oth_s!r}"
+        mapping[jp_s] = oth_s
+        if len(evidence[jp_s]) < 3:
+            evidence[jp_s].append(f"verified:{sig}")
 
     return mapping, conflicts, evidence, synonym_resolved
 
@@ -698,16 +989,26 @@ def main():
             else:
                 patched, rep = patch_metadata_bytes(base_md, mp)
                 patched, attr_rep = patch_custom_attribute_strings(patched, amap, lang)
-                # Round-trip verification of Enum DisplayName attributes & EN chapter labels
+                # Round-trip verification of Enum DisplayName attributes & localized string literals
                 chk_attrs = extract_field_custom_attr_strings(patched)
                 c_key = ("Common.Enum.CommonParameterIconType", "attack")
                 if c_key in chk_attrs:
                     got_atk = chk_attrs[c_key][1]
                     exp_atk = "物攻" if lang == "zh-TW" else "Attack"
                     assert got_atk == exp_atk, f"Expected {c_key}=={exp_atk!r}, got {got_atk!r}"
-                if lang == "en":
-                    chk_lits = parse_metadata_literals(patched)
-                    assert "Ch. " in chk_lits and "第" not in chk_lits, "EN MainQuest chapter literal check failed!"
+                chk_lits = parse_metadata_literals(patched)
+                chk_lit_set = set(chk_lits)
+                assert not any("</color=" in s for s in chk_lits), f"{lang} metadata contains malformed </color= tag!"
+                if lang == "zh-TW":
+                    for req_s in ("Pickup", "主戰(除pick up外)", "支援(除pick up外)", "每日獎勵", "公會Lv{0}後開放"):
+                        assert req_s in chk_lit_set, f"zh-TW metadata missing expected literal: {req_s!r}"
+                    for forbid_s in ("メイン（ピックアップ以外）", "サポート（ピックアップ以外）", "デイリー報酬"):
+                        assert forbid_s not in chk_lit_set, f"zh-TW metadata still contains Japanese literal: {forbid_s!r}"
+                    assert mp.get("サポート") == "後援", f"Expected global 'サポート' -> '後援', got {mp.get('サポート')!r}"
+                elif lang == "en":
+                    assert "Ch. " in chk_lit_set and "第" not in chk_lit_set, "EN MainQuest chapter literal check failed!"
+                    for req_s in ("Pickup", "Main (except pickups)", "Support (except pickups)", "Daily Reward"):
+                        assert req_s in chk_lit_set, f"EN metadata missing expected literal: {req_s!r}"
                 dst_file.write_bytes(patched)
             summary[plat][lang] = {"size": dst_file.stat().st_size, "replaced": rep, "attrs_replaced": attr_rep}
             print(f"  Wrote {dst_file.relative_to(REPO)} ({dst_file.stat().st_size:,} B, replaced={rep}, attrs={attr_rep})", flush=True)
