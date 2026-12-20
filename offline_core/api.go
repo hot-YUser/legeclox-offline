@@ -7,8 +7,6 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -206,7 +204,7 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		gs.handleGachaRollV2(w, r)
 		return
 
-	case p == "gacha/select_character":
+	case p == "gacha/select_character" || p == "gacha/select_character_update":
 		gs.handleGachaSelectCharacter(w, r)
 		return
 
@@ -439,31 +437,6 @@ func (gs *GameState) handleLoadMasterData(w http.ResponseWriter, r *http.Request
 	gs.addLog(r.Method, "/v1/master/load_master_data", 200)
 }
 
-func (gs *GameState) handleGachaProvidingRatio(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	tid := q.Get("first_table_id")
-	if tid == "" {
-		tid = q.Get("gacha_group_id")
-	}
-	if tid != "" {
-		cands := []string{
-			filepath.Join(gs.ArchiveDir, "server_data", "live_api_captures", "gacha_ratios", tid+".json"),
-			filepath.Join(gs.ArchiveDir, "server_data", "live_api_captures", "gacha_ratios", "select_"+tid+".json"),
-		}
-		for _, c := range cands {
-			if b, err := os.ReadFile(c); err == nil {
-				writeRawJSON(w, 200, b)
-				gs.addLog(r.Method, r.URL.Path, 200)
-				return
-			}
-		}
-	}
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
-		"providing_ratio_list": []any{},
-	}})
-	gs.addLog(r.Method, r.URL.Path, 200)
-}
-
 func (gs *GameState) handleLoadUserData(w http.ResponseWriter, r *http.Request) {
 	gs.mu.Lock()
 	res := gs.resultMapLocked()
@@ -545,139 +518,20 @@ func (gs *GameState) handleAnnouncements(w http.ResponseWriter, r *http.Request)
 }
 
 func (gs *GameState) handleGachaList(w http.ResponseWriter, r *http.Request) {
+	gs.mu.RLock()
+	res := gs.resultMapLocked()
+	selList, _ := res["UserAssetSelectPickCharacterList"].([]any)
+	if selList == nil {
+		selList = []any{}
+	}
+	gs.mu.RUnlock()
 	writeJSON(w, 200, map[string]any{"result": map[string]any{
 		"UserAssetGachaGroupList":          []any{},
 		"UserAssetBoxGachaGroupList":       []any{},
-		"UserAssetSelectPickCharacterList": []any{},
+		"UserAssetSelectPickCharacterList": selList,
 		"isGachaPeriod":                    true,
 	}})
 	gs.addLog(r.Method, "/v1/gacha/list", 200)
-}
-
-func (gs *GameState) handleGachaRoll(w http.ResponseWriter, r *http.Request) {
-	body := readJSONBody(r)
-	groupID := strField(body, "gachaGroupId", "gacha_group_id", "GachaGroupId")
-	gachaID := strField(body, "gachaId", "gacha_id", "GachaId")
-	buttonID := strField(body, "buttonId", "button_id", "ButtonId")
-	appearNum := intField(body, 1, "appearNumber", "appear_number", "AppearNumber")
-	count := 10
-	if strings.Contains(buttonID, "1回") || strings.Contains(strings.ToLower(buttonID), "single") || strings.HasSuffix(buttonID, "_1") {
-		count = 1
-	}
-
-	gs.mu.Lock()
-	mainMap, _ := gs.Catalog["main_chars"].(map[string]any)
-	suppMap, _ := gs.Catalog["support_chars"].(map[string]any)
-
-	mainIDs := make([]string, 0, len(mainMap))
-	for k := range mainMap {
-		mainIDs = append(mainIDs, k)
-	}
-	suppIDs := make([]string, 0, len(suppMap))
-	for k := range suppMap {
-		suppIDs = append(suppIDs, k)
-	}
-
-	// Build owned set to determine IsNew accurately
-	ownedMain := map[string]bool{}
-	ownedSupp := map[string]bool{}
-	res := gs.resultMapLocked()
-	cl, _ := res["CharacterList"].(map[string]any)
-	if cl != nil {
-		if arr, ok := cl["mainCharacterList"].([]any); ok {
-			for _, it := range arr {
-				if m, ok := it.(map[string]any); ok {
-					if cid, ok := m["master_character_id"].(string); ok {
-						ownedMain[cid] = true
-					}
-				}
-			}
-		}
-		if arr, ok := cl["supportCharacterList"].([]any); ok {
-			for _, it := range arr {
-				if m, ok := it.(map[string]any); ok {
-					if cid, ok := m["master_character_id"].(string); ok {
-						ownedSupp[cid] = true
-					}
-				}
-			}
-		}
-	}
-
-	emissions := make([]map[string]any, 0, count)
-	hasPickup := false
-	for i := 0; i < count; i++ {
-		// 70% main character, 30% support character
-		isMain := len(mainIDs) > 0 && (len(suppIDs) == 0 || rand.Intn(10) < 7)
-		var cid string
-		var sheetType int
-		var isNew bool
-		if isMain {
-			cid = mainIDs[rand.Intn(len(mainIDs))]
-			sheetType = 2 // Main character
-			isNew = !ownedMain[cid]
-			if isNew {
-				ownedMain[cid] = true
-				gs.addMainCharLocked(cid)
-			}
-		} else if len(suppIDs) > 0 {
-			cid = suppIDs[rand.Intn(len(suppIDs))]
-			sheetType = 3 // Support character
-			isNew = !ownedSupp[cid]
-			if isNew {
-				ownedSupp[cid] = true
-				gs.addSupportCharLocked(cid)
-			}
-		}
-		if i == count-1 {
-			hasPickup = true
-		}
-		emissions = append(emissions, map[string]any{
-			"SheetType":            sheetType,
-			"ItemId":               cid,
-			"Value":                1,
-			"IsNew":                isNew,
-			"EquipmentUserAssetId": 0,
-		})
-	}
-
-	gs.GachaHist = append([]any{map[string]any{
-		"gachaGroupId": groupID,
-		"gachaId":      gachaID,
-		"rollTime":     time.Now().Unix(),
-		"emissions":    emissions,
-	}}, gs.GachaHist...)
-	if len(gs.GachaHist) > 50 {
-		gs.GachaHist = gs.GachaHist[:50]
-	}
-	_ = gs.saveUserDataLocked()
-	_ = gs.saveGachaHistLocked()
-	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.Unlock()
-
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
-		"player_all_asset":       pa,
-		"bonus_player_all_asset": emptyPlayerAllAsset(),
-		"CurrentGachaInfo": map[string]any{
-			"GachaGroupId": groupID,
-			"AppearNumber": appearNum,
-			"GachaId":      gachaID,
-			"ButtonId":     buttonID,
-			"TryRollCount": count,
-			"ForceReset":   false,
-		},
-		"BonusList": []any{},
-		"GachaEmisions": map[string]any{
-			"GachaEmissions":            emissions,
-			"IsContainsPickUpCharacter": hasPickup,
-		},
-		"UserAssetGachaGroupList":       []any{},
-		"UserAssetBoxGachaGroupList":    []any{},
-		"isGachaPeriod":                 true,
-		"MissionProgressList":           []any{},
-		"limited_mission_progress_list": []any{},
-	}})
-	gs.addLog(r.Method, "/v1/gacha/roll", 200)
 }
 
 func (gs *GameState) resolveQuestTypeLocked(qid string, body map[string]any) int {

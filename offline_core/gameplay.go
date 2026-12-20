@@ -304,14 +304,41 @@ func (gs *GameState) resolveBannerPoolsLocked(groupID, gachaID string) (pickups,
 			rPool = strSliceFromAny(entry["r"])
 		}
 	}
-	// Check user's selected PickUp characters for this banner
+	// Check user's selected PickUp characters for this banner (flat TemporaryUserSelectCharacterList[] + legacy fallback)
+	seenPu := make(map[string]bool, len(pickups))
+	for _, c := range pickups {
+		seenPu[c] = true
+	}
+	seenSSR := make(map[string]bool, len(ssr))
+	for _, c := range ssr {
+		seenSSR[c] = true
+	}
+	addSelected := func(cid string) {
+		if cid == "" {
+			return
+		}
+		if !seenPu[cid] {
+			seenPu[cid] = true
+			pickups = append(pickups, cid)
+		}
+		if !seenSSR[cid] {
+			seenSSR[cid] = true
+			ssr = append(ssr, cid)
+		}
+	}
 	res := gs.resultMapLocked()
 	if selArr, ok := res["UserAssetSelectPickCharacterList"].([]any); ok {
 		for _, it := range selArr {
 			if m, ok := it.(map[string]any); ok {
 				if m["gacha_group_id"] == groupID || m["GachaGroupId"] == groupID {
+					if cid, ok := m["master_character_id"].(string); ok && cid != "" {
+						addSelected(cid)
+					}
 					for _, cid := range strSliceFromAny(m["master_character_id_list"]) {
-						pickups = append(pickups, cid)
+						addSelected(cid)
+					}
+					for _, cid := range strSliceFromAny(m["user_select_character_list"]) {
+						addSelected(cid)
 					}
 				}
 			}
@@ -343,6 +370,96 @@ func (gs *GameState) resolveBannerPoolsLocked(groupID, gachaID string) (pickups,
 		rPool = sr
 	}
 	return
+}
+
+func rarityFromDisplayPartsType(pt int) int {
+	switch {
+	case pt >= 41 && pt <= 44:
+		return 5
+	case pt >= 31 && pt <= 34:
+		return 4
+	case pt >= 21 && pt <= 24:
+		return 3
+	case pt >= 11 && pt <= 14:
+		return 2
+	case pt >= 1 && pt <= 4:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func (gs *GameState) isSupportCharLocked(cid string) bool {
+	if sm, ok := gs.Catalog["support_chars"].(map[string]any); ok {
+		_, exists := sm[cid]
+		return exists
+	}
+	return false
+}
+
+func displayPartsTypeForChar(rarity int, isSupport bool) int {
+	switch {
+	case rarity >= 4:
+		if isSupport {
+			return 32
+		}
+		return 31
+	case rarity == 3:
+		if isSupport {
+			return 22
+		}
+		return 21
+	default:
+		if isSupport {
+			return 12
+		}
+		return 11
+	}
+}
+
+// sanitizeProvidingRatioItems guarantees the Unity ProvidingRatioOverviewPartsBehaviour.Initialize() invariant:
+// whenever any item has is_pickup=true, both non-pickup SSR Main (31) and non-pickup SSR Support (32) MUST be non-empty,
+// otherwise Unity calls Single.Parse(null) and permanently freezes ResourceCache.Update().
+func sanitizeProvidingRatioItems(items []any) []any {
+	if len(items) == 0 {
+		return items
+	}
+	hasPickup := false
+	nonPickup31 := 0
+	nonPickup32 := 0
+	for _, it := range items {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		isPu, _ := m["is_pickup"].(bool)
+		pt := toInt(m["gacha_display_parts_type"], 0)
+		if isPu {
+			hasPickup = true
+		} else if pt == 31 {
+			nonPickup31++
+		} else if pt == 32 {
+			nonPickup32++
+		}
+	}
+	if !hasPickup || (nonPickup31 > 0 && nonPickup32 > 0) {
+		return items
+	}
+	out := make([]any, len(items))
+	for i, it := range items {
+		m, ok := it.(map[string]any)
+		if !ok {
+			out[i] = it
+			continue
+		}
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		cp["is_pickup"] = false
+		out[i] = cp
+	}
+	return out
 }
 
 type rateEntry struct {
@@ -378,12 +495,7 @@ func (gs *GameState) computeBannerRateTableLocked(groupID, gachaOrTableID string
 							}
 						}
 						pt := toInt(m["gacha_display_parts_type"], 31)
-						rar := 2
-						if pt == 31 || pt == 41 || pt == 1 || pt == 11 {
-							rar = 4
-						} else if pt == 32 || pt == 42 || pt == 2 || pt == 12 {
-							rar = 3
-						}
+						rar := rarityFromDisplayPartsType(pt)
 						isPu, _ := m["is_pickup"].(bool)
 						out = append(out, rateEntry{CharID: cid, Rarity: rar, IsPickup: isPu, Pct: pct})
 					}
@@ -604,31 +716,57 @@ func (gs *GameState) handleGachaSelectCharacter(w http.ResponseWriter, r *http.R
 	if len(ids) == 0 {
 		ids = strSliceFromAny(body["character_id_list"])
 	}
+	if len(ids) == 0 {
+		ids = strSliceFromAny(body["user_select_character_list"])
+	}
+	isUpdate := strings.Contains(strings.ToLower(r.URL.Path), "select_character_update")
+
 	gs.mu.Lock()
 	res := gs.resultMapLocked()
 	arr, _ := res["UserAssetSelectPickCharacterList"].([]any)
-	entry := map[string]any{
-		"gacha_group_id":           gid,
-		"master_character_id_list": ids,
+	resetCount := 0
+	kept := make([]any, 0, len(arr)+len(ids))
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if m["gacha_group_id"] == gid || m["GachaGroupId"] == gid {
+			if rc := toInt(m["select_pick_reset_count"], 0); rc > resetCount {
+				resetCount = rc
+			}
+			continue
+		}
+		kept = append(kept, m)
 	}
-	replaced := false
-	for i, it := range arr {
-		if m, ok := it.(map[string]any); ok && m["gacha_group_id"] == gid {
-			arr[i] = entry
-			replaced = true
-			break
+	if isUpdate {
+		resetCount++
+	}
+	if gid != "" {
+		for _, cid := range ids {
+			if cid == "" {
+				continue
+			}
+			kept = append(kept, map[string]any{
+				"gacha_group_id":          gid,
+				"master_character_id":     cid,
+				"select_pick_reset_count": resetCount,
+			})
 		}
 	}
-	if !replaced && gid != "" {
-		arr = append(arr, entry)
-	}
-	res["UserAssetSelectPickCharacterList"] = arr
+	res["UserAssetSelectPickCharacterList"] = kept
 	_ = gs.saveUserDataLocked()
 	gs.mu.Unlock()
+
+	if ids == nil {
+		ids = []string{}
+	}
 	writeJSON(w, 200, map[string]any{"result": map[string]any{
-		"UserAssetSelectPickCharacterList": arr,
+		"gacha_group_id":             gid,
+		"user_select_character_list": ids,
+		"select_pick_reset_count":    resetCount,
 	}})
-	gs.addLog(r.Method, "/v1/gacha/select_character", 200)
+	gs.addLog(r.Method, r.URL.Path, 200)
 }
 
 func (gs *GameState) handleGachaProvidingRatioV2(w http.ResponseWriter, r *http.Request) {
@@ -657,17 +795,19 @@ func (gs *GameState) handleGachaProvidingRatioV2(w http.ResponseWriter, r *http.
 				selItems, _ := rawEntry["select_pick_items"].([]any)
 				if len(items) > 0 || len(selItems) > 0 {
 					gs.mu.RUnlock()
+					safeItems := sanitizeProvidingRatioItems(items)
+					safeSelItems := sanitizeProvidingRatioItems(selItems)
 					mgOut := map[string]any{
-						"providing_ratio_item": items,
+						"providing_ratio_item": safeItems,
 					}
-					if len(selItems) > 0 {
-						mgOut["select_pick_providing_ratio_item"] = selItems
+					if len(safeSelItems) > 0 {
+						mgOut["select_pick_providing_ratio_item"] = safeSelItems
 					} else if isSelectPick {
-						mgOut["select_pick_providing_ratio_item"] = items
+						mgOut["select_pick_providing_ratio_item"] = safeItems
 					}
 					writeJSON(w, 200, map[string]any{"result": map[string]any{
 						"master_gacha":         mgOut,
-						"providing_ratio_list": items,
+						"providing_ratio_list": safeItems,
 					}})
 					gs.addLog(r.Method, r.URL.Path, 200)
 					return
@@ -676,7 +816,7 @@ func (gs *GameState) handleGachaProvidingRatioV2(w http.ResponseWriter, r *http.
 		}
 	}
 
-	// 2. Fallback to disk archive capture (keeping First_ prefix intact!)
+	// 2. Fallback to disk archive capture (keeping First_ prefix intact and sanitizing before return!)
 	if tid != "" && gs.ArchiveDir != "" {
 		baseTid := strings.TrimPrefix(tid, "First_")
 		cands := []string{
@@ -689,7 +829,22 @@ func (gs *GameState) handleGachaProvidingRatioV2(w http.ResponseWriter, r *http.
 		for _, c := range cands {
 			if b, err := os.ReadFile(c); err == nil {
 				gs.mu.RUnlock()
-				writeRawJSON(w, 200, b)
+				var parsed map[string]any
+				if json.Unmarshal(b, &parsed) == nil {
+					if resObj, ok := parsed["result"].(map[string]any); ok {
+						if mgObj, ok := resObj["master_gacha"].(map[string]any); ok {
+							if items, ok := mgObj["providing_ratio_item"].([]any); ok {
+								mgObj["providing_ratio_item"] = sanitizeProvidingRatioItems(items)
+							}
+							if selItems, ok := mgObj["select_pick_providing_ratio_item"].([]any); ok {
+								mgObj["select_pick_providing_ratio_item"] = sanitizeProvidingRatioItems(selItems)
+							}
+						}
+					}
+					writeJSON(w, 200, parsed)
+				} else {
+					writeRawJSON(w, 200, b)
+				}
 				gs.addLog(r.Method, r.URL.Path, 200)
 				return
 			}
@@ -698,17 +853,58 @@ func (gs *GameState) handleGachaProvidingRatioV2(w http.ResponseWriter, r *http.
 
 	// 3. Unified synthesized table matching computeBannerRateTableLocked (identical odds to handleGachaRollV2)
 	entries := gs.computeBannerRateTableLocked(gid, tid)
-	gs.mu.RUnlock()
 
-	items := make([]map[string]any, 0, len(entries))
-	for _, e := range entries {
-		partType := 33
-		if e.Rarity >= 4 {
-			partType = 31
-		} else if e.Rarity == 3 {
-			partType = 32
+	// Resolve LotteryType for SelectPick (1=MainSupport, 2=MainMain, 3=SupportSupport, 4=Main, 5=Support)
+	lotteryType := 0
+	if isSelectPick {
+		resolvedGroup := gid
+		if resolvedGroup == "" && tid != "" {
+			if m, ok := gs.Catalog["first_table_to_group"].(map[string]any); ok {
+				if g, ok := m[tid].(string); ok {
+					resolvedGroup = g
+				} else if g, ok := m[strings.TrimPrefix(tid, "First_")].(string); ok {
+					resolvedGroup = g
+				}
+			}
 		}
-		items = append(items, map[string]any{
+		nMain, nSupp := 0, 0
+		res := gs.resultMapLocked()
+		if selArr, ok := res["UserAssetSelectPickCharacterList"].([]any); ok && resolvedGroup != "" {
+			for _, it := range selArr {
+				m, ok := it.(map[string]any)
+				if !ok || (m["gacha_group_id"] != resolvedGroup && m["GachaGroupId"] != resolvedGroup) {
+					continue
+				}
+				if cid, ok := m["master_character_id"].(string); ok && cid != "" {
+					if gs.isSupportCharLocked(cid) {
+						nSupp++
+					} else {
+						nMain++
+					}
+				}
+			}
+		}
+		switch {
+		case nMain >= 1 && nSupp >= 1:
+			lotteryType = 1 // MainSupport
+		case nMain >= 2:
+			lotteryType = 2 // MainMain
+		case nSupp >= 2:
+			lotteryType = 3 // SupportSupport
+		case nMain == 1:
+			lotteryType = 4 // Main
+		case nSupp == 1:
+			lotteryType = 5 // Support
+		default:
+			lotteryType = 2 // MainMain default when unselected
+		}
+	}
+
+	items := make([]any, 0, len(entries))
+	for _, e := range entries {
+		isSupp := gs.isSupportCharLocked(e.CharID)
+		partType := displayPartsTypeForChar(e.Rarity, isSupp)
+		row := map[string]any{
 			"gacha_type":               1,
 			"first_table_id":           tid,
 			"gacha_display_parts_type": partType,
@@ -716,15 +912,23 @@ func (gs *GameState) handleGachaProvidingRatioV2(w http.ResponseWriter, r *http.
 			"item_format":              map[string]any{"sheet_type": 2, "master_id": e.CharID, "amount": 1},
 			"providing_ratio":          fmt.Sprintf("%.5f", e.Pct),
 			"valid_date":               "",
-		})
+		}
+		if isSelectPick {
+			row["gacha_type"] = 3
+			row["lottery_type"] = lotteryType
+		}
+		items = append(items, row)
 	}
-	mgOut := map[string]any{"providing_ratio_item": items}
+	gs.mu.RUnlock()
+
+	safeItems := sanitizeProvidingRatioItems(items)
+	mgOut := map[string]any{"providing_ratio_item": safeItems}
 	if isSelectPick {
-		mgOut["select_pick_providing_ratio_item"] = items
+		mgOut["select_pick_providing_ratio_item"] = safeItems
 	}
 	writeJSON(w, 200, map[string]any{"result": map[string]any{
 		"master_gacha":         mgOut,
-		"providing_ratio_list": items,
+		"providing_ratio_list": safeItems,
 	}})
 	gs.addLog(r.Method, r.URL.Path, 200)
 }

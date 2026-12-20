@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -620,5 +623,227 @@ func TestExactStatusFormulaAndGuildEx8SystemEraRollback(t *testing.T) {
 	mAtk := toInt(mCh0["StatusList"].(map[string]any)["TotalStatus"].(map[string]any)["PhysicalAttack"], 0)
 	if mAtk == 9999 || mAtk <= 0 {
 		t.Fatalf("legacy save migration failed to recompute exact status: atk=%d", mAtk)
+	}
+}
+
+func TestAllGachaProvidingRatiosNeverFreeze(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlBytes, err := os.ReadFile(filepath.Join(repoRoot, "generated", "seed", "master_load_zh_tw.json"))
+	if err != nil {
+		t.Fatalf("read master_load_zh_tw.json failed: %v", err)
+	}
+	var mlDoc map[string]any
+	if err := json.Unmarshal(mlBytes, &mlDoc); err != nil {
+		t.Fatalf("unmarshal master_load_zh_tw.json failed: %v", err)
+	}
+	mg := mlDoc["result"].(map[string]any)["master_gacha"].(map[string]any)
+
+	// Index active groups, gacha_id -> group_id, fbt/fsp, and SelectPick LotteryType display parts
+	gtypeByGroup := map[string]int{}
+	selLimitByGroup := map[string]int{}
+	isRatioByGroup := map[string]bool{}
+	for _, it := range mg["gacha_group"].([]any) {
+		m := it.(map[string]any)
+		ggid, _ := m["gacha_group_id"].(string)
+		gtypeByGroup[ggid] = toInt(m["gacha_type"], 1)
+		selLimitByGroup[ggid] = toInt(m["select_limit"], 0)
+		isRatioByGroup[ggid], _ = m["is_ratio"].(bool)
+	}
+	if len(gtypeByGroup) != 982 {
+		t.Fatalf("expected 982 active gacha_groups, got %d", len(gtypeByGroup))
+	}
+	if !isRatioByGroup["NPick00297"] {
+		t.Fatalf("expected NPick00297 is_ratio=true")
+	}
+
+	gidToGroup := map[string]string{}
+	for _, it := range mg["gacha_group_setting"].([]any) {
+		m := it.(map[string]any)
+		gid, _ := m["gacha_id"].(string)
+		ggid, _ := m["gacha_group_id"].(string)
+		if _, ok := gtypeByGroup[ggid]; ok {
+			gidToGroup[gid] = ggid
+		}
+	}
+
+	fbtSet := map[string]bool{}
+	for _, it := range mg["first_basic_table"].([]any) {
+		if ft, _ := it.(map[string]any)["first_table_id"].(string); ft != "" {
+			fbtSet[ft] = true
+		}
+	}
+	fspSet := map[string]bool{}
+	for _, it := range mg["first_select_pick_table"].([]any) {
+		if ft, _ := it.(map[string]any)["first_table_id"].(string); ft != "" {
+			fspSet[ft] = true
+		}
+	}
+	spDPLTypes := map[string]map[string]bool{}
+	for _, it := range mg["providing_ratio_display_parts"].([]any) {
+		m := it.(map[string]any)
+		ft, _ := m["first_table_id"].(string)
+		lt, _ := m["LotteryType"].(string)
+		if ft != "" && lt != "" {
+			if spDPLTypes[ft] == nil {
+				spDPLTypes[ft] = map[string]bool{}
+			}
+			spDPLTypes[ft][lt] = true
+		}
+	}
+
+	validParts := map[int]bool{
+		4: true, 11: true, 12: true, 13: true, 14: true,
+		21: true, 22: true, 23: true, 24: true,
+		31: true, 32: true, 33: true, 34: true,
+		41: true, 42: true,
+	}
+
+	verifyRatioResp := func(label, ep, ft, ggid string) {
+		t.Helper()
+		q := url.Values{}
+		q.Set("firstTableId", ft)
+		if ggid != "" {
+			q.Set("gachaGroupId", ggid)
+		}
+		resp := doJSONReq(t, h, "GET", ep+"?"+q.Encode(), nil)
+		resObj, ok := resp["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: missing result", label)
+		}
+		mgObj, ok := resObj["master_gacha"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: missing result.master_gacha", label)
+		}
+		items, ok := mgObj["providing_ratio_item"].([]any)
+		if !ok || len(items) == 0 {
+			t.Fatalf("%s: empty providing_ratio_item", label)
+		}
+		hasPickup := false
+		nonPu31, nonPu32 := 0, 0
+		for _, raw := range items {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("%s: non-object item", label)
+			}
+			pt := toInt(m["gacha_display_parts_type"], -1)
+			if !validParts[pt] {
+				t.Fatalf("%s: invalid gacha_display_parts_type=%d", label, pt)
+			}
+			rs, _ := m["providing_ratio"].(string)
+			rv, err := strconv.ParseFloat(strings.TrimSpace(rs), 64)
+			if err != nil || rv < 0 {
+				t.Fatalf("%s: invalid providing_ratio=%q err=%v", label, rs, err)
+			}
+			isPu, _ := m["is_pickup"].(bool)
+			if isPu {
+				hasPickup = true
+			} else if pt == 31 {
+				nonPu31++
+			} else if pt == 32 {
+				nonPu32++
+			}
+		}
+		if hasPickup && (nonPu31 == 0 || nonPu32 == 0) {
+			t.Fatalf("%s: freeze invariant violated! hasPickup=true nonPu31=%d nonPu32=%d", label, nonPu31, nonPu32)
+		}
+	}
+
+	// 1. Exhaustive sweep across ALL active banners' first_table_ids
+	testedFTs := map[string]bool{}
+	testedGroups := map[string]bool{}
+	for _, it := range mg["gacha_base_info"].([]any) {
+		m := it.(map[string]any)
+		gid, _ := m["gacha_id"].(string)
+		ggid, active := gidToGroup[gid]
+		if !active {
+			continue
+		}
+		ft, _ := m["first_table_id"].(string)
+		if ft == "" {
+			continue
+		}
+		testedGroups[ggid] = true
+		if testedFTs[ft] {
+			continue
+		}
+		testedFTs[ft] = true
+
+		gtype := gtypeByGroup[ggid]
+		if !fbtSet[ft] && !fspSet[ft] {
+			t.Fatalf("active banner %s (%s) missing from both fbt and fsp", ggid, ft)
+		}
+		ep := "/v1/master/load_gacha_providing_ratio_master_data"
+		if gtype == 3 {
+			if !fspSet[ft] {
+				t.Fatalf("SelectPick %s (%s) missing from first_select_pick_table", ggid, ft)
+			}
+			reqLTs := []string{"MainSupport", "MainMain", "SupportSupport"}
+			if selLimitByGroup[ggid] == 1 {
+				reqLTs = []string{"Main", "Support"}
+			}
+			for _, lt := range reqLTs {
+				if !spDPLTypes[ft][lt] {
+					t.Fatalf("SelectPick %s (%s) missing LotteryType=%s in providing_ratio_display_parts", ggid, ft, lt)
+				}
+			}
+			ep = "/v1/master/load_gacha_providing_ratio_select_pick_master_data"
+		}
+		verifyRatioResp(ggid+"/"+ft, ep, ft, ggid)
+	}
+	if len(testedGroups) != 982 {
+		t.Fatalf("expected all 982 active gacha_groups covered, got %d", len(testedGroups))
+	}
+	if len(testedFTs) < 800 {
+		t.Fatalf("expected >= 800 unique active first_table_ids tested, got %d", len(testedFTs))
+	}
+
+	// 2. Explicit spot checks on previously crashing / broken banners
+	verifyRatioResp("First_SelectPick00090_01", "/v1/master/load_gacha_providing_ratio_select_pick_master_data", "First_SelectPick00090_01", "SelectPick00090")
+	verifyRatioResp("Sp90027_Step1", "/v1/master/load_gacha_providing_ratio_master_data", "First_Sp90027_Step1_01", "Sp90027_Step1")
+	verifyRatioResp("NPick00297", "/v1/master/load_gacha_providing_ratio_master_data", "First_NPick00297_01", "NPick00297")
+
+	// 3. Full SelectPick round-trip: select_character -> gacha/list (flat schema) -> ratio -> select_character_update
+	selResp := doJSONReq(t, h, "POST", "/v1/gacha/select_character", map[string]any{
+		"gacha_group_id":           "SelectPick00001",
+		"master_character_id_list": []string{"Ch000100101", "Ch000200101"},
+	})
+	selRes := selResp["result"].(map[string]any)
+	if selRes["gacha_group_id"] != "SelectPick00001" {
+		t.Fatalf("select_character wrong gacha_group_id: %#v", selRes)
+	}
+	if gotIDs := strSliceFromAny(selRes["user_select_character_list"]); len(gotIDs) != 2 {
+		t.Fatalf("select_character wrong user_select_character_list: %#v", selRes)
+	}
+
+	listResp := doJSONReq(t, h, "POST", "/v1/gacha/list", nil)
+	flatRows := listResp["result"].(map[string]any)["UserAssetSelectPickCharacterList"].([]any)
+	if len(flatRows) != 2 {
+		t.Fatalf("gacha/list expected 2 flat TemporaryUserSelectCharacterList rows, got %d: %#v", len(flatRows), flatRows)
+	}
+	for _, r := range flatRows {
+		rm := r.(map[string]any)
+		if rm["gacha_group_id"] != "SelectPick00001" || rm["master_character_id"] == "" {
+			t.Fatalf("gacha/list invalid flat row: %#v", rm)
+		}
+	}
+
+	verifyRatioResp("SelectPick00001-selected", "/v1/master/load_gacha_providing_ratio_select_pick_master_data", "First_SelectPick00001_01", "SelectPick00001")
+
+	updResp := doJSONReq(t, h, "POST", "/v1/gacha/select_character_update", map[string]any{
+		"gacha_group_id":           "SelectPick00001",
+		"master_character_id_list": []string{"Ch000100101"},
+	})
+	updRes := updResp["result"].(map[string]any)
+	if toInt(updRes["select_pick_reset_count"], 0) != 1 {
+		t.Fatalf("select_character_update expected select_pick_reset_count=1, got %#v", updRes)
+	}
+	if gotIDs := strSliceFromAny(updRes["user_select_character_list"]); len(gotIDs) != 1 {
+		t.Fatalf("select_character_update expected 1 char, got %#v", updRes)
 	}
 }

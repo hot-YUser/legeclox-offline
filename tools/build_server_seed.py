@@ -759,7 +759,7 @@ def build_master_load_for_lang(
         gid = f"{ggid}_01"
         ft_id = f"First_{gid}"
         intro_list = [
-            {"sheet_type": 2 if cid in main_set else 3, "master_id": cid, "amount": 1}
+            {"sheet_type": 2, "master_id": cid, "amount": 1}
             for cid in pickups
         ]
         mg["gacha_group"].insert(0, {
@@ -772,7 +772,7 @@ def build_master_load_for_lang(
             "banner_resource_id": banner_id,
             "gacha_type": 1,
             "reset_setting": 0,
-            "is_ratio": False,
+            "is_ratio": True,
             "individual_introduction_id_list": intro_list,
             "gacha_top_display_character_id_list": list(pickups),
             "character_face_type_list": [3] * len(pickups),
@@ -820,7 +820,7 @@ def build_master_load_for_lang(
             mg["first_basic_table"].append({
                 "gacha_type": 1,
                 "resource_id": "",
-                "sheet_type": 2 if cid in main_set else 3,
+                "sheet_type": 2,
                 "name": char_names_jp.get(cid, cid),
                 "is_pickup": True,
                 "reward_item_id": cid,
@@ -828,27 +828,124 @@ def build_master_load_for_lang(
                 "is_reset_table": False,
                 "first_table_id": ft_id,
             })
+        for sec_id in (
+            "Second_Other_Premium_SSR_MAIN",
+            "Second_Other_Premium_SSR_SUPPORT",
+            "Second_Other_Premium_SR_MAIN",
+            "Second_Other_Premium_SR_SUPPORT",
+            "Second_Other_Premium_R_MAIN",
+            "Second_Other_Premium_R_SUPPORT",
+        ):
+            mg["first_basic_table"].append({
+                "gacha_type": 1,
+                "resource_id": "",
+                "sheet_type": 3,
+                "name": "",
+                "is_pickup": False,
+                "reward_item_id": sec_id,
+                "count": 1,
+                "is_reset_table": False,
+                "first_table_id": ft_id,
+            })
 
-    # 3. Synthesize missing providing_ratio_display_parts so EVERY active gacha's probability summary tab renders!
+    # 3. Synthesize missing first_select_pick_table & providing_ratio_display_parts
     dp_list = mg.setdefault("providing_ratio_display_parts", [])
+    fsp_list = mg.setdefault("first_select_pick_table", [])
     existing_dp_fts = {x.get("first_table_id", "") for x in dp_list if x.get("first_table_id")}
+    existing_sp_dp_ltypes = {}
+    for x in dp_list:
+        ft_x = x.get("first_table_id", "")
+        lt_x = x.get("LotteryType", "")
+        if ft_x and lt_x:
+            existing_sp_dp_ltypes.setdefault(ft_x, set()).add(lt_x)
+    existing_fsp_fts = {x.get("first_table_id", "") for x in fsp_list if x.get("first_table_id")}
     gid_to_group = {gs.get("gacha_id", ""): gs.get("gacha_group_id", "") for gs in mg.get("gacha_group_setting", [])}
     gtype_by_group = {gg.get("gacha_group_id", ""): gg.get("gacha_type", 1) for gg in mg.get("gacha_group", [])}
+    select_limit_by_group = {
+        gg.get("gacha_group_id", ""): int(gg.get("select_limit", 0) or 0)
+        for gg in mg.get("gacha_group", [])
+    }
 
     # Global fallback counts for split
     glob_ssr_m = sum(1 for c in all_main_ids)
     glob_ssr_s = sum(1 for c in all_supp_ids)
 
     synthesized_dp = 0
+    synthesized_fsp = 0
     seen_ft = set()
     for bi in mg.get("gacha_base_info", []):
         ft = bi.get("first_table_id", "")
         gid = bi.get("gacha_id", "")
-        if not ft or ft in existing_dp_fts or ft in seen_ft:
+        if not ft or ft in seen_ft:
             continue
         seen_ft.add(ft)
         ggid = gid_to_group.get(gid, "")
         gtype = gtype_by_group.get(ggid, 1)
+
+        if gtype == 3:
+            sel_lim = select_limit_by_group.get(ggid, 2)
+            if ft not in existing_fsp_fts:
+                ltypes = (4, 5) if sel_lim == 1 else (1, 2, 3)
+                for lt in ltypes:
+                    for sec_id in (
+                        "Second_Select_Pick_Default_SSR_MAIN",
+                        "Second_Select_Pick_Default_SSR_SUPPORT",
+                        "Second_Select_Pick_Default_SR_MAIN",
+                        "Second_Select_Pick_Default_SR_SUPPORT",
+                        "Second_Select_Pick_Default_R_MAIN",
+                        "Second_Select_Pick_Default_R_SUPPORT",
+                    ):
+                        fsp_list.append({
+                            "gacha_type": 3,
+                            "first_table_id": ft,
+                            "lottery_type": lt,
+                            "sheet_type": 3,
+                            "reward_item_id": sec_id,
+                            "count": 1,
+                        })
+                existing_fsp_fts.add(ft)
+                synthesized_fsp += 1
+
+            if sel_lim == 1:
+                sp_templates = (
+                    ("Main", "2.70000", "1.30000"),
+                    ("Support", "1.30000", "2.70000"),
+                )
+            else:
+                sp_templates = (
+                    ("MainSupport", "2.00000", "2.00000"),
+                    ("MainMain", "3.20000", "0.80000"),
+                    ("SupportSupport", "0.80000", "3.20000"),
+                )
+            got_ltypes = existing_sp_dp_ltypes.setdefault(ft, set())
+            added_any_sp_dp = False
+            for lt_name, ssr_m, ssr_s in sp_templates:
+                if lt_name in got_ltypes:
+                    continue
+                for rar, m_r, s_r in (
+                    (4, ssr_m, ssr_s),
+                    (3, "11.00000", "11.00000"),
+                    (2, "37.00000", "37.00000"),
+                ):
+                    dp_list.append({
+                        "gacha_type": 3,
+                        "first_table_id": ft,
+                        "LotteryType": lt_name,
+                        "rarity_type": rar,
+                        "gacha_display_type": 1,
+                        "main_providing_ratio": m_r,
+                        "support_providing_ratio": s_r,
+                        "equipment_providing_ratio": "0.00000",
+                        "item_providing_ratio": "0.00000",
+                    })
+                got_ltypes.add(lt_name)
+                added_any_sp_dp = True
+            if added_any_sp_dp:
+                synthesized_dp += 1
+            continue
+
+        if ft in existing_dp_fts:
+            continue
 
         # If we have an exact captured ratio JSON for this first_table_id, sum its exact rates!
         cap = ratios_bundle.get(ft) or ratios_bundle.get(ft[6:] if ft.startswith("First_") else ft)
@@ -861,8 +958,8 @@ def build_master_load_for_lang(
                     rv = float(it.get("providing_ratio", "0"))
                 except Exception:
                     rv = 0.0
-                pt = it.get("gacha_display_parts_type", 31)
-                rar = 4 if pt in (31, 41, 1, 11) else (3 if pt in (32, 42, 2, 12) else 2)
+                pt = int(it.get("gacha_display_parts_type", 31) or 31)
+                rar = 4 if 31 <= pt <= 44 else (3 if 21 <= pt <= 24 else 2)
                 idx_ms = 0 if mid in main_set else 1
                 sums[rar][idx_ms] += rv
             for rar in (4, 3, 2):
@@ -902,7 +999,7 @@ def build_master_load_for_lang(
             })
         synthesized_dp += 1
 
-    # 4. Hard build-time invariant assertions across ALL gacha groups (zero blank pages / missing assets / missing items)
+    # 4. Hard build-time invariant assertions across ALL gacha groups (zero blank pages / missing assets / missing items / missing tables)
     active_ggids = set()
     for gg in mg.get("gacha_group", []):
         ggid = gg.get("gacha_group_id", "")
@@ -925,9 +1022,34 @@ def build_master_load_for_lang(
                 assert (p1 in fileinfo_paths or p2 in fileinfo_paths or p3 in fileinfo_paths), \
                     f"[Gacha Invariant] Missing top display image {disp_img} for {ggid}"
 
+    # Verify every active gacha's first_table_id exists in first_basic_table or first_select_pick_table,
+    # and every SelectPick (gacha_type==3) has required LotteryType display parts.
+    active_gids = {gs["gacha_id"] for gs in mg.get("gacha_group_setting", []) if gs.get("gacha_group_id") in active_ggids}
+    all_fbt_fts = {x.get("first_table_id", "") for x in mg.get("first_basic_table", []) if x.get("first_table_id")}
+    all_fsp_fts = {x.get("first_table_id", "") for x in mg.get("first_select_pick_table", []) if x.get("first_table_id")}
+    sp_dp_ltypes_by_ft = {}
+    for dp in dp_list:
+        ft_dp = dp.get("first_table_id", "")
+        float(dp.get("main_providing_ratio", "0"))
+        float(dp.get("support_providing_ratio", "0"))
+        if dp.get("LotteryType"):
+            sp_dp_ltypes_by_ft.setdefault(ft_dp, set()).add(dp["LotteryType"])
+    for bi in mg.get("gacha_base_info", []):
+        gid = bi.get("gacha_id", "")
+        if gid not in active_gids:
+            continue
+        ft = bi.get("first_table_id", "")
+        ggid = gid_to_group.get(gid, "")
+        gtype = gtype_by_group.get(ggid, 1)
+        assert ft in all_fbt_fts or ft in all_fsp_fts, f"[Gacha Invariant] Missing first_table_id {ft} ({ggid}) in fbt/fsp"
+        if gtype == 3:
+            assert ft in all_fsp_fts, f"[Gacha Invariant] SelectPick {ft} ({ggid}) missing from first_select_pick_table"
+            req_lt = {"Main", "Support"} if select_limit_by_group.get(ggid, 2) == 1 else {"MainSupport", "MainMain", "SupportSupport"}
+            got_lt = sp_dp_ltypes_by_ft.get(ft, set())
+            assert req_lt.issubset(got_lt), f"[Gacha Invariant] SelectPick {ft} ({ggid}) missing LotteryTypes {req_lt - got_lt}"
+
     # Verify every active gacha's button cost items exist in ItemList.csv
     if valid_item_ids:
-        active_gids = {gs["gacha_id"] for gs in mg.get("gacha_group_setting", []) if gs.get("gacha_group_id") in active_ggids}
         used_btns = {di["button_setting"] for di in mg.get("gacha_detail_info", []) if di.get("gacha_id") in active_gids}
         for btn in mg.get("gacha_button_setting", []):
             if btn.get("button_setting") not in used_btns:
@@ -940,7 +1062,8 @@ def build_master_load_for_lang(
 
     print(
         f"  [master_load/{lang}] groups={len(mg['gacha_group'])}, "
-        f"backfilled_blank={backfilled_blank}, synthesized_display_parts={synthesized_dp} (invariants PASS)"
+        f"backfilled_blank={backfilled_blank}, synthesized_fsp={synthesized_fsp}, "
+        f"synthesized_display_parts={synthesized_dp} (invariants PASS)"
     )
     return data
 
@@ -1628,11 +1751,19 @@ def main():
     dump_json("fresh_start_user_data.json", fresh_data)
 
     # Build real per-banner Gacha Pool catalog from master_load_master_data + 215 live gacha_ratios captures
-    playable_set = set(all_main_ids) | set(all_supp_ids)
+    main_set_pool = set(all_main_ids)
+    supp_set_pool = set(all_supp_ids)
+    playable_set = main_set_pool | supp_set_pool
     char_rarity = {cid: safe_int(char_by_id[cid].get("Rarity"), 4) for cid in playable_set}
     global_ssr = sorted([cid for cid in playable_set if char_rarity.get(cid, 0) >= 4])
     global_sr = sorted([cid for cid in playable_set if char_rarity.get(cid, 0) == 3])
     global_r = sorted([cid for cid in playable_set if char_rarity.get(cid, 0) <= 2])
+    global_ssr_main = [cid for cid in global_ssr if cid in main_set_pool]
+    global_ssr_supp = [cid for cid in global_ssr if cid in supp_set_pool]
+    global_sr_main = [cid for cid in global_sr if cid in main_set_pool]
+    global_sr_supp = [cid for cid in global_sr if cid in supp_set_pool]
+    global_r_main = [cid for cid in global_r if cid in main_set_pool]
+    global_r_supp = [cid for cid in global_r if cid in supp_set_pool]
 
     ml_src = json.load(open(TW_MASTER_LOAD, "r", encoding="utf-8"))["result"]["master_gacha"]
     gacha_id_to_group = {}
@@ -1691,19 +1822,65 @@ def main():
                 continue
     dump_json("gacha_ratios_bundle.json", ratios_bundle)
 
-    # Index first_basic_table & select_pick_character_list direct character entries
+    # Index first_basic_table, first_select_pick_table (direct chars + Second_* secondary pools) & select_pick_character_list
+    def _parse_secondary_tags(rid):
+        u = str(rid or "").upper()
+        if not u or "SECOND" not in u:
+            return []
+        if "SSR" in u:
+            rar_key = "ssr"
+        elif "_SR_" in u or u.endswith("_SR") or "SR_MAIN" in u or "SR_SUPPORT" in u:
+            rar_key = "sr"
+        elif "_R_" in u or u.endswith("_R") or "R_MAIN" in u or "R_SUPPORT" in u:
+            rar_key = "r"
+        else:
+            return []
+        has_m = "MAIN" in u
+        has_s = "SUPPORT" in u
+        if has_m and not has_s:
+            return [(rar_key, "main")]
+        if has_s and not has_m:
+            return [(rar_key, "supp")]
+        return [(rar_key, "main"), (rar_key, "supp")]
+
     fbt_by_ft = {}
+    sec_tags_by_ft = {}
     for row in ml_src.get("first_basic_table", []):
         ft = row.get("first_table_id", "")
         mid = row.get("reward_item_id", "")
-        if ft and mid in playable_set:
+        if not ft:
+            continue
+        if mid in playable_set:
             fbt_by_ft.setdefault(ft, []).append((mid, bool(row.get("is_pickup"))))
+        elif row.get("sheet_type") == 3:
+            for tag in _parse_secondary_tags(mid):
+                sec_tags_by_ft.setdefault(ft, set()).add(tag)
+    for row in ml_src.get("first_select_pick_table", []):
+        ft = row.get("first_table_id", "")
+        mid = row.get("reward_item_id", "")
+        if not ft:
+            continue
+        if mid in playable_set:
+            fbt_by_ft.setdefault(ft, []).append((mid, bool(row.get("is_pickup"))))
+        elif row.get("sheet_type") == 3:
+            for tag in _parse_secondary_tags(mid):
+                sec_tags_by_ft.setdefault(ft, set()).add(tag)
+
     sel_by_gg = {}
     for row in ml_src.get("select_pick_character_list", []):
         ggid = row.get("gacha_group_id", "")
-        mid = row.get("master_character_id") or row.get("character_id") or ""
+        mid = row.get("reward_item_id") or row.get("master_character_id") or row.get("character_id") or ""
         if ggid and mid in playable_set:
             sel_by_gg.setdefault(ggid, []).append(mid)
+
+    sec_pool_lookup = {
+        ("ssr", "main"): global_ssr_main,
+        ("ssr", "supp"): global_ssr_supp,
+        ("sr", "main"): global_sr_main,
+        ("sr", "supp"): global_sr_supp,
+        ("r", "main"): global_r_main,
+        ("r", "supp"): global_r_supp,
+    }
 
     gacha_pools = {}
     for _bnum, ggid, _jp_name, _tab, pickups, _medal, _start in JP_45_TO_51_OFFICIAL_GACHAS:
@@ -1723,7 +1900,17 @@ def main():
         pickups, ssr, sr, r_list = [], [], [], []
         seen_p, seen_s, seen_sr, seen_r = set(), set(), set(), set()
 
-        # 1. Exact ratio capture if available
+        def _add_to_bucket(cid, rar_override=None):
+            rar = rar_override if rar_override is not None else char_rarity.get(cid, 4)
+            if rar >= 4:
+                if cid not in seen_s: seen_s.add(cid); ssr.append(cid)
+            elif rar == 3:
+                if cid not in seen_sr: seen_sr.add(cid); sr.append(cid)
+            else:
+                if cid not in seen_r: seen_r.add(cid); r_list.append(cid)
+
+        # 1. Exact ratio capture + direct first_basic_table entries + Second_* secondary pools
+        gg_sec_tags = set()
         for ft in group_to_first_tables.get(ggid, ()):
             # ratio files often drop "First_" prefix on first_table_id
             for key_cand in (ft, ft[6:] if ft.startswith("First_") else ft):
@@ -1740,24 +1927,31 @@ def main():
             for c, is_pu in fbt_by_ft.get(ft, []):
                 if is_pu and c not in seen_p:
                     seen_p.add(c); pickups.append(c)
-                rar = char_rarity.get(c, 4)
-                if rar >= 4 and c not in seen_s: seen_s.add(c); ssr.append(c)
-                elif rar == 3 and c not in seen_sr: seen_sr.add(c); sr.append(c)
-                elif rar <= 2 and c not in seen_r: seen_r.add(c); r_list.append(c)
+                _add_to_bucket(c)
+            gg_sec_tags |= sec_tags_by_ft.get(ft, set())
 
-        # 2. Featured introduction characters + select pick characters
+        # Early SelectPick banners (gacha_type == 3) without raw first_select_pick_table get full permanent main+support pools
+        if gg.get("gacha_type") == 3 and not gg_sec_tags:
+            gg_sec_tags = set(sec_pool_lookup.keys())
+
+        for tag in sorted(gg_sec_tags):
+            rar_ov = 4 if tag[0] == "ssr" else (3 if tag[0] == "sr" else 2)
+            for c in sec_pool_lookup.get(tag, ()):
+                _add_to_bucket(c, rar_ov)
+
+        # 2. Featured introduction characters + select pick candidates
         for intro in gg.get("individual_introduction_id_list") or []:
             mid = intro.get("master_id", "")
             if mid in playable_set:
                 if mid not in seen_p: seen_p.add(mid); pickups.append(mid)
-                if char_rarity.get(mid, 4) >= 4 and mid not in seen_s: seen_s.add(mid); ssr.append(mid)
+                _add_to_bucket(mid)
         for mid in gg.get("gacha_top_display_character_id_list") or []:
             if mid in playable_set and mid not in seen_p:
                 seen_p.add(mid); pickups.append(mid)
-                if char_rarity.get(mid, 4) >= 4 and mid not in seen_s: seen_s.add(mid); ssr.append(mid)
+                _add_to_bucket(mid)
+        # SelectPick selectable candidates belong to the SSR pool, NOT pre-marked as pickups (player chooses them)
         for mid in sel_by_gg.get(ggid, []):
-            if mid not in seen_p: seen_p.add(mid); pickups.append(mid)
-            if char_rarity.get(mid, 4) >= 4 and mid not in seen_s: seen_s.add(mid); ssr.append(mid)
+            _add_to_bucket(mid)
 
         entry = {}
         if pickups: entry["pickups"] = pickups
