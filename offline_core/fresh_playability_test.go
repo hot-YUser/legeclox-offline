@@ -2,7 +2,9 @@ package offlinecore
 
 import (
 	"encoding/json"
+	"math"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -730,5 +732,442 @@ func TestFreshStuckSlot7AutoHealAndIdempotency(t *testing.T) {
 	gs3.mu.RUnlock()
 	if epochAfter2 != epochAfter1 {
 		t.Fatalf("expected prefs_epoch idempotent (%d), got %d on second reload", epochAfter1, epochAfter2)
+	}
+}
+
+func TestSelectPickDynamicProvidingRatioAndRoll(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	fetchSelectPickRatio := func(ft string) []map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/master/load_gacha_providing_ratio_select_pick_master_data?firstTableId="+ft, nil))
+		if rec.Code != 200 {
+			t.Fatalf("providing_ratio %s HTTP %d", ft, rec.Code)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal %s: %v", ft, err)
+		}
+		mg := resp["result"].(map[string]any)["master_gacha"].(map[string]any)
+		rawItems := mg["providing_ratio_item"].([]any)
+		out := make([]map[string]any, 0, len(rawItems))
+		for _, it := range rawItems {
+			out = append(out, it.(map[string]any))
+		}
+		return out
+	}
+
+	analyzeRatio := func(items []map[string]any) (pickups map[string]string, byID map[string]map[string]any, npu31, npu32 int, totalPct float64) {
+		pickups = map[string]string{}
+		byID = map[string]map[string]any{}
+		for _, m := range items {
+			cid := m["item_format"].(map[string]any)["master_id"].(string)
+			byID[cid] = m
+			rStr, _ := m["providing_ratio"].(string)
+			v, _ := strconv.ParseFloat(rStr, 64)
+			totalPct += v
+			isPu, _ := m["is_pickup"].(bool)
+			pt := toInt(m["gacha_display_parts_type"], 0)
+			if isPu {
+				pickups[cid] = rStr
+			} else if pt == 31 {
+				npu31++
+			} else if pt == 32 {
+				npu32++
+			}
+		}
+		return
+	}
+
+	// 1. SelectPick00122 (限定自選轉蛋 夏天, select_limit=1, captured seasonal 71-item pool):
+	//    1a. Unselected -> ZERO pickups (capturer's Ch000205105 must NOT appear as pickup!)
+	items0 := fetchSelectPickRatio("First_SelectPick00122_01")
+	pu0, byID0, _, _, tot0 := analyzeRatio(items0)
+	if len(items0) != 71 {
+		t.Fatalf("SelectPick00122 expected 71 authentic summer items, got %d", len(items0))
+	}
+	if len(pu0) != 0 {
+		t.Fatalf("SelectPick00122 unselected must have 0 pickups, got %v", pu0)
+	}
+	if math.Abs(tot0-100.0) > 0.2 {
+		t.Fatalf("SelectPick00122 unselected total ratio=%.4f, want ~100", tot0)
+	}
+	if byID0["Ch000205105"]["is_pickup"].(bool) {
+		t.Fatalf("Ch000205105 must not be pickup when unselected")
+	}
+
+	//    1b. Select Ch004905105 (米迦勒(女僕), Main) -> ONLY Ch004905105 is pickup at 1.40000%, lottery_type=4
+	//        Ch000205105 (貞德(花嫁)) must become non-pickup at 0.05909%
+	doJSONReq(t, h, "POST", "/v1/gacha/select_character", map[string]any{
+		"gacha_group_id":           "SelectPick00122",
+		"master_character_id_list": []string{"Ch004905105"},
+	})
+	items1 := fetchSelectPickRatio("First_SelectPick00122_01")
+	pu1, byID1, npu31_1, npu32_1, tot1 := analyzeRatio(items1)
+	if len(items1) != 71 || len(pu1) != 1 || pu1["Ch004905105"] != "1.40000" {
+		t.Fatalf("SelectPick00122 pick Ch004905105 mismatch: len=%d pickups=%v", len(items1), pu1)
+	}
+	if toInt(byID1["Ch004905105"]["lottery_type"], 0) != 4 || toInt(byID1["Ch004905105"]["gacha_display_parts_type"], 0) != 31 {
+		t.Fatalf("Ch004905105 expected lottery_type=4 pt=31, got %v", byID1["Ch004905105"])
+	}
+	if byID1["Ch000205105"]["is_pickup"].(bool) || byID1["Ch000205105"]["providing_ratio"].(string) != "0.05909" {
+		t.Fatalf("Ch000205105 expected non-pickup 0.05909, got %v", byID1["Ch000205105"])
+	}
+	if npu31_1 != 22 || npu32_1 != 7 || math.Abs(tot1-100.0) > 0.2 {
+		t.Fatalf("SelectPick00122 main-pick counts/sum mismatch: npu31=%d npu32=%d tot=%.4f", npu31_1, npu32_1, tot1)
+	}
+
+	//    1c. Verify gacha/roll rate table for gachaId=SelectPick00122_1 matches the exact 71-char summer pool & Ch004905105 pickup
+	gs.mu.RLock()
+	rollTbl := gs.computeBannerRateTableLocked("SelectPick00122", "SelectPick00122_1")
+	gs.mu.RUnlock()
+	if len(rollTbl) != 71 {
+		t.Fatalf("SelectPick00122_1 roll table expected 71 summer chars, got %d", len(rollTbl))
+	}
+	allowed122 := map[string]bool{}
+	var rollPu []string
+	for _, e := range rollTbl {
+		allowed122[e.CharID] = true
+		if e.IsPickup {
+			rollPu = append(rollPu, e.CharID)
+		}
+	}
+	if len(rollPu) != 1 || rollPu[0] != "Ch004905105" {
+		t.Fatalf("SelectPick00122_1 roll pickups=%v, want [Ch004905105]", rollPu)
+	}
+	rollResp := doJSONReq(t, h, "POST", "/v1/gacha/roll", map[string]any{
+		"gachaGroupId": "SelectPick00122",
+		"gachaId":      "SelectPick00122_1",
+		"buttonId":     "無償魔宝石_10回引く",
+	})
+	ems := rollResp["result"].(map[string]any)["GachaEmisions"].(map[string]any)["GachaEmissions"].([]any)
+	for _, em := range ems {
+		cid := em.(map[string]any)["ItemId"].(string)
+		if !allowed122[cid] {
+			t.Fatalf("SelectPick00122_1 rolled out-of-pool char %s", cid)
+		}
+	}
+
+	//    1d. Switch to Support char Ch004200208 -> lottery_type=5, Ch004200208 is ONLY pickup at 1.40000%, both Mains non-pickup at 0.05652%
+	upd := doJSONReq(t, h, "POST", "/v1/gacha/select_character_update", map[string]any{
+		"gacha_group_id":           "SelectPick00122",
+		"master_character_id_list": []string{"Ch004200208"},
+	})
+	if toInt(upd["result"].(map[string]any)["select_pick_reset_count"], 0) != 1 {
+		t.Fatalf("expected select_pick_reset_count=1, got %v", upd["result"])
+	}
+	items2 := fetchSelectPickRatio("First_SelectPick00122_01")
+	pu2, byID2, npu31_2, npu32_2, tot2 := analyzeRatio(items2)
+	if len(pu2) != 1 || pu2["Ch004200208"] != "1.40000" {
+		t.Fatalf("SelectPick00122 support pick mismatch: pickups=%v", pu2)
+	}
+	if toInt(byID2["Ch004200208"]["lottery_type"], 0) != 5 || toInt(byID2["Ch004200208"]["gacha_display_parts_type"], 0) != 32 {
+		t.Fatalf("Ch004200208 expected lottery_type=5 pt=32, got %v", byID2["Ch004200208"])
+	}
+	if byID2["Ch004905105"]["is_pickup"].(bool) || byID2["Ch004905105"]["providing_ratio"].(string) != "0.05652" {
+		t.Fatalf("Ch004905105 expected non-pickup 0.05652, got %v", byID2["Ch004905105"])
+	}
+	if npu31_2 != 23 || npu32_2 != 6 || math.Abs(tot2-100.0) > 0.2 {
+		t.Fatalf("SelectPick00122 support-pick counts/sum mismatch: npu31=%d npu32=%d tot=%.4f", npu31_2, npu32_2, tot2)
+	}
+
+	// 2. SelectPick00137 (2-pick 4% captured pool): test switching away from capturer's (Ch002402106, Ch015201204)
+	//    across MainMain (2), SupportSupport (3), and MainSupport (1)
+	gs.mu.RLock()
+	spMetaAll := gs.Catalog["select_pick_meta"].(map[string]any)
+	cands137 := strSliceFromAny(spMetaAll["SelectPick00137"].(map[string]any)["candidates"])
+	var m137, s137 []string
+	for _, c := range cands137 {
+		if c == "Ch002402106" || c == "Ch015201204" {
+			continue
+		}
+		if gs.isSupportCharLocked(c) {
+			s137 = append(s137, c)
+		} else {
+			m137 = append(m137, c)
+		}
+	}
+	gs.mu.RUnlock()
+	if len(m137) < 2 || len(s137) < 2 {
+		t.Fatalf("SelectPick00137 expected >=2 alt mains & >=2 alt supports, got m=%d s=%d", len(m137), len(s137))
+	}
+	for _, tc := range []struct {
+		name   string
+		picks  []string
+		wantLT int
+	}{
+		{"MainMain", []string{m137[0], m137[1]}, 2},
+		{"SupportSupport", []string{s137[0], s137[1]}, 3},
+		{"MainSupport", []string{m137[0], s137[0]}, 1},
+	} {
+		doJSONReq(t, h, "POST", "/v1/gacha/select_character", map[string]any{
+			"gacha_group_id":           "SelectPick00137",
+			"master_character_id_list": tc.picks,
+		})
+		its := fetchSelectPickRatio("First_SelectPick00137_01")
+		pus, byID, n31, n32, tot := analyzeRatio(its)
+		if len(pus) != 2 || pus[tc.picks[0]] != "1.20000" || pus[tc.picks[1]] != "1.20000" {
+			t.Fatalf("SelectPick00137 %s pickups=%v, want %v @ 1.20000", tc.name, pus, tc.picks)
+		}
+		if byID["Ch002402106"]["is_pickup"].(bool) || byID["Ch015201204"]["is_pickup"].(bool) {
+			t.Fatalf("SelectPick00137 %s leaked capturer's old pickups!", tc.name)
+		}
+		if toInt(byID[tc.picks[0]]["lottery_type"], 0) != tc.wantLT || n31 < 1 || n32 < 1 || math.Abs(tot-100.0) > 0.25 {
+			t.Fatalf("SelectPick00137 %s bad lt/counts/sum: lt=%v n31=%d n32=%d tot=%.4f", tc.name, byID[tc.picks[0]]["lottery_type"], n31, n32, tot)
+		}
+	}
+
+	// 3. SelectPick00185 (2-pick 10% SSR non-captured pool): verify 3.00000% per pickup & 2.00% non-pickup each side
+	cands185 := strSliceFromAny(spMetaAll["SelectPick00185"].(map[string]any)["candidates"])
+	var m185 []string
+	gs.mu.RLock()
+	for _, c := range cands185 {
+		if !gs.isSupportCharLocked(c) {
+			m185 = append(m185, c)
+		}
+	}
+	gs.mu.RUnlock()
+	doJSONReq(t, h, "POST", "/v1/gacha/select_character", map[string]any{
+		"gacha_group_id":           "SelectPick00185",
+		"master_character_id_list": []string{m185[0], m185[1]},
+	})
+	its185 := fetchSelectPickRatio("First_SelectPick00185_01")
+	pus185, _, n31_185, n32_185, tot185 := analyzeRatio(its185)
+	if len(pus185) != 2 || pus185[m185[0]] != "3.00000" || pus185[m185[1]] != "3.00000" {
+		t.Fatalf("SelectPick00185 10%% SSR pickups=%v, want 3.00000 each", pus185)
+	}
+	if n31_185 < 1 || n32_185 < 1 || math.Abs(tot185-100.0) > 0.25 {
+		t.Fatalf("SelectPick00185 counts/sum mismatch: n31=%d n32=%d tot=%.4f", n31_185, n32_185, tot185)
+	}
+
+	// 4. Exhaustive sweep across ALL 231 SelectPick banners in select_pick_meta:
+	//    Verify EVERY banner reflects ONLY the chosen candidate(s), preserves nonPickup31>=1 & nonPickup32>=1, and sums to ~100%.
+	tested := 0
+	for ggid, rawMeta := range spMetaAll {
+		meta := rawMeta.(map[string]any)
+		ft := strField(meta, "first_table_id")
+		sl := toInt(meta["select_limit"], 2)
+		cands := strSliceFromAny(meta["candidates"])
+		if ft == "" || len(cands) == 0 {
+			continue
+		}
+		if len(cands) < sl {
+			sl = len(cands)
+		}
+		// Pick from the tail of candidates so we explicitly differ from any default first-element display char
+		picks := cands[len(cands)-sl:]
+		gs.mu.Lock()
+		res := gs.resultMapLocked()
+		selList := make([]any, 0, len(picks))
+		for _, cid := range picks {
+			selList = append(selList, map[string]any{
+				"gacha_group_id":          ggid,
+				"master_character_id":     cid,
+				"select_pick_reset_count": 0,
+			})
+		}
+		res["UserAssetSelectPickCharacterList"] = selList
+		gs.mu.Unlock()
+
+		its := fetchSelectPickRatio(ft)
+		pus, _, n31, n32, tot := analyzeRatio(its)
+		if len(pus) != len(picks) {
+			t.Fatalf("SelectPick %s (%s): pickup count=%d (%v), want %d (%v)", ggid, ft, len(pus), pus, len(picks), picks)
+		}
+		for _, cid := range picks {
+			if _, ok := pus[cid]; !ok {
+				t.Fatalf("SelectPick %s (%s): chosen %s missing from pickups %v", ggid, ft, cid, pus)
+			}
+		}
+		if n31 < 1 || n32 < 1 {
+			t.Fatalf("SelectPick %s (%s): Single.Parse(null) risk! nonPickup31=%d nonPickup32=%d", ggid, ft, n31, n32)
+		}
+		if math.Abs(tot-100.0) > 0.5 {
+			t.Fatalf("SelectPick %s (%s): total ratio=%.4f out of range", ggid, ft, tot)
+		}
+		tested++
+	}
+	if tested < 230 {
+		t.Fatalf("expected >=230 SelectPick banners tested, got %d", tested)
+	}
+}
+
+func TestUnlimitedSelectPickResetAndTopFreeGachas(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+	doJSONReq(t, h, "POST", "/console/api/slots/create", map[string]any{
+		"name":   "UnlimitedFreeTest",
+		"mode":   "fresh",
+		"switch": true,
+	})
+
+	// 1. Verify ALL 3 languages' master_load expose select_reset_limit=999 on all 231 SelectPick banners
+	//    and zero-cost unlimited configuration on all 29 top free gacha banners (both hide_red_dots=true & false).
+	topFreeIDs := []string{
+		"Sp00034", "Sp00033", "Sp00032", "Sp00031", "Sp00030", "Sp00029", "Sp00028",
+		"Sp00027", "Sp00026", "Sp00025", "Sp00024", "Sp00023", "Sp00022", "Sp00021",
+		"Sp00020", "Sp00019", "Sp00018", "Sp00017", "Sp00016", "Sp00015", "Sp00014",
+		"Sp99999", "Sp00012", "Sp00010", "Sp00009", "Sp00008", "Sp00006", "Sp90001", "Sp00003",
+	}
+	topFreeSet := make(map[string]bool, len(topFreeIDs))
+	for _, id := range topFreeIDs {
+		topFreeSet[id] = true
+	}
+
+	for _, hideDots := range []bool{true, false} {
+		gs.mu.Lock()
+		gs.Cfg.HideRedDots = hideDots
+		gs.MasterCache = map[string][]byte{}
+		gs.mu.Unlock()
+		for _, lang := range []string{"ja", "zh-TW", "en"} {
+			raw, err := gs.getMasterLoadBytes(lang)
+			if err != nil {
+				t.Fatalf("getMasterLoadBytes(%s, hideDots=%v): %v", lang, hideDots, err)
+			}
+			var ml map[string]any
+			if err := json.Unmarshal(raw, &ml); err != nil {
+				t.Fatalf("unmarshal master_load %s: %v", lang, err)
+			}
+			mg := ml["result"].(map[string]any)["master_gacha"].(map[string]any)
+			spCount := 0
+			freeSeen := 0
+			freeGachaIDs := map[string]bool{}
+			for _, it := range mg["gacha_group"].([]any) {
+				gg := it.(map[string]any)
+				ggid := strField(gg, "gacha_group_id")
+				if toInt(gg["gacha_type"], 1) == 3 {
+					spCount++
+					if lim := toInt(gg["select_reset_limit"], -1); lim != 999 {
+						t.Fatalf("%s SelectPick %s select_reset_limit=%d, want 999", lang, ggid, lim)
+					}
+				}
+				if topFreeSet[ggid] {
+					freeSeen++
+					if boolFromAny(gg["is_free"], true) || toInt(gg["max_roll_number"], -1) != 0 {
+						t.Fatalf("%s top free %s not unlimited: is_free=%v max_roll_number=%v", lang, ggid, gg["is_free"], gg["max_roll_number"])
+					}
+				}
+			}
+			if spCount < 230 || freeSeen != len(topFreeIDs) {
+				t.Fatalf("%s hideDots=%v unexpected counts: sp=%d freeSeen=%d/%d", lang, hideDots, spCount, freeSeen, len(topFreeIDs))
+			}
+			for _, it := range mg["gacha_group_setting"].([]any) {
+				s := it.(map[string]any)
+				if topFreeSet[strField(s, "gacha_group_id")] {
+					freeGachaIDs[strField(s, "gacha_id")] = true
+				}
+			}
+			freeBtnIDs := map[string]bool{}
+			for _, it := range mg["gacha_detail_info"].([]any) {
+				di := it.(map[string]any)
+				if freeGachaIDs[strField(di, "gacha_id")] {
+					if st := strField(di, "button_sales_text"); st != "" {
+						t.Fatalf("%s free gacha %s still has button_sales_text=%q", lang, di["gacha_id"], st)
+					}
+					freeBtnIDs[strField(di, "button_setting")] = true
+				}
+			}
+			checkedBtns := 0
+			for _, it := range mg["gacha_button_setting"].([]any) {
+				b := it.(map[string]any)
+				if !freeBtnIDs[strField(b, "button_id")] {
+					continue
+				}
+				checkedBtns++
+				pr, _ := b["price"].(map[string]any)
+				if strField(pr, "master_id") != "Item_Stone_Free" || toInt(pr["amount"], -1) != 0 {
+					t.Fatalf("%s free gacha button %s price=%v, want Item_Stone_Free:0", lang, b["button_id"], pr)
+				}
+			}
+			if checkedBtns != len(freeBtnIDs) || checkedBtns < 28 {
+				t.Fatalf("%s checkedBtns=%d freeBtnIDs=%d", lang, checkedBtns, len(freeBtnIDs))
+			}
+		}
+	}
+
+	// 2. SelectPick truly unlimited re-selection (even on SelectPick00082 which originally had select_reset_limit=0):
+	//    Verify 1,005 consecutive select_character_update calls ALWAYS satisfy after != before AND 0 < after < 999!
+	sel0 := doJSONReq(t, h, "POST", "/v1/gacha/select_character", map[string]any{
+		"gacha_group_id":           "SelectPick00082",
+		"master_character_id_list": []string{"Ch000100101", "Ch000200101"},
+	})
+	prevRC := toInt(sel0["result"].(map[string]any)["select_pick_reset_count"], -1)
+	if prevRC != 0 {
+		t.Fatalf("initial select_pick_reset_count=%d, want 0", prevRC)
+	}
+	wrapped := false
+	for i := 1; i <= 1005; i++ {
+		upd := doJSONReq(t, h, "POST", "/v1/gacha/select_character_update", map[string]any{
+			"gacha_group_id":           "SelectPick00082",
+			"master_character_id_list": []string{"Ch000100101", "Ch000200101"},
+		})
+		rc := toInt(upd["result"].(map[string]any)["select_pick_reset_count"], -1)
+		if rc == prevRC {
+			t.Fatalf("iter %d: select_pick_reset_count did not change (%d == %d), would trigger client ShowRestore()", i, rc, prevRC)
+		}
+		if rc <= 0 || rc >= 999 {
+			t.Fatalf("iter %d: select_pick_reset_count=%d out of valid (0, 999) range", i, rc)
+		}
+		if rc < prevRC {
+			wrapped = true
+		}
+		prevRC = rc
+	}
+	if !wrapped {
+		t.Fatalf("expected select_pick_reset_count wrap-around across 1005 re-selections")
+	}
+
+	// Verify normalizeImportedSaveLocked resets persisted select_pick_reset_count back to 0 while keeping picked characters
+	gs.mu.Lock()
+	norm := gs.normalizeImportedSaveLocked(gs.UserData)
+	spList := norm["result"].(map[string]any)["UserAssetSelectPickCharacterList"].([]any)
+	gs.mu.Unlock()
+	if len(spList) != 2 {
+		t.Fatalf("expected 2 preserved SelectPick entries after normalize, got %d", len(spList))
+	}
+	for _, it := range spList {
+		if rc := toInt(it.(map[string]any)["select_pick_reset_count"], -1); rc != 0 {
+			t.Fatalf("expected normalized select_pick_reset_count=0, got %d", rc)
+		}
+	}
+
+	// 3. Top free gachas in FRESH mode with 0 Free Magic Stones:
+	//    Drain Item_Stone_Free to 0 before EVERY roll and roll representative top free gachas 15x each (exceeding original max_roll_number 5/10/12).
+	for _, tc := range []struct {
+		ggid, gid, bid string
+		wantCount      int
+	}{
+		{"Sp00034", "Sp00034_01", "4周年無料10連_10回引く_4.2.0", 10},
+		{"Sp00031", "Sp00031_01", "サマーカーニバル記念！無料10連_10回引く_3.22.0", 10},
+		{"Sp99999", "Sp99999_01", "れじぇくろ！1日1回SSR1体確定10連_10回引く_4.24.0", 10},
+		{"Sp90001", "Sp90001_01", "無料1連_1回引く_旧正月2023", 1},
+		{"Sp00003", "Sp00003_01", "無料10連_10回引く", 10},
+	} {
+		for r := 0; r < 15; r++ {
+			gs.mu.Lock()
+			gs.setItemAmountLocked("Item_Stone_Free", 0)
+			gs.resultMapLocked()["freeStoneBalance"] = 0
+			gs.mu.Unlock()
+			resp := doJSONReq(t, h, "POST", "/v1/gacha/roll", map[string]any{
+				"gachaGroupId": tc.ggid,
+				"gachaId":      tc.gid,
+				"buttonId":     tc.bid,
+			})
+			if resp["error"] != nil {
+				t.Fatalf("free gacha %s roll #%d failed with 0 free stones: %v", tc.ggid, r+1, resp["error"])
+			}
+			ems := resp["result"].(map[string]any)["GachaEmisions"].(map[string]any)["GachaEmissions"].([]any)
+			if len(ems) != tc.wantCount {
+				t.Fatalf("free gacha %s roll #%d emitted %d chars, want %d", tc.ggid, r+1, len(ems), tc.wantCount)
+			}
+		}
+	}
+	gs.mu.RLock()
+	paidAfter, freeAfter := gs.stoneBalancesLocked()
+	gs.mu.RUnlock()
+	if paidAfter < 999999 || freeAfter < 0 {
+		t.Fatalf("unexpected stone balances after free gachas: paid=%d free=%d", paidAfter, freeAfter)
 	}
 }
