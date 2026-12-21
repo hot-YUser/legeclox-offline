@@ -126,7 +126,8 @@ def verify_assets_and_fonts():
             meta = core_root / plat / lang / "global-metadata.dat"
             assert u3d.is_file() and u3d.stat().st_size > 80_000_000, f"Invalid core data.unity3d: {u3d}"
             assert meta.is_file() and meta.stat().st_size > 15_000_000, f"Invalid core global-metadata.dat: {meta}"
-    for lang, suf in (("zh-TW", "-tw"), ("en", "-en")):
+    seen_guids = set()
+    for lang in ("zh-TW", "en"):
         uz = core_root / "android" / lang / "unity_core.zip"
         assert uz.is_file() and uz.stat().st_size > 100_000_000, f"Invalid Android core zip: {uz}"
         with zipfile.ZipFile(uz, "r") as zf:
@@ -135,7 +136,9 @@ def verify_assets_and_fonts():
             assert "assets/bin/Data/Managed/Metadata/global-metadata.dat" in znames
             assert zf.getinfo("assets/bin/Data/data.unity3d").compress_type == zipfile.ZIP_STORED
             guid_val = zf.read("assets/bin/Data/unity_app_guid").decode("utf-8").strip()
-            assert guid_val.endswith(suf), f"Bad unity_app_guid in {uz}: {guid_val}"
+            assert len(guid_val) == 36 and guid_val.count("-") == 4, f"Bad unity_app_guid in {uz}: {guid_val}"
+            assert guid_val not in seen_guids, f"Duplicate unity_app_guid across languages: {guid_val}"
+            seen_guids.add(guid_val)
     for suf in ("ja", "zh_tw", "en"):
         op = core_root / "common" / f"openingPv_{suf}.usm.bytes"
         assert op.is_file() and op.stat().st_size > 30_000_000, f"Invalid OP video: {op}"
@@ -303,7 +306,9 @@ def verify_live_http_api():
         assert len(ud.get("daily_reward_received_list", [])) == 15, "Expected 15 daily_reward_received_list entries"
         assert len(ud.get("TrainingNode", [])) > 10000, "Expected populated TrainingNode"
         lm = ud.get("legend_mastery_list", {})
-        assert len(lm.get("legend_enhance_info_list", [])) == 120
+        lm_list = lm.get("legend_enhance_info_list", [])
+        assert len(lm_list) == 119, f"Expected 119 active LegendMastery nodes (excluding Group 3 Node 40 gate), got {len(lm_list)}"
+        assert not any(n.get("legend_mastery_group_id") == 3 and n.get("legend_mastery_node_id") == 40 for n in lm_list)
         assert lm.get("master_enhance_info", {}).get("master_mastery_level", 0) >= 40
         assert len(lm.get("tenmei_enhance_info_list", [])) == 6
         for it in ud["ItemList"]["AllItemList"]:

@@ -1563,11 +1563,18 @@ def main():
             })
 
     # Complete Legend Mastery (legend_enhance_info_list + master_enhance_info + tenmei_enhance_info_list)
+    # Keep Group 1 & 2 Node 40 (next-group unlock gates), but skip ONLY the final group's unimplemented gate
+    # (Group 3 Node 40, EffectID=999999999) so official LegendMasteryPageBehaviour.OnUpdateState()
+    # FirstOrDefault() returns Group 3 instead of 0 (preventing NRE while keeping all 119 active nodes maxed).
+    max_lm_group = max([safe_int(r.get("LegendMasteryGroupID"), 0) for r in lm_nodes_csv] or [3])
     legend_enh_full = []
     for r in lm_nodes_csv:
         gid = safe_int(r.get("LegendMasteryGroupID"), 0)
         nid = safe_int(r.get("LegendMasteryNodeID"), 0)
+        eid = (r.get("LegendMasteryEffectID") or "").strip()
         mlv = max(1, safe_int(r.get("NodeLvMAX"), 5))
+        if gid == max_lm_group and eid == "999999999":
+            continue
         if gid > 0 and nid > 0:
             legend_enh_full.append({
                 "legend_mastery_group_id": gid,
@@ -1671,7 +1678,7 @@ def main():
                 "limited_mission_progress_list": limited_missions_full if maxed else [],
                 "LoginDay": 365 if maxed else 1,
                 "mission_total_reward_list": mission_total_rewards_full if maxed else [],
-                "MonthlyPurchased": [],
+                "MonthlyPurchased": {"ageType": 0, "amount": 0},
                 "memory_book": {
                     "memory_book_page_list": mb_pages if maxed else [],
                     "memory_book_node_list": mb_nodes if maxed else [],
@@ -1700,7 +1707,7 @@ def main():
                 "adventure_read_list": [],
                 "is_battle_record_reset": False,
                 "UserAssetGachaGroupList": [],
-                "UserAssetBoxGachaGroupList": None,
+                "UserAssetBoxGachaGroupList": [],
                 "UserAssetSelectPickCharacterList": [],
                 "UserMyPageBackgroundList": {
                     # Keep ONLY default BG & default MyPage BGM (bgm_page_0002) active in playlist;
@@ -1711,12 +1718,14 @@ def main():
                     "bgm_id": ["Item_MyPageBGM_0000"],
                 },
                 "TodayReceivedFragmentList": [],
+                "xgHttpStatus": 200,
+                "paidStoneBalance": 999999 if maxed else 0,
+                "freeStoneBalance": 999999 if maxed else 3000,
                 "is_new_one_time_operation": False,
                 "SubQuestSkipFilter": {
-                    "player_account_id": 100001,
                     "chapter_selections": [1, 2, 3, 4],
-                    "item_tool_stamina_r_enabled": 1,
-                    "item_tool_stamina_sr_enabled": 1,
+                    "item_tool_stamina_enabled_r": True,
+                    "item_tool_stamina_enabled_sr": True,
                     "normal_skip_count": 0,
                     "normal_assault_skip_count": 5,
                     "hard_skip_count": 0,

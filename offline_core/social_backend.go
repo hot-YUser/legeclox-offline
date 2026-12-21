@@ -535,7 +535,7 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
-	case "friend/block_friend", "friend/block_user":
+	case "friend/block_friend", "friend/block_player", "friend/block_user":
 		pid := intField(body, 0, "player_id", "target_player_id")
 		var blkObj any
 		kept := make([]any, 0, len(friends))
@@ -567,7 +567,7 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
-	case "friend/release_block_user":
+	case "friend/release_block_player", "friend/release_block_user":
 		pid := intField(body, 0, "player_id", "target_player_id")
 		kept := make([]any, 0, len(blocked))
 		for _, b := range blocked {
@@ -630,8 +630,22 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 			"EquipmentList":                   []any{},
 			"amulet_list":                     []any{},
 			"SetSkillList":                    []any{},
-			"LatestUserMainQuest":             "",
-			"LatestUserSubQuest":              "",
+			"LatestUserMainQuest": map[string]any{
+				"MasterQuestId":     "",
+				"MasterQuestType":   1,
+				"TotalClearCount":   0,
+				"DailyClearCount":   0,
+				"DailySkipCount":    0,
+				"DailyItemUseCount": 0,
+			},
+			"LatestUserSubQuest": map[string]any{
+				"MasterQuestId":     "",
+				"MasterQuestType":   2,
+				"TotalClearCount":   0,
+				"DailyClearCount":   0,
+				"DailySkipCount":    0,
+				"DailyItemUseCount": 0,
+			},
 			"SubQuestTrialHistoryCount":       0,
 			"SubQuestAchievementHistoryCount": 0,
 			"CharacterStoryCount":             0,
@@ -685,15 +699,22 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		gid := gs.buildGuildInternalDataLocked()
 		gs.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
-			"guild_internal_data":            gid,
-			"guild_master_force_change_data": []any{},
-			"join_restriction_release_date":  0,
+			"guild_internal_data": gid,
+			"guild_master_force_change_data": map[string]any{
+				"old_master_account_id": 0,
+				"new_master_account_id": 0,
+			},
+			"join_restriction_release_date": 0,
 		}})
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	case "guild/get_candidate_list", "guild/search_guild":
-		q := strings.ToLower(strings.TrimSpace(strField(body, "guild_name")))
+		qStr := strField(body, "guild_name")
+		if qStr == "" {
+			qStr = r.URL.Query().Get("guild_name")
+		}
+		q := strings.ToLower(strings.TrimSpace(qStr))
 		recOut := make([]any, 0, len(recruits))
 		for _, rg := range recruits {
 			gn, _ := rg["guild_name"].(string)
@@ -713,8 +734,11 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
-	case "guild/get_other_guild_profile":
-		targetID := intField(body, 200001, "guild_id")
+	case "guild/get_profile", "guild/get_other_guild_profile":
+		targetID := intField(body, 0, "guild_id")
+		if targetID <= 0 {
+			targetID = toInt(r.URL.Query().Get("guild_id"), 200001)
+		}
 		var found map[string]any
 		for _, rg := range recruits {
 			if toInt(rg["guild_id"], 0) == targetID {
@@ -833,7 +857,7 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
-	case "guild/update_settings":
+	case "guild/update_setting", "guild/update_settings":
 		if g, ok := ss["guild"].(map[string]any); ok && g != nil {
 			if v, ok := body["joining_condition"]; ok {
 				g["joining_condition"] = toInt(v, 1)
@@ -877,7 +901,7 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
-	case "guild/leave", "guild/dissolve", "guild/withdrawal":
+	case "guild/leave", "guild/disband", "guild/dissolve", "guild/withdrawal":
 		ss["guild"] = nil
 		ss["guild_reqs"] = []any{}
 		_ = gs.saveUserDataLocked()
@@ -912,7 +936,7 @@ func (lb *LocalSocialBackend) HandleChat(w http.ResponseWriter, r *http.Request,
 	}
 
 	switch {
-	case strings.Contains(p, "post_message"):
+	case p == "chat/message" || strings.Contains(p, "post_message"):
 		roomID := intField(body, 1, "roomId", "room_id")
 		msgType := intField(body, 1, "type")
 		msgBody := strField(body, "body", "message")
@@ -962,7 +986,7 @@ func (lb *LocalSocialBackend) HandleChat(w http.ResponseWriter, r *http.Request,
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
-	case strings.Contains(p, "post_read_state"):
+	case p == "chat/read_state" || strings.Contains(p, "post_read_state"):
 		gs.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
 			"state": map[string]any{
@@ -1051,6 +1075,12 @@ func (lb *LocalSocialBackend) HandleRanking(w http.ResponseWriter, r *http.Reque
 	exTotal := gs.guildExTotalScoreLocked(intField(body, gs.activeGuildExScheduleLocked(), "schedule_id"))
 	gs.mu.RUnlock()
 
+	if p == "ranking/load_abyssal_maze_ranking_data" || p == "ranking/load_event_score_attack_ranking_data" {
+		writeJSON(w, 200, map[string]any{"result": []any{}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+	}
+
 	if strings.Contains(p, "schedule") {
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
 			"ranking_schedule_list": []any{},
@@ -1080,7 +1110,7 @@ func (lb *LocalSocialBackend) HandleRanking(w http.ResponseWriter, r *http.Reque
 			}
 			writeJSON(w, 200, map[string]any{"result": map[string]any{
 				"value_description": "",
-				"ranking_mater_id":  1,
+				"ranking_mater_id":  "1",
 				"self_ranking":      selfR,
 				"ranking_list":      list,
 			}})
@@ -1100,7 +1130,7 @@ func (lb *LocalSocialBackend) HandleRanking(w http.ResponseWriter, r *http.Reque
 		}
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
 			"value_description": "",
-			"ranking_mater_id":  1,
+			"ranking_mater_id":  "1",
 			"self_ranking":      selfR,
 			"ranking_list":      []any{selfR},
 		}})
@@ -1122,7 +1152,7 @@ func (lb *LocalSocialBackend) HandleRanking(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, 200, map[string]any{"result": map[string]any{
 		"schedule_id":       intField(body, 1, "schedule_id"),
 		"value_description": "",
-		"ranking_mater_id":  1,
+		"ranking_mater_id":  "1",
 		"self_ranking":      selfR,
 		"ranking_list":      []any{selfR},
 	}})

@@ -258,8 +258,12 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		gs.handleQuestEnd(w, r)
 		return
 
-	case strings.HasPrefix(p, "quest/skip") || p == "quest/sub_quest_skip_filter":
-		gs.handleQuestSkip(w, r)
+	case p == "quest/sub_quest_skip_filter":
+		gs.handleSubQuestSkipFilter(w, r)
+		return
+
+	case strings.HasPrefix(p, "quest/skip"):
+		gs.handleQuestSkip(w, r, p)
 		return
 
 	case p == "adventure/read":
@@ -283,12 +287,32 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		gs.handleStoryRead(w, r)
 		return
 
-	case strings.HasPrefix(p, "character/"):
+	case strings.HasPrefix(p, "character/") || strings.HasPrefix(p, "class_up/"):
 		gs.handleCharacterMutationV2(w, r, p)
 		return
 
 	case strings.HasPrefix(p, "user/change_") || p == "user/update_user_data" || p == "user/recover_stamina":
 		gs.handleUserProfileUpdate(w, r, p)
+		return
+
+	case p == "user/load_simple_user_data" || p == "user/expired_medal_exchanged" ||
+		p == "user/account_logical_delete" || p == "user/receive_dmm_premium" ||
+		strings.HasPrefix(p, "payment/") || p == "age/monthly_purchased" ||
+		strings.HasPrefix(p, "account_link_auth/") || strings.HasPrefix(p, "account_link_un_auth/") ||
+		p == "debug/debug_time":
+		gs.handleAuxiliaryDefensive(w, r, p)
+		return
+
+	case p == "select_ticket/use":
+		gs.handleSelectTicketUse(w, r)
+		return
+
+	case p == "contents_release/read":
+		gs.handleContentsReleaseRead(w, r)
+		return
+
+	case p == "serial_code/use_serial_code":
+		gs.handleSerialCode(w, r)
 		return
 
 	case p == "tutorial/progress":
@@ -310,14 +334,7 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case strings.HasPrefix(p, "present/receive"):
-		gs.mu.RLock()
-		pa := gs.buildPlayerAllAssetLocked()
-		gs.mu.RUnlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
-			"player_all_asset": pa,
-			"PresentList":      []any{},
-		}})
-		gs.addLog(r.Method, "/v1/"+p, 200)
+		gs.handlePresentReceive(w, r, p)
 		return
 
 	case strings.HasPrefix(p, "abyssal_maze/") || strings.HasPrefix(p, "board_game/") ||
@@ -344,18 +361,12 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		gs.handleBaggageAndGrowth(w, r, p)
 		return
 
-	case strings.HasPrefix(p, "mission/") || strings.HasPrefix(p, "login_bonus/"):
-		gs.mu.RLock()
-		pa := gs.buildPlayerAllAssetLocked()
-		ud := gs.resultMapLocked()["UserData"]
-		gs.mu.RUnlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
-			"player_all_asset":              pa,
-			"userData":                      ud,
-			"MissionProgressList":           []any{},
-			"limited_mission_progress_list": []any{},
-		}})
-		gs.addLog(r.Method, "/v1/"+p, 200)
+	case strings.HasPrefix(p, "mission/"):
+		gs.handleMissionReceive(w, r, p)
+		return
+
+	case strings.HasPrefix(p, "login_bonus/"):
+		gs.handleLoginBonusReceive(w, r, p)
 		return
 
 	case strings.HasPrefix(p, "friend/"):
@@ -494,6 +505,7 @@ func (gs *GameState) handleLoadMypageData(w http.ResponseWriter, r *http.Request
 		"MissionProgressList":           []any{},
 		"limited_mission_progress_list": []any{},
 		"guild_internal_data":           guildInternal,
+		"WeeklySkipQuestList":           []any{},
 		"having_service_expire_list":    []any{},
 	}})
 	gs.addLog(r.Method, "/v1/user/load_mypage_data", 200)
@@ -875,6 +887,14 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 
 	_ = gs.saveUserDataLocked()
 	pa := gs.buildPlayerAllAssetLocked()
+	itemsObj := gs.buildTemporaryItemLocked()
+	if guildInternalOut == nil {
+		guildInternalOut = gs.buildGuildInternalDataLocked()
+	}
+	towerRec, _ := res["TowerQuestRecord"].(map[string]any)
+	if towerRec == nil {
+		towerRec = map[string]any{"HighestFloor": 0, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0}
+	}
 	gs.mu.Unlock()
 
 	qResTemp := map[string]any{
@@ -911,24 +931,26 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 	}
 	outRes := map[string]any{
 		"quest_result_temp":                   qResTemp,
+		"daily_reward_received":               map[string]any{"quest_group_set_id": "", "daily_reward_received_count": 0},
 		"mainCharacterList":                   updatedMains,
 		"supportCharacterList":                updatedSupps,
 		"userData":                            ud,
 		"player_all_asset":                    pa,
 		"userQuestTreasureBox":                []any{},
+		"TowerQuestRecord":                    towerRec,
 		"InvasionQuestSlot":                   []any{},
 		"MissionProgressList":                 []any{},
+		"items":                               itemsObj,
 		"battle_formation_list":               []any{},
 		"justReleasedQuestGroupId":            "",
+		"guild_internal_data":                 guildInternalOut,
 		"limited_mission_progress_list":       []any{},
 		"abyssal_maze_selectable_door_list":   abyssDoorsOut,
 		"abyssal_maze_selectable_effect_list": abyssEffsOut,
 		"abyssal_maze_cleared_battle_list":    abyssClearedOut,
 		"challenge_character_list":            abyssCharsOut,
+		"event_score_attack":                  map[string]any{"master_event_score_attack_id": "", "now_score": 0, "before_score": 0},
 		"auto_sell_item_list":                 []any{},
-	}
-	if guildInternalOut != nil {
-		outRes["guild_internal_data"] = guildInternalOut
 	}
 	if abyssObjOut != nil {
 		outRes["abyssal_maze"] = abyssObjOut
@@ -995,13 +1017,22 @@ func (gs *GameState) handleQuestEnd(w http.ResponseWriter, r *http.Request) {
 		"item_format_list":              []any{},
 		"present_item_format_list":      []any{},
 		"first_drop_list":               []any{},
+		"event_reward_info": map[string]any{
+			"event_id":    "",
+			"new_point":   0,
+			"total_point": 0,
+			"reward_list": []any{},
+		},
 	}})
 	gs.addLog(r.Method, "/v1/quest/end", 200)
 }
 
-func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request) {
-	gs.mu.RLock()
-	ud, _ := gs.resultMapLocked()["UserData"].(map[string]any)
+func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p string) {
+	body := readJSONBody(r)
+	qid := strField(body, "questId", "quest_id")
+	gs.mu.Lock()
+	res := gs.resultMapLocked()
+	ud, _ := res["UserData"].(map[string]any)
 	lv := 100
 	exp := 120312
 	stam := 9999
@@ -1011,48 +1042,111 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request) {
 		stam = toInt(ud["stamina"], 9999)
 	}
 	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.RUnlock()
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
-		"quest_result_temp": map[string]any{
-			"before_user_rank":                      lv,
-			"after_user_rank":                       lv,
-			"before_user_rank_exp":                  exp,
-			"after_user_rank_exp":                   exp,
-			"before_need_user_rank_exp":             lv * 500,
-			"after_need_user_rank_exp":              lv * 500,
-			"before_stamina":                        stam,
-			"after_stamina":                         stam,
-			"add_user_rank_exp":                     0,
-			"add_character_exp":                     0,
-			"character_exp_info_list":               []any{},
-			"first_drop_list":                       []any{},
-			"daily_drop_list":                       []any{},
-			"normal_drop_list":                      []any{},
-			"event_ticket_drop_list":                []any{},
-			"achievement_total_reward_list":         []any{},
-			"gold_quest_defeated_enemy_reward_list": []any{},
-			"exp_to_gold_list":                      []any{},
-			"first_normal_drop_list":                []any{},
-			"quest_group_clear_drop_list":           []any{},
-			"quest_group_normal_clear_drop_list":    []any{},
-			"stage_clear_drop_list":                 []any{},
-			"before_guild_level":                    1,
-			"before_guild_exp":                      0,
-			"after_guild_level":                     1,
-			"after_guild_exp":                       0,
-			"add_guild_exp":                         0,
-		},
-		"UserData":                      ud,
-		"userData":                      ud,
-		"user_data":                     ud,
-		"player_all_asset":              pa,
-		"drop_item_list":                []any{},
-		"MissionProgressList":           []any{},
-		"mission_progress_list":         []any{},
-		"limited_mission_progress_list": []any{},
-		"InvasionQuestSlot":             []any{},
-		"auto_sell_item_list":           []any{},
-	}})
+	itemsObj := gs.buildTemporaryItemLocked()
+	gid := gs.buildGuildInternalDataLocked()
+	towerRec, _ := res["TowerQuestRecord"].(map[string]any)
+	if towerRec == nil {
+		towerRec = map[string]any{"HighestFloor": 0, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0}
+	}
+	qtype := gs.resolveQuestTypeLocked(qid, body)
+	gs.mu.Unlock()
+
+	qResTemp := map[string]any{
+		"before_user_rank":                      lv,
+		"after_user_rank":                       lv,
+		"before_user_rank_exp":                  exp,
+		"after_user_rank_exp":                   exp,
+		"before_need_user_rank_exp":             lv * 500,
+		"after_need_user_rank_exp":              lv * 500,
+		"before_stamina":                        stam,
+		"after_stamina":                         stam,
+		"add_user_rank_exp":                     0,
+		"add_character_exp":                     0,
+		"character_exp_info_list":               []any{},
+		"first_drop_list":                       []any{},
+		"daily_drop_list":                       []any{},
+		"normal_drop_list":                      []any{},
+		"event_ticket_drop_list":                []any{},
+		"achievement_total_reward_list":         []any{},
+		"gold_quest_defeated_enemy_reward_list": []any{},
+		"exp_to_gold_list":                      []any{},
+		"first_normal_drop_list":                []any{},
+		"quest_group_clear_drop_list":           []any{},
+		"quest_group_normal_clear_drop_list":    []any{},
+		"stage_clear_drop_list":                 []any{},
+		"before_guild_level":                    1,
+		"before_guild_exp":                      0,
+		"after_guild_level":                     1,
+		"after_guild_exp":                       0,
+		"add_guild_exp":                         0,
+	}
+	userQuestObj := map[string]any{
+		"MasterQuestId":     qid,
+		"MasterQuestType":   qtype,
+		"TotalClearCount":   1,
+		"DailyClearCount":   1,
+		"DailySkipCount":    1,
+		"DailyItemUseCount": 0,
+	}
+	dailyRecObj := map[string]any{
+		"quest_group_set_id":          "",
+		"daily_reward_received_count": 0,
+	}
+	weeklyObj := map[string]any{
+		"MasterQuestGroupSetId": "",
+		"MasterQuestType":       qtype,
+		"WeeklySkipCount":       0,
+	}
+
+	switch p {
+	case "quest/skip_daily":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"quest_result_temp":             qResTemp,
+			"daily_reward_received_list":    []any{},
+			"user_quest_list":               []any{},
+			"achievement_list":              []any{},
+			"trial_list":                    []any{},
+			"user_data":                     ud,
+			"player_all_asset":              pa,
+			"mission_progress_list":         []any{},
+			"guild_internal_data":           gid,
+			"limited_mission_progress_list": []any{},
+			"WeeklySkipQuestList":           []any{},
+			"auto_sell_item_list":           []any{},
+		}})
+	case "quest/skip_tower_quest":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"quest_result_temp":             qResTemp,
+			"items":                         itemsObj,
+			"userData":                      ud,
+			"userQuestList":                 []any{},
+			"TowerQuestRecord":              towerRec,
+			"MissionProgressList":           []any{},
+			"limited_mission_progress_list": []any{},
+		}})
+	default:
+		// quest/skip and quest/skip_sub_quest_bulk
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"quest_result_temp":             qResTemp,
+			"daily_reward_received":         dailyRecObj,
+			"player_all_asset":              pa,
+			"userQuest":                     userQuestObj,
+			"AchievementList":               []any{},
+			"TrialList":                     []any{},
+			"MissionProgressList":           []any{},
+			"UserData":                      ud,
+			"userData":                      ud,
+			"items":                         itemsObj,
+			"userQuestList":                 []any{},
+			"TowerQuestRecord":              towerRec,
+			"guild_internal_data":           gid,
+			"limited_mission_progress_list": []any{},
+			"InvasionQuestSlot":             []any{},
+			"WeeklySkipQuest":               weeklyObj,
+			"WeeklySkipQuestList":           []any{},
+			"auto_sell_item_list":           []any{},
+		}})
+	}
 	gs.addLog(r.Method, r.URL.Path, 200)
 }
 
@@ -1110,64 +1204,38 @@ func (gs *GameState) handleStoryRead(w http.ResponseWriter, r *http.Request) {
 	gs.addLog(r.Method, "/v1/story/read", 200)
 }
 
-func (gs *GameState) handleCharacterMutation(w http.ResponseWriter, r *http.Request, p string) {
-	body := readJSONBody(r)
-	cid := strField(body, "master_character_id", "character_id", "characterId")
-	gs.mu.Lock()
-	res := gs.resultMapLocked()
-	if p == "character/favorite" && cid != "" {
-		res["FavoriteUserCharacter"] = map[string]any{
-			"master_character_id": cid,
-			"favorite_type":       intField(body, 1, "favorite_type", "type"),
-		}
-	} else if p == "character/engage" && cid != "" {
-		if arr, ok := res["engaged_character_id_list"].([]any); ok {
-			exists := false
-			for _, v := range arr {
-				if v == cid {
-					exists = true
-					break
-				}
-			}
-			if !exists {
-				res["engaged_character_id_list"] = append(arr, cid)
-			}
-		}
-	}
-	_ = gs.saveUserDataLocked()
-	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.Unlock()
-
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
-		"player_all_asset":              pa,
-		"FavoriteUserCharacter":         res["FavoriteUserCharacter"],
-		"engaged_character_id_list":     res["engaged_character_id_list"],
-		"MissionProgressList":           []any{},
-		"limited_mission_progress_list": []any{},
-	}})
-	gs.addLog(r.Method, "/v1/"+p, 200)
-}
-
 func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Request, p string) {
 	body := readJSONBody(r)
 	gs.mu.Lock()
 	res := gs.resultMapLocked()
 	ud, _ := res["UserData"].(map[string]any)
+	newName := ""
+	newMsg := ""
 	if ud != nil {
-		if p == "user/change_player_name" || p == "user/change_name" {
-			if n := strField(body, "name", "player_name", "playerName"); n != "" {
+		switch p {
+		case "user/change_player_name", "user/change_name":
+			if n := strField(body, "alterName", "name", "player_name", "playerName"); n != "" {
 				ud["name"] = n
 				res["offline_custom_player_name"] = true
 			}
-		} else if p == "user/change_player_message" {
-			if m := strField(body, "message", "profileMessage", "profile_message"); m != "" {
+			newName = strField(ud, "name")
+		case "user/change_player_message":
+			if v, exists := body["player_message"]; exists {
+				if s, ok := v.(string); ok {
+					ud["profileMessage"] = s
+				}
+			} else if m := strField(body, "message", "profileMessage", "profile_message"); m != "" {
 				ud["profileMessage"] = m
 			}
-		} else if p == "user/change_profile_character_frame" {
-			if f := strField(body, "frame_id", "profileFrameMasterId"); f != "" {
+			newMsg = strField(ud, "profileMessage")
+		case "user/change_profile_character_frame":
+			if ch := strField(body, "master_character_id", "profileCharacterMasterId", "character_id"); ch != "" {
+				ud["profileCharacterMasterId"] = ch
+			}
+			if f := strField(body, "master_item_id", "frame_id", "profileFrameMasterId"); f != "" {
 				ud["profileFrameMasterId"] = f
 			}
-		} else if p == "user/change_mypage_background" {
+		case "user/change_mypage_background":
 			// Exact ChangeMyPageBackgroundApi+TemporaryParameter contract: {background_id, still_id, story_id, bgm_id} arrays
 			bgMap, _ := res["UserMyPageBackgroundList"].(map[string]any)
 			if bgMap == nil {
@@ -1181,39 +1249,60 @@ func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Requ
 					bgMap[k] = []any{s}
 				}
 			}
-		} else if p == "user/recover_stamina" {
+		case "user/recover_stamina":
 			ud["stamina"] = 9999
 		}
 	}
 	_ = gs.saveUserDataLocked()
 	gs.mu.Unlock()
 
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
-		"UserData":                      ud,
-		"userData":                      ud,
-		"InvasionQuestSlot":             []any{},
-		"achievementList":               []any{},
-		"trialList":                     []any{},
-		"unlock_content_list":           []any{},
-		"MissionProgressList":           []any{},
-		"limited_mission_progress_list": []any{},
-		"fragmentReceiveCountIncrease":  map[string]any{"increased_count": 0},
-	}})
-	gs.addLog(r.Method, "/v1/"+p, 200)
-}
-
-func (gs *GameState) handleShop(w http.ResponseWriter, r *http.Request, p string) {
-	gs.mu.RLock()
-	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.RUnlock()
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
-		"normal_goods":                  []any{},
-		"shop_stone_product":            []any{},
-		"event_goods":                   []any{},
-		"player_all_asset":              pa,
-		"MissionProgressList":           []any{},
-		"limited_mission_progress_list": []any{},
-	}})
+	switch p {
+	case "user/change_player_name", "user/change_name":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"alterName": newName,
+			"userData":  ud,
+		}})
+	case "user/change_player_message":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"player_message": newMsg,
+			"userData":       ud,
+		}})
+	case "user/change_profile_character_frame":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"userData":                      ud,
+			"MissionProgressList":           []any{},
+			"limited_mission_progress_list": []any{},
+		}})
+	case "user/recover_stamina":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"userData":       ud,
+			"PayGemAmount":   0,
+			"NoPayGemAmount": 0,
+			"ItemMasterId":   strField(body, "RecoveryItemType"),
+			"ItemAmount":     0,
+		}})
+	default:
+		// user/update_user_data & user/change_mypage_background
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"quest": map[string]any{
+				"MasterQuestId":     "",
+				"MasterQuestType":   0,
+				"TotalClearCount":   0,
+				"DailyClearCount":   0,
+				"DailySkipCount":    0,
+				"DailyItemUseCount": 0,
+			},
+			"UserData":                      ud,
+			"userData":                      ud,
+			"InvasionQuestSlot":             []any{},
+			"achievementList":               []any{},
+			"trialList":                     []any{},
+			"unlock_content_list":           []any{},
+			"MissionProgressList":           []any{},
+			"limited_mission_progress_list": []any{},
+			"fragmentReceiveCountIncrease":  map[string]any{"increased_count": 0},
+		}})
+	}
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 

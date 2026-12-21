@@ -1002,117 +1002,235 @@ func int64SliceFromAny(v any) []int64 {
 	return out
 }
 
+func cloneShallowMap(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (gs *GameState) buildTemporaryItemLocked() map[string]any {
+	res := gs.resultMapLocked()
+	allItems := []any{}
+	eqList := []any{}
+	amList := []any{}
+	if il, ok := res["ItemList"].(map[string]any); ok && il != nil {
+		if v, ok := il["AllItemList"].([]any); ok && v != nil {
+			allItems = v
+		}
+		if v, ok := il["EquipmentList"].([]any); ok && v != nil {
+			eqList = v
+		}
+		if v, ok := il["amulet_list"].([]any); ok && v != nil {
+			amList = v
+		}
+	}
+	return map[string]any{
+		"AllItemList":   allItems,
+		"EquipmentList": eqList,
+		"amulet_list":   amList,
+	}
+}
+
+func (gs *GameState) buildTemporaryCharacterLocked() map[string]any {
+	res := gs.resultMapLocked()
+	mains := []any{}
+	supps := []any{}
+	voices := []any{}
+	stories := []any{}
+	if cl, ok := res["CharacterList"].(map[string]any); ok && cl != nil {
+		if v, ok := cl["mainCharacterList"].([]any); ok && v != nil {
+			mains = v
+		}
+		if v, ok := cl["supportCharacterList"].([]any); ok && v != nil {
+			supps = v
+		}
+		if v, ok := cl["characterProfileVoiceHistoryList"].([]any); ok && v != nil {
+			voices = v
+		}
+		if v, ok := cl["characterTextStoryHistoryList"].([]any); ok && v != nil {
+			stories = v
+		}
+	}
+	return map[string]any{
+		"mainCharacterList":                mains,
+		"supportCharacterList":             supps,
+		"characterProfileVoiceHistoryList": voices,
+		"characterTextStoryHistoryList":    stories,
+	}
+}
+
+func (gs *GameState) findMainCharLocked(cid string) map[string]any {
+	if cid == "" {
+		return nil
+	}
+	res := gs.resultMapLocked()
+	if cl, ok := res["CharacterList"].(map[string]any); ok {
+		if arr, ok := cl["mainCharacterList"].([]any); ok {
+			for _, it := range arr {
+				if m, ok := it.(map[string]any); ok && m["master_character_id"] == cid {
+					return m
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (gs *GameState) findSupportCharLocked(cid string) map[string]any {
+	if cid == "" {
+		return nil
+	}
+	res := gs.resultMapLocked()
+	if cl, ok := res["CharacterList"].(map[string]any); ok {
+		if arr, ok := cl["supportCharacterList"].([]any); ok {
+			for _, it := range arr {
+				if m, ok := it.(map[string]any); ok && m["master_character_id"] == cid {
+					return m
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Request, p string) {
 	body := readJSONBody(r)
-	cid := strField(body, "characterId", "master_character_id", "character_id", "MasterCharacterId")
+	cid := strField(body, "characterId", "character_id", "master_character_id", "MasterCharacterId", "master_main_character_id", "masterCharacterId")
 	uid := intField(body, 0, "userCharacterId", "user_character_id", "id")
 
 	gs.mu.Lock()
 	res := gs.resultMapLocked()
-	extraRes := map[string]any{}
-
-	setModifiedChar := func(ch map[string]any, isSupp bool) {
-		if ch == nil {
-			return
-		}
-		if isSupp {
-			extraRes["support_character"] = ch
-		} else {
-			extraRes["main_character"] = ch
-		}
-	}
 
 	switch p {
 	case "character/favorite":
-		if cid != "" {
-			res["FavoriteUserCharacter"] = map[string]any{
-				"master_character_id": cid,
-				"favorite_type":       intField(body, 1, "favorite_type", "type"),
+		// Exact UpdateCharacterFavoriteApi contract:
+		// Req:  {"favoriteCharacterIds": string[]}
+		// Resp: {"result": string[], "MissionProgressList": []}
+		var favOut []string
+		if raw, exists := body["favoriteCharacterIds"]; exists {
+			favOut = strSliceFromAny(raw)
+			if favOut == nil {
+				favOut = []string{}
+			}
+			favAny := make([]any, len(favOut))
+			for i, s := range favOut {
+				favAny[i] = s
+			}
+			res["FavoriteUserCharacter"] = favAny
+		} else {
+			favOut = strSliceFromAny(res["FavoriteUserCharacter"])
+			if favOut == nil {
+				favOut = []string{}
 			}
 		}
-	case "character/engage":
-		if cid != "" {
-			arr, _ := res["engaged_character_id_list"].([]any)
-			found := false
-			for _, v := range arr {
-				if v == cid {
-					found = true
-					break
-				}
-			}
-			if !found {
-				res["engaged_character_id_list"] = append(arr, cid)
-			}
+		_ = gs.saveUserDataLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{
+			"result":              favOut,
+			"MissionProgressList": []any{},
+		})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "character/link", "character/link_support":
+		// Exact LinkCharacterApi contract:
+		// Req:  {"mainCharacterMasterId": string|null, "supportCharacterMasterId": string}
+		// Resp: {"result": {linkedMainCharacter, forcedMainCharacter, linkedSupportCharacter, forcedSupportCharacter, link_change_list, MissionProgressList, limited_mission_progress_list}}
+		// PostRequest calls NullCheck on all 4 character objects and checks .master_character_id != null before importing,
+		// so unused slots MUST be {} (not null, and NOT {"master_character_id": ""}).
+		suppCID := strField(body, "supportCharacterMasterId", "support_character_id", "supportCharacterId", "master_character_id")
+		mainCID := strField(body, "mainCharacterMasterId", "main_character_id", "mainCharacterId", "linked_character_id")
+
+		var linkedMain any = map[string]any{}
+		var forcedMain any = map[string]any{}
+		var linkedSupp any = map[string]any{}
+		var forcedSupp any = map[string]any{}
+		linkChanges := []any{}
+
+		suppCh := gs.findSupportCharLocked(suppCID)
+		oldMainOfSupp := ""
+		if suppCh != nil {
+			oldMainOfSupp = strField(suppCh, "LinkedCharacterId")
 		}
-	case "character/enhance", "character/enhance_bulk":
-		applyEnh := func(targetCID string, targetUID int, items []any) {
-			if ch, isSupp := gs.findCharLocked(targetCID, targetUID); ch != nil {
-				addLv := 5
-				if len(items) > 0 {
-					total := 0
-					for _, it := range items {
-						if im, ok := it.(map[string]any); ok {
-							total += toInt(im["amount"], toInt(im["useCount"], 1))
-						}
-					}
-					if total > 0 {
-						addLv = total
-					}
-				}
-				lv := toInt(ch["level"], 1) + addLv
-				if lv > 120 {
-					lv = 120
-				}
-				ch["level"] = lv
-				ch["exp"] = lv * lv * 650
-				gs.recalcCharStatusLocked(ch, isSupp)
-				setModifiedChar(ch, isSupp)
+
+		if mainCID == "" {
+			// Unlink support from its previous main character
+			if suppCh != nil {
+				suppCh["LinkedCharacterId"] = ""
+				suppCh["LinkedCharacterType"] = 0
+				linkedSupp = suppCh
 			}
-		}
-		if bulk, ok := body["bulkInfoList"].([]any); ok && len(bulk) > 0 {
-			for _, bi := range bulk {
-				if bm, ok := bi.(map[string]any); ok {
-					items, _ := bm["itemList"].([]any)
-					applyEnh(strField(bm, "characterId", "master_character_id"), intField(bm, 0, "userCharacterId"), items)
+			if oldMainOfSupp != "" {
+				if oldMC := gs.findMainCharLocked(oldMainOfSupp); oldMC != nil {
+					linkedMain = oldMC
 				}
+				linkChanges = append(linkChanges, map[string]any{
+					"main_character_id":    oldMainOfSupp,
+					"support_character_id": "",
+				})
 			}
 		} else {
-			items, _ := body["itemList"].([]any)
-			applyEnh(cid, uid, items)
-		}
-	case "character/break_limit", "character/break_limit_bulk":
-		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
-			bl := toInt(ch["break_limit"], 1) + 1
-			if bl > 6 {
-				bl = 6
+			// Check if target main currently has a different support linked -> displace it into forcedSupportCharacter
+			if cl, ok := res["CharacterList"].(map[string]any); ok {
+				if arr, ok := cl["supportCharacterList"].([]any); ok {
+					for _, it := range arr {
+						if sm, ok := it.(map[string]any); ok {
+							if strField(sm, "LinkedCharacterId") == mainCID && strField(sm, "master_character_id") != suppCID {
+								sm["LinkedCharacterId"] = ""
+								sm["LinkedCharacterType"] = 0
+								forcedSupp = sm
+							}
+						}
+					}
+				}
 			}
-			ch["break_limit"] = bl
-			gs.recalcCharStatusLocked(ch, isSupp)
-			setModifiedChar(ch, isSupp)
-		}
-	case "character/class_up":
-		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
-			clv := toInt(ch["class_level"], 0) + 1
-			if clv > 4 {
-				clv = 4
+			// Check if target support was previously linked to another main -> clear that main's link & report forcedMainCharacter
+			if oldMainOfSupp != "" && oldMainOfSupp != mainCID {
+				if oldMC := gs.findMainCharLocked(oldMainOfSupp); oldMC != nil {
+					forcedMain = oldMC
+				}
+				linkChanges = append(linkChanges, map[string]any{
+					"main_character_id":    oldMainOfSupp,
+					"support_character_id": "",
+				})
 			}
-			ch["class_level"] = clv
-			gs.recalcCharStatusLocked(ch, isSupp)
-			setModifiedChar(ch, isSupp)
-		}
-	case "character/favorability":
-		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
-			flv := toInt(ch["favorability_level"], 1) + 1
-			if flv > 20 {
-				flv = 20
+			if suppCh != nil {
+				suppCh["LinkedCharacterId"] = mainCID
+				suppCh["LinkedCharacterType"] = 1
+				linkedSupp = suppCh
 			}
-			ch["favorability_level"] = flv
-			ch["favorability_exp"] = flv * 4500
-			gs.recalcCharStatusLocked(ch, isSupp)
-			gs.unlockStoriesForCharLocked(strField(ch, "master_character_id"))
-			setModifiedChar(ch, isSupp)
+			if mc := gs.findMainCharLocked(mainCID); mc != nil {
+				linkedMain = mc
+			}
+			linkChanges = append(linkChanges, map[string]any{
+				"main_character_id":    mainCID,
+				"support_character_id": suppCID,
+			})
 		}
-	case "character/equip_equipment":
+
+		_ = gs.saveUserDataLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"linkedMainCharacter":           linkedMain,
+			"forcedMainCharacter":           forcedMain,
+			"linkedSupportCharacter":        linkedSupp,
+			"forcedSupportCharacter":        forcedSupp,
+			"link_change_list":              linkChanges,
+			"MissionProgressList":           []any{},
+			"limited_mission_progress_list": []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "character/equip", "character/equip_equipment":
+		// Exact EquipCharacterApi contract:
+		// Req:  {"characterId": string, "attachingEquipmentIdList": int64[], "detachingEquipmentIdList": int64[]}
+		// Resp: {"result": {invalidated_character_list, attachingEquipmentList, detachingEquipmentList, change_equipment_data_list, MissionProgressList, limited_mission_progress_list}}
 		attachIDs := int64SliceFromAny(body["attachingEquipmentIdList"])
 		detachIDs := int64SliceFromAny(body["detachingEquipmentIdList"])
 		if single := toInt64(body["equipment_user_asset_id"], toInt64(body["equipmentUserAssetId"], toInt64(body["targetEquipmentUserId"], 0))); single > 0 {
@@ -1122,10 +1240,6 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 				attachIDs = append(attachIDs, single)
 			}
 		}
-		cat := intField(body, 1, "owner_character_category", "characterCategory", "type")
-		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil && isSupp {
-			cat = 2
-		}
 		attachSet := map[int64]bool{}
 		for _, id := range attachIDs {
 			attachSet[id] = true
@@ -1134,9 +1248,19 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		for _, id := range detachIDs {
 			detachSet[id] = true
 		}
+
+		affectedOrder := []string{}
+		affectedSeen := map[string]bool{}
+		addAffected := func(owner string) {
+			if owner != "" && !affectedSeen[owner] {
+				affectedSeen[owner] = true
+				affectedOrder = append(affectedOrder, owner)
+			}
+		}
+		addAffected(cid)
+
 		attachedList := []any{}
 		detachedList := []any{}
-		changeList := []any{}
 		if il, ok := res["ItemList"].(map[string]any); ok {
 			if arr, ok := il["EquipmentList"].([]any); ok {
 				for _, it := range arr {
@@ -1145,25 +1269,76 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 						continue
 					}
 					eid := toInt64(em["Id"], -1)
+					oldOwner := strField(em, "OwnerCharacterId")
 					if detachSet[eid] {
+						addAffected(oldOwner)
 						em["OwnerCharacterId"] = nil
 						em["OwnerCharacterCategory"] = 0
 						detachedList = append(detachedList, em)
-						changeList = append(changeList, em)
 					} else if attachSet[eid] {
+						if oldOwner != "" && oldOwner != cid {
+							addAffected(oldOwner)
+						}
 						em["OwnerCharacterId"] = cid
-						em["OwnerCharacterCategory"] = cat
+						em["OwnerCharacterCategory"] = 1
 						attachedList = append(attachedList, em)
-						changeList = append(changeList, em)
 					}
 				}
 			}
 		}
-		extraRes["attachingEquipmentList"] = attachedList
-		extraRes["detachingEquipmentList"] = detachedList
-		extraRes["change_equipment_data_list"] = changeList
-		extraRes["invalidated_character_list"] = []any{}
+
+		// Rebuild TemporaryEquipChangeData[] = [{main_character_id, equipment_id_list}] for all affected mains
+		ownerEquips := map[string][]int64{}
+		if il, ok := res["ItemList"].(map[string]any); ok {
+			if arr, ok := il["EquipmentList"].([]any); ok {
+				for _, it := range arr {
+					if em, ok := it.(map[string]any); ok {
+						if owner := strField(em, "OwnerCharacterId"); owner != "" && affectedSeen[owner] {
+							if eid := toInt64(em["Id"], 0); eid > 0 {
+								ownerEquips[owner] = append(ownerEquips[owner], eid)
+							}
+						}
+					}
+				}
+			}
+		}
+		changeList := make([]any, 0, len(affectedOrder))
+		invalidated := make([]any, 0, len(affectedOrder))
+		for _, owner := range affectedOrder {
+			eqIDs := ownerEquips[owner]
+			if eqIDs == nil {
+				eqIDs = []int64{}
+			}
+			changeList = append(changeList, map[string]any{
+				"main_character_id": owner,
+				"equipment_id_list": eqIDs,
+			})
+			if mc := gs.findMainCharLocked(owner); mc != nil {
+				gs.recalcCharStatusLocked(mc, false)
+				invalidated = append(invalidated, mc)
+			}
+		}
+
+		_ = gs.saveUserDataLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"invalidated_character_list":    invalidated,
+			"attachingEquipmentList":        attachedList,
+			"detachingEquipmentList":        detachedList,
+			"change_equipment_data_list":    changeList,
+			"MissionProgressList":           []any{},
+			"limited_mission_progress_list": []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
 	case "character/equip_amulet":
+		// Exact EquipAmuletApi contract:
+		// Req:  {"character_id": string, "attaching_amulet_id_list": int64[], "detaching_amulet_id_list": int64[]}
+		// CRITICAL PostRequest semantics (EquipAmuletApi.cs:128-129):
+		//   Client reads amulet.owner_character_id from detaching_amulet_list to call RemoveUserSupportCharacterAmuletIndex(owner_id, id),
+		//   and ONLY AFTER THAT sets amulet.owner_character_id = null itself!
+		//   Therefore detaching_amulet_list snapshots MUST retain their PRE-DETACH owner_character_id while saved state is cleared to nil.
 		attachIDs := int64SliceFromAny(body["attaching_amulet_id_list"])
 		detachIDs := int64SliceFromAny(body["detaching_amulet_id_list"])
 		if single := toInt64(body["amulet_user_asset_id"], toInt64(body["amuletUserAssetId"], toInt64(body["targetAmuletUserId"], 0))); single > 0 {
@@ -1173,10 +1348,6 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 				attachIDs = append(attachIDs, single)
 			}
 		}
-		cat := intField(body, 1, "owner_character_category", "characterCategory", "type")
-		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil && isSupp {
-			cat = 2
-		}
 		attachSet := map[int64]bool{}
 		for _, id := range attachIDs {
 			attachSet[id] = true
@@ -1185,6 +1356,17 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		for _, id := range detachIDs {
 			detachSet[id] = true
 		}
+
+		affectedSuppOrder := []string{}
+		affectedSuppSeen := map[string]bool{}
+		addAffectedSupp := func(owner string) {
+			if owner != "" && !affectedSuppSeen[owner] {
+				affectedSuppSeen[owner] = true
+				affectedSuppOrder = append(affectedSuppOrder, owner)
+			}
+		}
+		addAffectedSupp(cid)
+
 		attachedList := []any{}
 		detachedList := []any{}
 		if il, ok := res["ItemList"].(map[string]any); ok {
@@ -1195,50 +1377,378 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 						continue
 					}
 					aid := toInt64(am["id"], -1)
+					oldOwner := strField(am, "owner_character_id")
 					if detachSet[aid] {
+						if oldOwner != "" {
+							addAffectedSupp(oldOwner)
+							// Snapshot BEFORE clearing owner_character_id!
+							detachedList = append(detachedList, cloneShallowMap(am))
+						}
 						am["owner_character_id"] = nil
 						am["owner_character_category"] = 0
-						detachedList = append(detachedList, am)
 					} else if attachSet[aid] {
+						if oldOwner != "" && oldOwner != cid {
+							addAffectedSupp(oldOwner)
+							// Stealing from another support: emit pre-detach snapshot so client removes old support's index
+							detachedList = append(detachedList, cloneShallowMap(am))
+						}
 						am["owner_character_id"] = cid
-						am["owner_character_category"] = cat
-						attachedList = append(attachedList, am)
+						am["owner_character_category"] = 2
+						attachedList = append(attachedList, cloneShallowMap(am))
 					}
 				}
 			}
 		}
-		extraRes["attaching_amulet_list"] = attachedList
-		extraRes["detaching_amulet_list"] = detachedList
-		extraRes["invalidated_character_list"] = []any{}
-		extraRes["invalidated_linked_character_list"] = []any{}
-	case "character/link_support":
-		suppCID := strField(body, "supportCharacterMasterId", "support_character_id", "supportCharacterId", "master_character_id")
-		mainCID := strField(body, "mainCharacterMasterId", "main_character_id", "mainCharacterId", "linked_character_id")
-		var linkedMain, linkedSupp any
-		if ch, _ := gs.findCharLocked(suppCID, 0); ch != nil {
-			ch["LinkedCharacterId"] = mainCID
-			if mainCID != "" {
-				ch["LinkedCharacterType"] = 1
-			} else {
-				ch["LinkedCharacterType"] = 0
+
+		invalidatedSupp := make([]any, 0, len(affectedSuppOrder))
+		invalidatedMain := []any{}
+		seenMain := map[string]bool{}
+		for _, scid := range affectedSuppOrder {
+			if sc := gs.findSupportCharLocked(scid); sc != nil {
+				gs.recalcCharStatusLocked(sc, true)
+				invalidatedSupp = append(invalidatedSupp, sc)
+				if linkedMainID := strField(sc, "LinkedCharacterId"); linkedMainID != "" && !seenMain[linkedMainID] {
+					seenMain[linkedMainID] = true
+					if mc := gs.findMainCharLocked(linkedMainID); mc != nil {
+						gs.recalcCharStatusLocked(mc, false)
+						invalidatedMain = append(invalidatedMain, mc)
+					}
+				}
 			}
-			linkedSupp = ch
 		}
-		if mc, _ := gs.findCharLocked(mainCID, 0); mc != nil {
-			linkedMain = mc
+
+		_ = gs.saveUserDataLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"attaching_amulet_list":             attachedList,
+			"detaching_amulet_list":             detachedList,
+			"invalidated_character_list":        invalidatedSupp,
+			"invalidated_linked_character_list": invalidatedMain,
+			"mission_progress_list":             []any{},
+			"limited_mission_progress_list":     []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "class_up/level_up", "class_up/level_down", "character/class_up":
+		// Exact LevelUp / LevelDown contract (inherits BreakLimitCharacterApi.PostRequest):
+		// Req:  {"master_character_id": string}
+		// Resp: {"result": {main_character, support_character, player_all_asset, MissionProgressList, limited_mission_progress_list}}
+		delta := 1
+		if p == "class_up/level_down" {
+			delta = -1
 		}
-		extraRes["linkedMainCharacter"] = linkedMain
-		extraRes["forcedMainCharacter"] = nil
-		extraRes["linkedSupportCharacter"] = linkedSupp
-		extraRes["forcedSupportCharacter"] = nil
-		extraRes["link_change_list"] = []any{}
+		var mainOut any = map[string]any{}
+		var suppOut any = map[string]any{}
+		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
+			clv := toInt(ch["class_level"], 0) + delta
+			if clv < 0 {
+				clv = 0
+			}
+			if clv > 4 {
+				clv = 4
+			}
+			ch["class_level"] = clv
+			gs.recalcCharStatusLocked(ch, isSupp)
+			if isSupp {
+				suppOut = ch
+			} else {
+				mainOut = ch
+			}
+		}
+		_ = gs.saveUserDataLocked()
+		pa := gs.buildPlayerAllAssetLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"main_character":                mainOut,
+			"support_character":             suppOut,
+			"player_all_asset":              pa,
+			"MissionProgressList":           []any{},
+			"limited_mission_progress_list": []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "character/engage":
+		// Exact EngageApi contract:
+		// Req:  {"master_main_character_id": string}
+		// Resp: {"result": {main_character, engaged_character_id_list, player_all_asset, mission_progress_list, limited_mission_progress_list, SkillIdList, preset_list}}
+		var mainOut any = map[string]any{}
+		if cid != "" {
+			arr, _ := res["engaged_character_id_list"].([]any)
+			found := false
+			for _, v := range arr {
+				if v == cid {
+					found = true
+					break
+				}
+			}
+			if !found {
+				arr = append(arr, cid)
+				res["engaged_character_id_list"] = arr
+			}
+			if mc := gs.findMainCharLocked(cid); mc != nil {
+				gs.recalcCharStatusLocked(mc, false)
+				mainOut = mc
+			}
+		}
+		_ = gs.saveUserDataLocked()
+		pa := gs.buildPlayerAllAssetLocked()
+		engList, _ := res["engaged_character_id_list"].([]any)
+		if engList == nil {
+			engList = []any{}
+		}
+		presets := sanitizePresetList(res["preset_list"])
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"main_character":                mainOut,
+			"engaged_character_id_list":     engList,
+			"player_all_asset":              pa,
+			"mission_progress_list":         []any{},
+			"limited_mission_progress_list": []any{},
+			"SkillIdList":                   []int{},
+			"preset_list":                   presets,
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "character/enhance", "character/favorability":
+		// Exact EnhanceCharacterApi contract:
+		// Req:  {"characterId": string, "type": int32, "itemList": [{itemId, requestCount}], "tutorialProgressType": int32}
+		// Resp: {"result": {main_character, support_character, player_all_asset, MissionProgressList, guild_internal_data, limited_mission_progress_list}}
+		enhType := intField(body, 0, "type")
+		items, _ := body["itemList"].([]any)
+		isFav := (p == "character/favorability") || (enhType == 1)
+		totalCnt := 0
+		for _, it := range items {
+			if im, ok := it.(map[string]any); ok {
+				iid := strField(im, "itemId", "item_id", "master_item_id")
+				cnt := toInt(im["requestCount"], toInt(im["amount"], toInt(im["useCount"], 1)))
+				if cnt > 0 {
+					totalCnt += cnt
+				}
+				if strings.Contains(iid, "Favorability") || strings.Contains(iid, "Present") {
+					isFav = true
+				} else if strings.Contains(iid, "Exp") {
+					isFav = false
+				}
+			}
+		}
+		var mainOut any = map[string]any{}
+		var suppOut any = map[string]any{}
+		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
+			addAmt := totalCnt
+			if addAmt <= 0 {
+				addAmt = 5
+			}
+			if isFav {
+				flv := toInt(ch["favorability_level"], 1) + addAmt
+				if flv > 20 {
+					flv = 20
+				}
+				ch["favorability_level"] = flv
+				ch["favorability_exp"] = flv * 4500
+				gs.unlockStoriesForCharLocked(strField(ch, "master_character_id"))
+			} else {
+				lv := toInt(ch["level"], 1) + addAmt
+				if lv > 120 {
+					lv = 120
+				}
+				ch["level"] = lv
+				ch["exp"] = lv * lv * 650
+			}
+			gs.recalcCharStatusLocked(ch, isSupp)
+			if isSupp {
+				suppOut = ch
+			} else {
+				mainOut = ch
+			}
+		}
+		_ = gs.saveUserDataLocked()
+		pa := gs.buildPlayerAllAssetLocked()
+		gid := gs.buildGuildInternalDataLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"main_character":                mainOut,
+			"support_character":             suppOut,
+			"player_all_asset":              pa,
+			"MissionProgressList":           []any{},
+			"guild_internal_data":           gid,
+			"limited_mission_progress_list": []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "character/enhance_bulk":
+		// Exact EnhanceCharacterBulkApi contract:
+		// Req:  {"type": int32, "bulkInfoList": [{characterId, itemList}]}
+		// Resp: {"result": {main_character_list, support_character_list, player_all_asset, MissionProgressList, guild_internal_data, limited_mission_progress_list}}
+		enhType := intField(body, 0, "type")
+		mainList := []any{}
+		suppList := []any{}
+		applyOne := func(targetCID string, targetUID int, items []any) {
+			ch, isSupp := gs.findCharLocked(targetCID, targetUID)
+			if ch == nil {
+				return
+			}
+			isFav := enhType == 1
+			total := 0
+			for _, it := range items {
+				if im, ok := it.(map[string]any); ok {
+					iid := strField(im, "itemId", "item_id", "master_item_id")
+					cnt := toInt(im["requestCount"], toInt(im["amount"], toInt(im["useCount"], 1)))
+					if cnt > 0 {
+						total += cnt
+					}
+					if strings.Contains(iid, "Favorability") || strings.Contains(iid, "Present") {
+						isFav = true
+					} else if strings.Contains(iid, "Exp") {
+						isFav = false
+					}
+				}
+			}
+			if total <= 0 {
+				total = 5
+			}
+			if isFav {
+				flv := toInt(ch["favorability_level"], 1) + total
+				if flv > 20 {
+					flv = 20
+				}
+				ch["favorability_level"] = flv
+				ch["favorability_exp"] = flv * 4500
+				gs.unlockStoriesForCharLocked(strField(ch, "master_character_id"))
+			} else {
+				lv := toInt(ch["level"], 1) + total
+				if lv > 120 {
+					lv = 120
+				}
+				ch["level"] = lv
+				ch["exp"] = lv * lv * 650
+			}
+			gs.recalcCharStatusLocked(ch, isSupp)
+			if isSupp {
+				suppList = append(suppList, ch)
+			} else {
+				mainList = append(mainList, ch)
+			}
+		}
+		if bulk, ok := body["bulkInfoList"].([]any); ok && len(bulk) > 0 {
+			for _, bi := range bulk {
+				if bm, ok := bi.(map[string]any); ok {
+					items, _ := bm["itemList"].([]any)
+					applyOne(strField(bm, "characterId", "master_character_id"), intField(bm, 0, "userCharacterId"), items)
+				}
+			}
+		} else if cid != "" || uid > 0 {
+			items, _ := body["itemList"].([]any)
+			applyOne(cid, uid, items)
+		}
+		_ = gs.saveUserDataLocked()
+		pa := gs.buildPlayerAllAssetLocked()
+		gid := gs.buildGuildInternalDataLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"main_character_list":           mainList,
+			"support_character_list":        suppList,
+			"player_all_asset":              pa,
+			"MissionProgressList":           []any{},
+			"guild_internal_data":           gid,
+			"limited_mission_progress_list": []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "character/break_limit":
+		// Exact BreakLimitCharacterApi contract:
+		// Req:  {"characterId", "isMainCharacter", "fragmentId", "requestCount"}
+		// Resp: {"result": {main_character, support_character, player_all_asset, MissionProgressList, limited_mission_progress_list}}
+		var mainOut any = map[string]any{}
+		var suppOut any = map[string]any{}
+		step := intField(body, 1, "requestCount", "count")
+		if step < 1 {
+			step = 1
+		}
+		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
+			bl := toInt(ch["break_limit"], 1) + step
+			if bl > 6 {
+				bl = 6
+			}
+			ch["break_limit"] = bl
+			gs.recalcCharStatusLocked(ch, isSupp)
+			if isSupp {
+				suppOut = ch
+			} else {
+				mainOut = ch
+			}
+		}
+		_ = gs.saveUserDataLocked()
+		pa := gs.buildPlayerAllAssetLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"main_character":                mainOut,
+			"support_character":             suppOut,
+			"player_all_asset":              pa,
+			"MissionProgressList":           []any{},
+			"limited_mission_progress_list": []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "character/break_limit_bulk":
+		// Exact BreakLimitCharacterBulkApi contract:
+		// Req:  {"bulkInfoList": [...]}
+		// Resp: {"result": {main_characters, support_characters, player_all_asset, MissionProgressList, limited_mission_progress_list}}
+		mainChars := []any{}
+		suppChars := []any{}
+		applyBL := func(targetCID string, targetUID int, step int) {
+			if step < 1 {
+				step = 1
+			}
+			if ch, isSupp := gs.findCharLocked(targetCID, targetUID); ch != nil {
+				bl := toInt(ch["break_limit"], 1) + step
+				if bl > 6 {
+					bl = 6
+				}
+				ch["break_limit"] = bl
+				gs.recalcCharStatusLocked(ch, isSupp)
+				if isSupp {
+					suppChars = append(suppChars, ch)
+				} else {
+					mainChars = append(mainChars, ch)
+				}
+			}
+		}
+		if bulk, ok := body["bulkInfoList"].([]any); ok && len(bulk) > 0 {
+			for _, bi := range bulk {
+				if bm, ok := bi.(map[string]any); ok {
+					applyBL(strField(bm, "characterId", "master_character_id"), intField(bm, 0, "userCharacterId"), intField(bm, 1, "requestCount", "count"))
+				}
+			}
+		} else if cid != "" || uid > 0 {
+			applyBL(cid, uid, intField(body, 1, "requestCount", "count"))
+		}
+		_ = gs.saveUserDataLocked()
+		pa := gs.buildPlayerAllAssetLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"main_characters":               mainChars,
+			"support_characters":            suppChars,
+			"player_all_asset":              pa,
+			"MissionProgressList":           []any{},
+			"limited_mission_progress_list": []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
 	case "character/change_skill":
-		// Exact IL2CPP SetSkillAPI contract: Param {characterId, skillIdList} -> Result {SkillIdList, main_character}
+		// Exact SetSkillAPI contract: Param {characterId, skillIdList} -> Result {SkillIdList, main_character}
 		skRaw := body["skillIdList"]
 		if skRaw == nil {
 			skRaw = body["skill_id_list"]
 		}
 		newSkills := []string{}
+		var mainOut any = map[string]any{}
 		if cid != "" {
 			if skList, ok := skRaw.([]any); ok {
 				arr, _ := res["SetSkillList"].([]any)
@@ -1261,244 +1771,175 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 				}
 				res["SetSkillList"] = kept
 			}
-			if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
-				setModifiedChar(ch, isSupp)
+			if mc := gs.findMainCharLocked(cid); mc != nil {
+				mainOut = mc
 			}
 		}
-		extraRes["SkillIdList"] = newSkills
-	}
-	_ = gs.saveUserDataLocked()
-	pa := gs.buildPlayerAllAssetLocked()
-	fav := res["FavoriteUserCharacter"]
-	eng := res["engaged_character_id_list"]
-	stories := res["UserCharacterStoryList"]
-	gs.mu.Unlock()
+		_ = gs.saveUserDataLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"SkillIdList":    newSkills,
+			"main_character": mainOut,
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
 
-	outRes := map[string]any{
-		"player_all_asset":              pa,
-		"FavoriteUserCharacter":         fav,
-		"engaged_character_id_list":     eng,
-		"UserCharacterStoryList":        stories,
-		"MissionProgressList":           []any{},
-		"limited_mission_progress_list": []any{},
+	case "character/exchange_class_fragment":
+		// Exact ExchangeClassFragmentApi contract:
+		// Req:  {"master_item_id": string, "exchange_count": int32}
+		// Resp: {"result": {items, item_format_list, present_item_format_list, player_all_asset}}
+		itemID := strField(body, "master_item_id", "item_id")
+		cnt := intField(body, 1, "exchange_count", "count")
+		if cnt < 1 {
+			cnt = 1
+		}
+		fmtList := []any{}
+		if itemID != "" {
+			gs.addOrIncrementItemLocked(itemID, cnt)
+			fmtList = append(fmtList, map[string]any{
+				"sheet_type": 1,
+				"master_id":  itemID,
+				"amount":     cnt,
+				"activate":   "",
+			})
+		}
+		_ = gs.saveUserDataLocked()
+		itemsObj := gs.buildTemporaryItemLocked()
+		pa := gs.buildPlayerAllAssetLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"items":                    itemsObj,
+			"item_format_list":         fmtList,
+			"present_item_format_list": []any{},
+			"player_all_asset":         pa,
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "character/receive_fragment":
+		// Exact ReceiveFragmentAPI contract:
+		// Req:  {"masterCharacterId": string, "count": int32, "isMain": bool, "masterItemId": string}
+		// Resp: {"result": {items, item_format_list, TodayReceivedFragmentList, MissionProgressList, LimitedMissionProgressList}}
+		charID := strField(body, "masterCharacterId", "master_character_id", "characterId")
+		itemID := strField(body, "masterItemId", "master_item_id")
+		cnt := intField(body, 1, "count")
+		if cnt < 1 {
+			cnt = 1
+		}
+		fmtList := []any{}
+		if itemID != "" {
+			gs.addOrIncrementItemLocked(itemID, cnt)
+			fmtList = append(fmtList, map[string]any{
+				"sheet_type": 1,
+				"master_id":  itemID,
+				"amount":     cnt,
+				"activate":   "",
+			})
+		}
+		todayArr, _ := res["TodayReceivedFragmentList"].([]any)
+		if charID != "" {
+			updated := false
+			for _, it := range todayArr {
+				if tm, ok := it.(map[string]any); ok && tm["MasterCharacterId"] == charID {
+					tm["TotalReceiveCount"] = toInt(tm["TotalReceiveCount"], 0) + cnt
+					tm["DailyReceiveCount"] = toInt(tm["DailyReceiveCount"], 0) + cnt
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				todayArr = append(todayArr, map[string]any{
+					"MasterCharacterId": charID,
+					"TotalReceiveCount": cnt,
+					"DailyReceiveCount": cnt,
+					"DailyItemUseCount": 0,
+				})
+				res["TodayReceivedFragmentList"] = todayArr
+			}
+		}
+		if todayArr == nil {
+			todayArr = []any{}
+		}
+		_ = gs.saveUserDataLocked()
+		itemsObj := gs.buildTemporaryItemLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"items":                      itemsObj,
+			"item_format_list":           fmtList,
+			"TodayReceivedFragmentList":  todayArr,
+			"MissionProgressList":        []any{},
+			"LimitedMissionProgressList": []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case "character/update_profile":
+		// Exact UpdateCharacterProfileApi contract:
+		// Req:  {"confirmCategory": int32, "confirmedValueList": [{characterType, characterId, valueId}]}
+		// Resp: {"result": {newProfileVoiceList, newTextStoryList}}
+		cat := intField(body, 0, "confirmCategory")
+		newVoices := []any{}
+		newStories := []any{}
+		if cl, ok := res["CharacterList"].(map[string]any); ok {
+			if vals, ok := body["confirmedValueList"].([]any); ok {
+				for _, v := range vals {
+					if vm, ok := v.(map[string]any); ok {
+						entry := map[string]any{
+							"CharacterCategory": intField(vm, 1, "characterType", "CharacterCategory"),
+							"CharacterId":       strField(vm, "characterId", "CharacterId"),
+							"ReferenceId":       intField(vm, 0, "valueId", "ReferenceId"),
+						}
+						if cat == 1 {
+							newVoices = append(newVoices, entry)
+							cur, _ := cl["characterProfileVoiceHistoryList"].([]any)
+							cl["characterProfileVoiceHistoryList"] = append(cur, entry)
+						} else {
+							newStories = append(newStories, entry)
+							cur, _ := cl["characterTextStoryHistoryList"].([]any)
+							cl["characterTextStoryHistoryList"] = append(cur, entry)
+						}
+					}
+				}
+			}
+		}
+		_ = gs.saveUserDataLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"newProfileVoiceList": newVoices,
+			"newTextStoryList":    newStories,
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	default:
+		_ = gs.saveUserDataLocked()
+		pa := gs.buildPlayerAllAssetLocked()
+		gs.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"player_all_asset":              pa,
+			"MissionProgressList":           []any{},
+			"limited_mission_progress_list": []any{},
+		}})
+		gs.addLog(r.Method, "/v1/"+p, 200)
 	}
-	for k, v := range extraRes {
-		outRes[k] = v
-	}
-	writeJSON(w, 200, map[string]any{"result": outRes})
-	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
 func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Request, p string) {
+	if strings.HasPrefix(p, "baggage/") {
+		gs.handleBaggageV2(w, r, p)
+		return
+	}
+	if strings.HasPrefix(p, "training_board/") || strings.HasPrefix(p, "memory_book/") ||
+		strings.HasPrefix(p, "master_rank/") || strings.HasPrefix(p, "legend_mastery/") {
+		gs.handleGrowthV2(w, r, p)
+		return
+	}
 	body := readJSONBody(r)
 	gs.mu.Lock()
 	res := gs.resultMapLocked()
 	var presetResp []any
 
 	switch {
-	case strings.HasPrefix(p, "baggage/"):
-		il, _ := res["ItemList"].(map[string]any)
-		if p == "baggage/set_auto_sell_item" {
-			if arr, ok := body["auto_sell_item_id_list"].([]any); ok {
-				res["auto_sell_item_id_list"] = arr
-			}
-		} else if il != nil {
-			eqID := toInt64(body["targetEquipmentUserId"], toInt64(body["equipment_user_asset_id"], toInt64(body["id"], 0)))
-			amID := toInt64(body["targetAmuletUserId"], toInt64(body["amulet_user_asset_id"], toInt64(body["id"], 0)))
-			if strings.Contains(strings.ToLower(p), "equipment") && eqID > 0 {
-				if arr, ok := il["EquipmentList"].([]any); ok {
-					for _, it := range arr {
-						if em, ok := it.(map[string]any); ok && toInt64(em["Id"], -1) == eqID {
-							lp := strings.ToLower(p)
-							if strings.Contains(lp, "enhance") {
-								maxLv := toInt(em["MaxLevel"], 50)
-								cur := toInt(em["CurrentLevel"], 1) + 5
-								if cur > maxLv {
-									cur = maxLv
-								}
-								em["CurrentLevel"] = cur
-							} else if strings.Contains(lp, "breaklimit") {
-								bl := toInt(em["break_limit"], 0) + 1
-								if bl > 5 {
-									bl = 5
-								}
-								em["break_limit"] = bl
-							} else if strings.Contains(lp, "enchant") && strings.Contains(lp, "start") {
-								em["previewEnchantId"] = strField(body, "enchantId", "master_enchant_id")
-								if em["previewEnchantId"] == "" {
-									em["previewEnchantId"] = "Enchant_04"
-								}
-							} else if strings.Contains(lp, "enchant") && strings.Contains(lp, "fix") {
-								if prev, ok := em["previewEnchantId"].(string); ok && prev != "" {
-									em["currentEnchantId"] = prev
-								}
-								em["previewEnchantId"] = nil
-							} else if strings.Contains(lp, "lock") {
-								cur, _ := em["HasLocked"].(bool)
-								em["HasLocked"] = !cur
-							}
-						}
-					}
-				}
-			}
-			if strings.Contains(strings.ToLower(p), "amulet") && amID > 0 {
-				if arr, ok := il["amulet_list"].([]any); ok {
-					for _, it := range arr {
-						if am, ok := it.(map[string]any); ok && toInt64(am["id"], -1) == amID {
-							lp := strings.ToLower(p)
-							if strings.Contains(lp, "enhance") {
-								maxLv := toInt(am["max_level"], 50)
-								if maxLv < 50 {
-									maxLv = 50
-								}
-								cur := toInt(am["current_level"], 1) + 5
-								if cur > maxLv {
-									cur = maxLv
-								}
-								am["current_level"] = cur
-							} else if strings.Contains(lp, "break") {
-								bl := toInt(am["break_limit"], 0) + 1
-								if bl > 5 {
-									bl = 5
-								}
-								am["break_limit"] = bl
-							} else if strings.Contains(lp, "lock") {
-								cur, _ := am["has_locked"].(bool)
-								am["has_locked"] = !cur
-							}
-						}
-					}
-				}
-			}
-		}
-
-	case strings.HasPrefix(p, "training_board/"):
-		cid := strField(body, "master_character_id", "characterId", "MasterCharacterId")
-		nid := strField(body, "node_id", "nodeId", "NodeId")
-		if cid != "" && nid != "" {
-			arr, _ := res["TrainingNode"].([]any)
-			updated := false
-			for _, it := range arr {
-				if m, ok := it.(map[string]any); ok && m["MasterCharacterId"] == cid && m["NodeId"] == nid {
-					m["Level"] = toInt(m["Level"], 0) + 1
-					updated = true
-					break
-				}
-			}
-			if !updated {
-				arr = append(arr, map[string]any{
-					"MasterCharacterId": cid,
-					"MasterStatusCode":  "ユーザ用1",
-					"NodeId":            nid,
-					"BoardType":         intField(body, 1, "board_type", "boardType", "BoardType"),
-					"NodeMassX":         intField(body, 1, "node_mass_x", "NodeMassX"),
-					"NodeMassY":         intField(body, 1, "node_mass_y", "NodeMassY"),
-					"Level":             1,
-				})
-				res["TrainingNode"] = arr
-			}
-		}
-
-	case strings.HasPrefix(p, "memory_book/"):
-		mb, _ := res["memory_book"].(map[string]any)
-		if mb == nil {
-			mb = map[string]any{"memory_book_page_list": []any{}, "memory_book_node_list": []any{}}
-			res["memory_book"] = mb
-		}
-		nid := strField(body, "master_node_id", "node_id", "nodeId")
-		if nid != "" {
-			arr, _ := mb["memory_book_node_list"].([]any)
-			found := false
-			for _, it := range arr {
-				if m, ok := it.(map[string]any); ok && m["master_node_id"] == nid {
-					m["level"] = toInt(m["level"], 0) + 1
-					found = true
-					break
-				}
-			}
-			if !found {
-				mb["memory_book_node_list"] = append(arr, map[string]any{"master_node_id": nid, "level": 1})
-			}
-		}
-
-	case strings.HasPrefix(p, "master_rank/"):
-		mrd, _ := res["master_rank_data"].(map[string]any)
-		if mrd == nil {
-			mrd = map[string]any{"master_rank": 0, "jewel_list": []any{}, "completed": false}
-			res["master_rank_data"] = mrd
-		}
-		jid := strField(body, "jewel_id", "master_rank_id", "jewelId")
-		if jid != "" {
-			arr, _ := mrd["jewel_list"].([]any)
-			arr = append(arr, map[string]any{
-				"jewel_id":          jid,
-				"released":          true,
-				"released_at":       time.Now().Unix(),
-				"completed_count":   1,
-				"release_cost_list": []any{},
-			})
-			mrd["jewel_list"] = arr
-			mrd["master_rank"] = len(arr)
-		}
-
-	case strings.HasPrefix(p, "legend_mastery/"):
-		lm, _ := res["legend_mastery_list"].(map[string]any)
-		if lm == nil {
-			lm = map[string]any{
-				"legend_enhance_info_list": []any{},
-				"master_enhance_info":      nil,
-				"tenmei_enhance_info_list": []any{},
-			}
-			res["legend_mastery_list"] = lm
-		}
-		if mlv := intField(body, 0, "master_enhance_level", "master_mastery_level"); mlv > 0 {
-			lm["master_enhance_info"] = map[string]any{"master_mastery_level": mlv}
-		}
-		if tgid := intField(body, 0, "tenmei_enhance_group_id", "tenmei_mastery_group_id"); tgid > 0 {
-			tlv := intField(body, 1, "tenmei_enhance_level", "tenmei_mastery_level")
-			arr, _ := lm["tenmei_enhance_info_list"].([]any)
-			updated := false
-			for _, it := range arr {
-				if m, ok := it.(map[string]any); ok && toInt(m["tenmei_mastery_group_id"], 0) == tgid {
-					m["tenmei_mastery_level"] = tlv
-					updated = true
-					break
-				}
-			}
-			if !updated {
-				lm["tenmei_enhance_info_list"] = append(arr, map[string]any{
-					"tenmei_mastery_group_id": tgid,
-					"tenmei_mastery_level":    tlv,
-				})
-			}
-		}
-		if list, ok := body["legend_enhance_list"].([]any); ok {
-			arr, _ := lm["legend_enhance_info_list"].([]any)
-			for _, it := range list {
-				if bm, ok := it.(map[string]any); ok {
-					gid := toInt(bm["legend_mastery_group_id"], 0)
-					nid := toInt(bm["legend_mastery_node_id"], 0)
-					ulv := toInt(bm["update_level"], 1)
-					found := false
-					for _, ex := range arr {
-						if em, ok := ex.(map[string]any); ok && toInt(em["legend_mastery_group_id"], 0) == gid && toInt(em["legend_mastery_node_id"], 0) == nid {
-							em["legend_mastery_node_level"] = ulv
-							found = true
-							break
-						}
-					}
-					if !found && gid > 0 && nid > 0 {
-						arr = append(arr, map[string]any{
-							"legend_mastery_group_id":   gid,
-							"legend_mastery_node_id":    nid,
-							"legend_mastery_node_level": ulv,
-						})
-					}
-				}
-			}
-			lm["legend_enhance_info_list"] = arr
-		}
-
 	case strings.HasPrefix(p, "preset/"):
 		pid := strField(body, "presetMasterId", "preset_master_id")
 		isCreateEmpty := intField(body, 0, "isCreateEmpty", "is_create_empty")
@@ -1782,28 +2223,116 @@ func sanitizePresetList(raw any) []any {
 func (gs *GameState) handleShopV2(w http.ResponseWriter, r *http.Request, p string) {
 	body := readJSONBody(r)
 	gs.mu.Lock()
-	if strings.Contains(p, "exchange") && !strings.Contains(p, "list") {
-		itemID := strField(body, "master_item_id", "item_id", "goods_id", "goodsId")
-		qty := intField(body, 1, "count", "amount", "exchange_count", "buyCount")
-		if itemID != "" {
-			gs.addOrIncrementItemLocked(itemID, qty)
+	res := gs.resultMapLocked()
+	fmtList := []any{}
+
+	switch p {
+	case "shop/exchange":
+		goodsID := strField(body, "GoodsId", "goodsId", "goods_id", "master_item_id", "item_id")
+		qty := intField(body, 1, "ExchangeCount", "exchange_count", "count", "amount", "buyCount")
+		if qty < 1 {
+			qty = 1
+		}
+		if goodsID != "" {
+			gs.addOrIncrementItemLocked(goodsID, qty)
+			fmtList = append(fmtList, map[string]any{
+				"sheet_type": 1,
+				"master_id":  goodsID,
+				"amount":     qty,
+				"activate":   "",
+			})
 			_ = gs.saveUserDataLocked()
 		}
+	case "shop/exchange_list":
+		if arr, ok := body["ExchangeList"].([]any); ok {
+			for _, it := range arr {
+				if em, ok := it.(map[string]any); ok {
+					gid := strField(em, "GoodsId", "goodsId", "goods_id")
+					qty := intField(em, 1, "ExchangeCount", "exchange_count", "count")
+					if gid != "" && qty > 0 {
+						gs.addOrIncrementItemLocked(gid, qty)
+						fmtList = append(fmtList, map[string]any{
+							"sheet_type": 1,
+							"master_id":  gid,
+							"amount":     qty,
+							"activate":   "",
+						})
+					}
+				}
+			}
+			_ = gs.saveUserDataLocked()
+		}
+	case "shop/fragment_exchange":
+		for _, iid := range strSliceFromAny(body["item_id_list"]) {
+			gs.addOrIncrementItemLocked(iid, 1)
+			fmtList = append(fmtList, map[string]any{
+				"sheet_type": 1,
+				"master_id":  iid,
+				"amount":     1,
+				"activate":   "",
+			})
+		}
+		_ = gs.saveUserDataLocked()
 	}
+
 	pa := gs.buildPlayerAllAssetLocked()
-	ud := gs.resultMapLocked()["UserData"]
+	itemsObj := gs.buildTemporaryItemLocked()
+	paidBal, freeBal := gs.stoneBalancesLocked()
+	shopServices, _ := res["shop_service_available_list"].([]any)
+	if shopServices == nil {
+		shopServices = []any{}
+	}
+	stockInfo, _ := res["shop_stock_info"].(map[string]any)
+	if stockInfo == nil {
+		stockInfo = map[string]any{
+			"normal_goods":       []any{},
+			"shop_stone_product": []any{},
+			"event_goods":        []any{},
+		}
+	}
 	gs.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
-		"normal_goods":                  []any{},
-		"shop_stone_product":            []any{},
-		"event_goods":                   []any{},
-		"re_event_goods":                []any{},
-		"exchange_list":                 []any{},
-		"player_all_asset":              pa,
-		"userData":                      ud,
-		"MissionProgressList":           []any{},
-		"limited_mission_progress_list": []any{},
-	}})
+
+	switch p {
+	case "shop/fragment_exchange":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"items":                    itemsObj,
+			"item_format_list":         fmtList,
+			"present_item_format_list": []any{},
+		}})
+	case "shop/get_re_event_shop_old_stock_info":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"old_event_goods": []any{},
+		}})
+	case "shop/get_re_event_shop_stock_info":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"re_event_goods": []any{},
+		}})
+	case "shop/exchange_bulk":
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"player_all_asset":         pa,
+			"shop_stock_info":          stockInfo,
+			"item_format_list":         fmtList,
+			"present_item_format_list": []any{},
+		}})
+	default:
+		// shop/exchange & shop/exchange_list (GameUseStoneApi)
+		writeJSON(w, 200, map[string]any{"result": map[string]any{
+			"player_all_asset":            pa,
+			"shop_stock_info":             stockInfo,
+			"item_format_list":            fmtList,
+			"present_item_format_list":    []any{},
+			"shop_service_available_list": shopServices,
+			"xgHttpStatus":                200,
+			"platformId":                  "offline",
+			"deviceId":                    "offline",
+			"ratingId":                    "r18",
+			"type":                        "dmm",
+			"paymentId":                   "",
+			"status":                      "ok",
+			"paidStoneBalance":            paidBal,
+			"freeStoneBalance":            freeBal,
+		}})
+	}
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
@@ -1948,7 +2477,7 @@ func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p s
 				"roll_type":          rollType,
 				"daily_rolled_count": dailyCnt,
 			},
-			"fragmentReceiveCountIncrease": 0,
+			"fragmentReceiveCountIncrease": map[string]any{"increased_count": 0},
 			"boardGameResultValueObjectList": []any{
 				map[string]any{
 					"stopMassIndex":     0,
@@ -1987,7 +2516,7 @@ func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p s
 				map[string]any{"roll_type": 1, "daily_rolled_count": dailyCnt},
 				map[string]any{"roll_type": 2, "daily_rolled_count": 0},
 			},
-			"fragmentReceiveCountIncrease": 0,
+			"fragmentReceiveCountIncrease": map[string]any{"increased_count": 0},
 			"boardGameEffectEventList":     []any{},
 		}})
 		gs.addLog(r.Method, "/v1/"+p, 200)
@@ -2044,15 +2573,73 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 		"tenmei_enhance_info_list": []any{},
 	})
 	setDef("SubQuestSkipFilter", map[string]any{
-		"player_account_id":           100001,
-		"chapter_selections":          []any{1, 2, 3, 4},
-		"item_tool_stamina_r_enabled": 1,
-		"item_tool_stamina_sr_enabled": 1,
-		"normal_skip_count":           0,
-		"normal_assault_skip_count":   5,
-		"hard_skip_count":             0,
-		"hard_assault_skip_count":     5,
+		"chapter_selections":           []any{1, 2, 3, 4},
+		"item_tool_stamina_enabled_r":  true,
+		"item_tool_stamina_enabled_sr": true,
+		"normal_skip_count":            0,
+		"normal_assault_skip_count":    5,
+		"hard_skip_count":              0,
+		"hard_assault_skip_count":      5,
 	})
+	// Migrate legacy wrong SubQuestSkipFilter field names & int values to exact IL2CPP bool fields
+	if sqf, ok := res["SubQuestSkipFilter"].(map[string]any); ok && sqf != nil {
+		if _, hasNew := sqf["item_tool_stamina_enabled_r"]; !hasNew {
+			if old, ok2 := sqf["item_tool_stamina_r_enabled"]; ok2 {
+				sqf["item_tool_stamina_enabled_r"] = boolFromAny(old, true)
+			} else {
+				sqf["item_tool_stamina_enabled_r"] = true
+			}
+		}
+		if _, hasNew := sqf["item_tool_stamina_enabled_sr"]; !hasNew {
+			if old, ok2 := sqf["item_tool_stamina_sr_enabled"]; ok2 {
+				sqf["item_tool_stamina_enabled_sr"] = boolFromAny(old, true)
+			} else {
+				sqf["item_tool_stamina_enabled_sr"] = true
+			}
+		}
+		delete(sqf, "item_tool_stamina_r_enabled")
+		delete(sqf, "item_tool_stamina_sr_enabled")
+	}
+	// Strip unimplemented LegendMastery Group 3 / Node 40 placeholder lock node (EffectID 999999999)
+	// to prevent official LegendMasteryPageBehaviour.OnUpdateState() FirstOrDefault()==0 NRE.
+	if lm, ok := res["legend_mastery_list"].(map[string]any); ok && lm != nil {
+		if arr, ok := lm["legend_enhance_info_list"].([]any); ok {
+			kept := make([]any, 0, len(arr))
+			for _, it := range arr {
+				if em, ok := it.(map[string]any); ok {
+					if toInt(em["legend_mastery_group_id"], 0) == 3 && toInt(em["legend_mastery_node_id"], 0) == 40 {
+						continue
+					}
+				}
+				kept = append(kept, it)
+			}
+			lm["legend_enhance_info_list"] = kept
+		}
+	}
+	// Auto-repair FavoriteUserCharacter if corrupted into a map object by legacy character/favorite handler
+	switch fv := res["FavoriteUserCharacter"].(type) {
+	case []any:
+		// valid
+	case map[string]any:
+		if cid := strField(fv, "master_character_id", "characterId"); cid != "" {
+			res["FavoriteUserCharacter"] = []any{cid}
+		} else {
+			res["FavoriteUserCharacter"] = []any{}
+		}
+	default:
+		res["FavoriteUserCharacter"] = []any{}
+	}
+	// Ensure MonthlyPurchased is an object (not legacy []) and UserAssetBoxGachaGroupList is [] (not null)
+	if _, ok := res["MonthlyPurchased"].(map[string]any); !ok {
+		res["MonthlyPurchased"] = map[string]any{"ageType": 0, "amount": 0}
+	}
+	setDef("UserAssetBoxGachaGroupList", []any{})
+	setDef("xgHttpStatus", 200)
+	if _, ok := res["paidStoneBalance"]; !ok {
+		paidBal, freeBal := stoneBalancesFromResult(res)
+		res["paidStoneBalance"] = paidBal
+		res["freeStoneBalance"] = freeBal
+	}
 	setDef("UserMyPageBackgroundList", map[string]any{
 		"background_id": []any{"Item_MyPageBackground_0000"},
 		"still_id":      []any{},
