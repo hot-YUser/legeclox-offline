@@ -2190,11 +2190,25 @@ static size_t g_off_ev_artc = 0;
 static size_t g_off_ev_btns[14] = { 0 };
 static int    g_off_ev_btns_cnt = 0;
 static size_t g_off_emm_bgm = 0;
+static size_t g_off_emm_qg_id = 0;
+static size_t g_off_emm_ev_id = 0;
 static void*  g_mi_ev_setup = NULL;
 static void*  g_mi_ev_dispbg = NULL;
 static void*  g_mi_core_get_adx = NULL;
 static void*  g_mi_adx_play_bgm = NULL;
 static void*  g_mi_artc_dispose = NULL;
+
+// Active Event vs Re-Event context separation (fixes 18 EventDataStore.IsReEvent callers)
+static volatile int g_ev_ctx_active = 0;
+static char g_active_ev_qg_id[96] = "";
+static void*  g_cls_ev_top = NULL;
+static void*  g_cls_re_ev_top = NULL;
+static void*  g_cls_re_ev_idx_onloaded = NULL;
+static size_t g_off_re_idx_this = 0;
+static size_t g_off_re_ev_master = 0;
+typedef void* (*fn_eds_get_str1)(void* self, void* str_arg, void* method);
+static fn_eds_get_str1 p_eds_get_by_qg = NULL;
+static fn_eds_get_str1 p_eds_get_re_model = NULL;
 
 static int event_matches_cat(const EvItemInfo* ei, int cat) {
     if (cat == 0) return 1;
@@ -2362,11 +2376,16 @@ static void build_ev_ingame_ui(void* beh) {
 static void hook_EventQuestTop_PlayBgm(void* self, void* method) {
     (void)method;
     if (!self) return;
-    // 1. Original 3-line PlayBgm body
-    if (g_mi_core_get_adx && g_mi_adx_play_bgm && g_off_ev_master && g_off_emm_bgm) {
+    void* cls = p_object_get_class ? p_object_get_class(self) : NULL;
+    int is_re_top = (g_cls_re_ev_top && cls == g_cls_re_ev_top);
+    size_t off_master = is_re_top ? g_off_re_ev_master : g_off_ev_master;
+
+    // 1. Original 3-line PlayBgm body (EventQuestTopBehaviour & ReEventQuestTopBehaviour share identical body;
+    //    runtime class dispatch makes this safe even when ARM64 Clang ICF merges both into one address)
+    void* evm = off_master ? *(void**)((uint8_t*)self + off_master) : NULL;
+    if (g_mi_core_get_adx && g_mi_adx_play_bgm && evm && g_off_emm_bgm) {
         void* adx = invoke_0(g_mi_core_get_adx, NULL);
-        void* evm = *(void**)((uint8_t*)self + g_off_ev_master);
-        void* bgm = evm ? *(void**)((uint8_t*)evm + g_off_emm_bgm) : NULL;
+        void* bgm = *(void**)((uint8_t*)evm + g_off_emm_bgm);
         if (adx && bgm) {
             uint8_t f0 = 0, f1 = 0;
             void* params[3] = { bgm, &f0, &f1 };
@@ -2374,7 +2393,26 @@ static void hook_EventQuestTop_PlayBgm(void* self, void* method) {
             p_runtime_invoke(g_mi_adx_play_bgm, adx, params, &exc);
         }
     }
-    // 2. Inject in-game event switcher once per page instance
+
+    // 2. Track Active Event vs Re-Event context for EventDataStore.IsReEvent
+    if (is_re_top) {
+        g_ev_ctx_active = 0;
+        g_active_ev_qg_id[0] = '\0';
+        return;
+    }
+    if (g_cls_ev_top && cls && cls != g_cls_ev_top) {
+        return;
+    }
+
+    if (evm && g_off_emm_qg_id) {
+        void* qg_str = *(void**)((uint8_t*)evm + g_off_emm_qg_id);
+        if (qg_str) {
+            hook_common_str_to_utf8(qg_str, g_active_ev_qg_id, sizeof(g_active_ev_qg_id));
+            g_ev_ctx_active = (g_active_ev_qg_id[0] != '\0') ? 1 : 0;
+        }
+    }
+
+    // 3. Inject in-game event switcher once per EventQuestTopBehaviour page instance
     if (!g_ev_loaded) sync_event_state();
     if (g_cur_ev_beh != self) {
         g_cur_ev_beh = self;
@@ -2382,6 +2420,38 @@ static void hook_EventQuestTop_PlayBgm(void* self, void* method) {
     } else {
         refresh_ev_ui_labels();
     }
+}
+
+static void* hook_ReEventIndexPage_OnLoaded(void* self, void* method) {
+    (void)method;
+    // Clear Active Event context BEFORE ReEventIndexPageBehaviour.Setup() -> SetupCounterParts() polls IsReEvent()
+    g_ev_ctx_active = 0;
+    g_active_ev_qg_id[0] = '\0';
+    if (!g_cls_re_ev_idx_onloaded || !p_object_new) return NULL;
+    void* coro = p_object_new(g_cls_re_ev_idx_onloaded);
+    if (coro && g_off_re_idx_this) {
+        *(void**)((uint8_t*)coro + g_off_re_idx_this) = self;
+    }
+    return coro;
+}
+
+static uint8_t hook_EventDataStore_IsReEvent(void* self, void* quest_group_id, void* method) {
+    (void)method;
+    if (!self || !quest_group_id) return 0;
+    if (g_ev_ctx_active && g_active_ev_qg_id[0] != '\0') {
+        char qg[96];
+        hook_common_str_to_utf8(quest_group_id, qg, sizeof(qg));
+        if (strcmp(qg, g_active_ev_qg_id) == 0) {
+            return 0;
+        }
+    }
+    if (!p_eds_get_by_qg || !p_eds_get_re_model || !g_off_emm_ev_id) return 0;
+    void* evm = p_eds_get_by_qg(self, quest_group_id, NULL);
+    if (!evm) return 0;
+    void* ev_id = *(void**)((uint8_t*)evm + g_off_emm_ev_id);
+    if (!ev_id) return 0;
+    void* rem = p_eds_get_re_model(self, ev_id, NULL);
+    return rem ? 1 : 0;
 }
 
 static void hook_EventQuestTop_OnDestroy(void* self, void* method) {
@@ -3045,24 +3115,43 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
         }
     }
 
-    // 5. EventDataStore.GetOpenEventId & EventQuestTopBehaviour switcher UI
+    // 5. EventDataStore.{GetOpenEventId,IsReEvent} & EventQuestTop/ReEvent context hooks
     void* cls_eds = p_class_from_name(app_img, "Domains.Master.DataStore", "EventDataStore");
+    void* cls_evb = p_class_from_name(app_img, "Alter.UI", "EventQuestTopBehaviour");
+    void* cls_rev = p_class_from_name(app_img, "Alter.UI", "ReEventQuestTopBehaviour");
+    void* cls_rei = p_class_from_name(app_img, "Alter.UI", "ReEventIndexPageBehaviour");
+    void* cls_emm = p_class_from_name(app_img, "Domains.Master.Model", "EventMasterModel");
+    void* cls_cor = p_class_from_name(app_img, "System", "Core");
+    void* cls_adx = p_class_from_name(app_img, "Common.Sound", "AlterAdx2Manager");
+    void* cls_art = p_class_from_name(app_img, "Graphics.RenderTexture", "AlterRenderTextureController");
+    g_cls_ev_top = cls_evb;
+    g_cls_re_ev_top = cls_rev;
+    if (cls_cor) g_mi_core_get_adx = p_class_get_method_from_name(cls_cor, "get_alterAdx2Manager", 0);
+    if (cls_adx) g_mi_adx_play_bgm = p_class_get_method_from_name(cls_adx, "PlayBgm", 3);
+    if (cls_art) g_mi_artc_dispose = p_class_get_method_from_name(cls_art, "Dispose", 0);
+    if (cls_emm) {
+        void* f;
+        if ((f = p_class_get_field_from_name(cls_emm, "BgmResourceId"))) g_off_emm_bgm   = p_field_get_offset(f);
+        if ((f = p_class_get_field_from_name(cls_emm, "QuestGroupId")))  g_off_emm_qg_id = p_field_get_offset(f);
+        if ((f = p_class_get_field_from_name(cls_emm, "EventId")))       g_off_emm_ev_id = p_field_get_offset(f);
+    }
     if (cls_eds) {
         void* m_oe = p_class_get_method_from_name(cls_eds, "GetOpenEventId", 1);
         if (m_oe && *(void**)m_oe) {
             plat_patch_jmp(*(void**)m_oe, (void*)hook_EventDataStore_GetOpenEventId);
             plat_log("[v6ui] Hooked EventDataStore.GetOpenEventId (all 125 events switchable)");
         }
+        void* m_qg  = p_class_get_method_from_name(cls_eds, "GetEventMasterModeByQuestGroupId", 1);
+        void* m_rem = p_class_get_method_from_name(cls_eds, "GetReEventMasterModel", 1);
+        void* m_ire = p_class_get_method_from_name(cls_eds, "IsReEvent", 1);
+        if (m_qg && *(void**)m_qg)   p_eds_get_by_qg    = (fn_eds_get_str1)(*(void**)m_qg);
+        if (m_rem && *(void**)m_rem) p_eds_get_re_model = (fn_eds_get_str1)(*(void**)m_rem);
+        if (m_ire && *(void**)m_ire && p_eds_get_by_qg && p_eds_get_re_model && g_off_emm_ev_id && g_off_emm_qg_id) {
+            int ok = plat_patch_jmp(*(void**)m_ire, (void*)hook_EventDataStore_IsReEvent);
+            plat_log("[v6ui] Hooked EventDataStore.IsReEvent ok=%d (active/re-event context separation)", ok);
+        }
     }
-    void* cls_evb = p_class_from_name(app_img, "Alter.UI", "EventQuestTopBehaviour");
-    void* cls_emm = p_class_from_name(app_img, "Domains.Master.Model", "EventMasterModel");
-    void* cls_cor = p_class_from_name(app_img, "System", "Core");
-    void* cls_adx = p_class_from_name(app_img, "Common.Sound", "AlterAdx2Manager");
-    void* cls_art = p_class_from_name(app_img, "Graphics.RenderTexture", "AlterRenderTextureController");
-    if (cls_cor) g_mi_core_get_adx = p_class_get_method_from_name(cls_cor, "get_alterAdx2Manager", 0);
-    if (cls_adx) g_mi_adx_play_bgm = p_class_get_method_from_name(cls_adx, "PlayBgm", 3);
-    if (cls_art) g_mi_artc_dispose = p_class_get_method_from_name(cls_art, "Dispose", 0);
-    if (cls_emm) { void* f = p_class_get_field_from_name(cls_emm, "BgmResourceId"); if (f) g_off_emm_bgm = p_field_get_offset(f); }
+    void* ev_bgm_addr = NULL;
     if (cls_evb) {
         void* f;
         if ((f = p_class_get_field_from_name(cls_evb, "_eventMaster")))                 g_off_ev_master         = p_field_get_offset(f);
@@ -3086,8 +3175,45 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
         g_mi_ev_dispbg = p_class_get_method_from_name(cls_evb, "DispBackground", 0);
         void* m_bgm = p_class_get_method_from_name(cls_evb, "PlayBgm", 0);
         void* m_od  = p_class_get_method_from_name(cls_evb, "OnDestroy", 0);
-        if (m_bgm && *(void**)m_bgm) plat_patch_jmp(*(void**)m_bgm, (void*)hook_EventQuestTop_PlayBgm);
+        if (m_bgm && *(void**)m_bgm) {
+            ev_bgm_addr = *(void**)m_bgm;
+            plat_patch_jmp(ev_bgm_addr, (void*)hook_EventQuestTop_PlayBgm);
+        }
         if (m_od && *(void**)m_od && g_mi_ucb_ondestroy) plat_patch_jmp(*(void**)m_od, (void*)hook_EventQuestTop_OnDestroy);
+    }
+    if (cls_rev) {
+        void* f = p_class_get_field_from_name(cls_rev, "_eventMaster");
+        if (f) g_off_re_ev_master = p_field_get_offset(f);
+        void* m_re_bgm = p_class_get_method_from_name(cls_rev, "PlayBgm", 0);
+        if (m_re_bgm && *(void**)m_re_bgm) {
+            void* re_bgm_addr = *(void**)m_re_bgm;
+            if (re_bgm_addr != ev_bgm_addr) {
+                int ok = plat_patch_jmp(re_bgm_addr, (void*)hook_EventQuestTop_PlayBgm);
+                plat_log("[v6ui] Hooked ReEventQuestTopBehaviour.PlayBgm (distinct addr) ok=%d", ok);
+            } else {
+                plat_log("[v6ui] ReEventQuestTopBehaviour.PlayBgm ICF-merged with EventQuestTopBehaviour (class-dispatched)");
+            }
+        }
+    }
+    if (cls_rei && p_cls_get_nested && p_cls_get_name) {
+        void* niter = NULL;
+        void* ncls = NULL;
+        while ((ncls = p_cls_get_nested(cls_rei, &niter)) != NULL) {
+            const char* nn = p_cls_get_name(ncls);
+            if (nn && strncmp(nn, "<OnLoaded>d__", 13) == 0) {
+                void* ft = p_class_get_field_from_name(ncls, "<>4__this");
+                if (ft) {
+                    g_cls_re_ev_idx_onloaded = ncls;
+                    g_off_re_idx_this = p_field_get_offset(ft);
+                }
+                break;
+            }
+        }
+        void* m_ol = p_class_get_method_from_name(cls_rei, "OnLoaded", 0);
+        if (m_ol && *(void**)m_ol && g_cls_re_ev_idx_onloaded && g_off_re_idx_this) {
+            int ok = plat_patch_jmp(*(void**)m_ol, (void*)hook_ReEventIndexPage_OnLoaded);
+            plat_log("[v6ui] Hooked ReEventIndexPageBehaviour.OnLoaded ok=%d (clears active-event ctx)", ok);
+        }
     }
 
     // 6. Keep MyPage top-left BeginnerMission & LimitedMission entrances visible (0 red dots),

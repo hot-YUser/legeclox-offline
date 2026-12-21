@@ -1942,7 +1942,7 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 	switch {
 	case strings.HasPrefix(p, "preset/"):
 		pid := strField(body, "presetMasterId", "preset_master_id")
-		isCreateEmpty := intField(body, 0, "isCreateEmpty", "is_create_empty")
+		isCreateEmpty := intField(body, 0, "create_empty", "isCreateEmpty", "is_create_empty")
 		arr := sanitizePresetList(res["preset_list"])
 
 		findIdx := -1
@@ -1961,7 +1961,14 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 
 		switch {
 		case strings.Contains(p, "update_formation"):
-			if fp, ok := body["formationParameter"].([]any); ok {
+			var fp []any
+			for _, k := range []string{"formations", "formationParameter", "formation_parameter"} {
+				if v, ok := body[k].([]any); ok {
+					fp = v
+					break
+				}
+			}
+			if fp != nil {
 				next := make([]any, 0, len(fp))
 				for idx, raw := range fp {
 					fm, ok := raw.(map[string]any)
@@ -1998,27 +2005,6 @@ func (gs *GameState) handleBaggageAndGrowth(w http.ResponseWriter, r *http.Reque
 						}
 					}
 					next = append(next, slot)
-				}
-				curSlots = next
-			} else if fp2, ok := body["formation_parameter"].([]any); ok {
-				next := make([]any, 0, len(fp2))
-				for idx, raw := range fp2 {
-					fm, ok := raw.(map[string]any)
-					if !ok {
-						continue
-					}
-					next = append(next, map[string]any{
-						"master_preset_id":            pid,
-						"master_main_character_id":    strField(fm, "character_id", "master_main_character_id"),
-						"master_support_character_id": "",
-						"slot_num":                    intField(fm, idx+1, "slot_num"),
-						"skill_ids":                   []any{},
-						"equipment_ids":               []any{0, 0, 0, 0},
-						"amulet_ids":                  []any{0, 0, 0, 0},
-						"totalBattlePower":            10000,
-						"mainOnlyTotalBattlePower":    8000,
-						"formation_id":                strField(fm, "formation_id"),
-					})
 				}
 				curSlots = next
 			}

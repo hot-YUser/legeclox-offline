@@ -181,9 +181,9 @@ func TestAll189EndpointContracts(t *testing.T) {
 		{method: "GET", path: "present/list", query: "", body: "", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"presentHistoryList", "arr"}, {"presentList", "arr"}}},
 		{method: "POST", path: "present/receive", query: "", body: "{}", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"failedPresentListByExpiration", "arr"}, {"failedPresentListByPossessionLimit", "arr"}, {"failedPresentListByReceiptDeadline", "arr"}, {"item_format_list", "arr"}, {"player_all_asset", "obj"}, {"present_count", "num"}, {"successfulPresentList", "arr"}}},
 		{method: "POST", path: "present/receive_bulk", query: "", body: "{}", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"failedPresentListByExpiration", "arr"}, {"failedPresentListByPossessionLimit", "arr"}, {"failedPresentListByReceiptDeadline", "arr"}, {"item_format_list", "arr"}, {"player_all_asset", "obj"}, {"present_count", "num"}, {"successfulPresentList", "arr"}}},
-		{method: "POST", path: "preset/get_or_new", query: "", body: "{\"presetMasterId\":\"1_Main\"}", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"preset", "arr"}}},
-		{method: "POST", path: "preset/restore", query: "", body: "{\"presetMasterId\":\"1_Main\",\"parameters\":[]}", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"preset", "arr"}}},
-		{method: "POST", path: "preset/update_formation", query: "", body: "{\"presetMasterId\":\"1_Main\",\"formationParameter\":[]}", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"preset", "arr"}}},
+		{method: "POST", path: "preset/get_or_new", query: "", body: "{\"preset_master_id\":\"1_Main\",\"create_empty\":0}", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"preset", "arr"}}},
+		{method: "POST", path: "preset/restore", query: "", body: "{\"preset_master_id\":\"1_Main\",\"parameters\":[]}", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"preset", "arr"}}},
+		{method: "POST", path: "preset/update_formation", query: "", body: "{\"preset_master_id\":\"1_Main\",\"formations\":[]}", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"preset", "arr"}}},
 		{method: "GET", path: "privacy_policy/get_version", query: "", body: "", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"GameCurrencyVersion", "str"}, {"PrivacyPolicyVersion", "str"}, {"TermsVersion", "str"}}},
 		{method: "POST", path: "quest/end", query: "", body: "{\"quest_id\":\"Main_01_01_01\",\"is_clear\":true}", resultKind: "obj", topFields: []fieldSpec{}, resultFields: []fieldSpec{{"MissionProgressList", "arr"}, {"event_reward_info", "obj"}, {"first_drop_list", "arr"}, {"item_format_list", "arr"}, {"limited_mission_progress_list", "arr"}, {"player_all_asset", "obj"}, {"present_item_format_list", "arr"}, {"quests", "arr"}, {"unlock_content_list", "arr"}}},
 		{method: "POST", path: "quest/end_adv", query: "", body: "{}", resultKind: "none", topFields: []fieldSpec{}, resultFields: []fieldSpec{}},
@@ -487,9 +487,60 @@ func TestCoreMutationRoundTrips(t *testing.T) {
 		t.Fatalf("chat/message did not persist: %#v", fetched)
 	}
 
+	// 6b. preset/restore -> preset/update_formation (real official 'formations' key) -> preset/get_or_new round-trip
+	presetID := "EventScoreAttack_Eve_Story_115"
+	doJSONReq(t, h, "POST", "/v1/preset/restore", map[string]any{
+		"preset_master_id": presetID,
+		"parameters": []map[string]any{
+			{
+				"master_main_character_id":    mainA,
+				"master_support_character_id": supp1,
+				"slot_num":                    1,
+				"skills":                      []string{"Skill_Test_1"},
+				"equipments":                  []int64{eq1, 0, 0, 0},
+				"amulets":                     []int64{am2, 0, 0, 0},
+			},
+		},
+	})
+	updF := doJSONReq(t, h, "POST", "/v1/preset/update_formation", map[string]any{
+		"preset_master_id": presetID,
+		"formations": []map[string]any{
+			{
+				"character_id": mainB,
+				"slot_num":     1,
+				"formation_id": "Formation_03",
+			},
+		},
+	})["result"].(map[string]any)["preset"].([]any)
+	if len(updF) != 1 {
+		t.Fatalf("preset/update_formation expected 1 slot, got %#v", updF)
+	}
+	uSlot := updF[0].(map[string]any)
+	if uSlot["master_main_character_id"] != mainB || uSlot["formation_id"] != "Formation_03" {
+		t.Fatalf("preset/update_formation did not apply formations payload: %#v", uSlot)
+	}
+	if uSlot["master_support_character_id"] != supp1 || len(uSlot["skill_ids"].([]any)) != 1 {
+		t.Fatalf("preset/update_formation wiped existing slot support/skills: %#v", uSlot)
+	}
+	if eqs := uSlot["equipment_ids"].([]any); len(eqs) == 0 || int64(eqs[0].(float64)) != eq1 {
+		t.Fatalf("preset/update_formation wiped existing equipment_ids: %#v", uSlot)
+	}
+	if ams := uSlot["amulet_ids"].([]any); len(ams) == 0 || int64(ams[0].(float64)) != am2 {
+		t.Fatalf("preset/update_formation wiped existing amulet_ids: %#v", uSlot)
+	}
+
 	// 7. Reload a brand-new GameState from the same saveDir and confirm persistence!
 	gs2 := newTestGameState(t, saveDir)
 	h2 := gs2.NewHandler()
+	presetReloaded := doJSONReq(t, h2, "POST", "/v1/preset/get_or_new", map[string]any{
+		"preset_master_id": presetID,
+		"create_empty":     0,
+	})["result"].(map[string]any)["preset"].([]any)
+	if len(presetReloaded) != 1 || presetReloaded[0].(map[string]any)["formation_id"] != "Formation_03" ||
+		presetReloaded[0].(map[string]any)["master_main_character_id"] != mainB ||
+		presetReloaded[0].(map[string]any)["master_support_character_id"] != supp1 {
+		t.Fatalf("reloaded preset formation lost: %#v", presetReloaded)
+	}
 	ud2 := doJSONReq(t, h2, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
 	if ud2["UserData"].(map[string]any)["name"] != "測試隊長" {
 		t.Fatalf("reloaded player name lost: %#v", ud2["UserData"].(map[string]any)["name"])

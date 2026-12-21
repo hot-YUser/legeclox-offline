@@ -407,6 +407,187 @@ def append_missing_re_events(re_rows, event_rows_localized, lang):
     return added_ids
 
 
+EXCLUDED_RE_EVENT_GOODS_ITEMS = {
+    "Item_Material_Main_Exp_SR",
+    "Item_Material_Equipment_Exp_SR",
+    "Item_Ticket_ChallengeQuest",
+}
+EXCLUDED_RE_EVENT_GOODS_PREFIXES = (
+    "Item_Currency_4.5th_Anniversary_",
+)
+
+
+def curate_event_quests_for_re_events(rows, re_added_qg_ids):
+    """Populate ConsumeReEventTicket & ReEventAcquirePlayerRankExp for newly added Re-Events'
+    challenge quests (EventQuestType == '3') using official JP 5.1.0 Re-Event scaling:
+    ConsumeTicket=100 -> 200 / 100, ConsumeTicket=200 -> 400 / 200."""
+    if len(rows) < 3 or not re_added_qg_ids:
+        return 0
+    hdr = rows[1]
+    req = ("QuestGroupId", "EventQuestType", "ConsumeTicket", "ConsumeReEventTicket", "ReEventAcquirePlayerRankExp")
+    if not all(c in hdr for c in req):
+        return 0
+    c_qg = hdr.index("QuestGroupId")
+    c_qt = hdr.index("EventQuestType")
+    c_ct = hdr.index("ConsumeTicket")
+    c_ret = hdr.index("ConsumeReEventTicket")
+    c_rexp = hdr.index("ReEventAcquirePlayerRankExp")
+    changed = 0
+    for r in rows[2:]:
+        if max(c_qg, c_qt, c_ct, c_ret, c_rexp) >= len(r):
+            continue
+        if r[c_qg].strip() not in re_added_qg_ids:
+            continue
+        if r[c_qt].strip() != "3":
+            continue
+        cur_ret = r[c_ret].strip()
+        if cur_ret and cur_ret != "0":
+            continue
+        ct = int(r[c_ct].strip() or "0")
+        if ct > 0:
+            r[c_ret] = str(ct * 2)
+            r[c_rexp] = str(ct)
+        else:
+            r[c_ret] = "200"
+            r[c_rexp] = "100"
+        changed += 1
+    return changed
+
+
+def append_missing_re_shop_table(rows, re_added_shop_entries):
+    """Append missing Re-Event shops to Shop/ReShopTable.csv with permanent End=''."""
+    if len(rows) < 3 or not re_added_shop_entries:
+        return set()
+    hdr = rows[1]
+    req = ("Version", "ShopId", "Start", "End")
+    if not all(c in hdr for c in req):
+        return set()
+    c_ver = hdr.index("Version")
+    c_sid = hdr.index("ShopId")
+    c_st = hdr.index("Start")
+    c_ed = hdr.index("End")
+    existing = {r[c_sid].strip() for r in rows[2:] if c_sid < len(r) and r[c_sid].strip()}
+    added_sids = set()
+    for ver, sid, st in re_added_shop_entries:
+        if not sid or sid in existing:
+            continue
+        new_row = [""] * len(hdr)
+        new_row[c_ver] = ver or "5.1.0"
+        new_row[c_sid] = sid
+        new_row[c_st] = st or "2026-01-01 00:00:00"
+        new_row[c_ed] = ""
+        rows.append(new_row)
+        existing.add(sid)
+        added_sids.add(sid)
+    return added_sids
+
+
+def _infer_re_shop_category(item_id, exact_cat_map):
+    cat = exact_cat_map.get(item_id)
+    if cat:
+        return cat
+    if item_id.startswith("Ch") or item_id.startswith("Item_Fragment_"):
+        return "4"
+    if item_id.startswith("Item_Equipment_") or item_id.startswith("Item_Rand_Equipment"):
+        return "8"
+    if item_id.startswith("Item_MyPage") or item_id.startswith("Item_PlayerIcon"):
+        return "10"
+    if (
+        item_id.startswith("Item_Material_Equipment")
+        or item_id.startswith("Item_Material_MasterClassUp")
+        or item_id.startswith("Item_Material_Amulet")
+        or item_id.startswith("Item_Engage_Material")
+    ):
+        return "7"
+    if item_id.startswith("Item_Material_Board"):
+        return "5"
+    if item_id.startswith("Item_Material_Book") or item_id.startswith("Item_Material_Main_Book"):
+        return "6"
+    if item_id == "Item_Stone_Free":
+        return "1"
+    if item_id.startswith("Item_Ticket_Gacha"):
+        return "2"
+    if item_id.startswith("Item_Tool_Stamina"):
+        return "3"
+    return "9"
+
+
+def append_missing_re_event_goods(rows, ev_goods_rows, missing_shop_ids):
+    """Convert official Shop/EventGoodsTable.csv entries for newly added Re-Event shops into
+    Shop/ReEventGoodsTable.csv (rewriting Eventpoint -> Item_Re_EventPoint, applying official
+    category mapping & exclusions, clearing Start/End for permanent exchange)."""
+    if len(rows) < 3 or not ev_goods_rows or len(ev_goods_rows) < 3 or not missing_shop_ids:
+        return 0
+    rgh = rows[1]
+    egh = ev_goods_rows[1]
+    if "ShopId" not in rgh or "ItemId" not in rgh or "ShopCategoryType" not in rgh:
+        return 0
+    if "ShopId" not in egh or "ItemId" not in egh or "Cost" not in egh:
+        return 0
+
+    c_rg_iid = rgh.index("ItemId")
+    c_rg_cat = rgh.index("ShopCategoryType")
+    c_rg_gid = rgh.index("GoodsId")
+    exact_cat_map = {}
+    existing_gids = set()
+    for r in rows[2:]:
+        if c_rg_gid < len(r) and r[c_rg_gid].strip():
+            existing_gids.add(r[c_rg_gid].strip())
+        if max(c_rg_iid, c_rg_cat) < len(r):
+            iid = r[c_rg_iid].strip()
+            cat = r[c_rg_cat].strip()
+            if iid and cat and iid not in exact_cat_map:
+                exact_cat_map[iid] = cat
+
+    c_eg_flag = egh.index("Flag") if "Flag" in egh else -1
+    c_eg_sid = egh.index("ShopId")
+    c_eg_gid = egh.index("GoodsId")
+    c_eg_iid = egh.index("ItemId")
+    c_eg_cost = egh.index("Cost")
+
+    col_map = {c: egh.index(c) for c in rgh if c in egh}
+    cost_pat = re.compile(r"^Item:Item_Eventpoint_[^x]+x(\d+)$")
+    added = 0
+    for r in ev_goods_rows[2:]:
+        if max(c_eg_sid, c_eg_gid, c_eg_iid, c_eg_cost) >= len(r):
+            continue
+        sid = r[c_eg_sid].strip()
+        if sid not in missing_shop_ids:
+            continue
+        if c_eg_flag >= 0 and c_eg_flag < len(r) and r[c_eg_flag].strip().lower() == "false":
+            continue
+        iid = r[c_eg_iid].strip()
+        if not iid or iid in EXCLUDED_RE_EVENT_GOODS_ITEMS:
+            continue
+        if any(iid.startswith(pfx) for pfx in EXCLUDED_RE_EVENT_GOODS_PREFIXES):
+            continue
+        cost = r[c_eg_cost].strip()
+        m_cost = cost_pat.match(cost)
+        if not m_cost:
+            continue
+        re_cost = f"Item:Item_Re_EventPointx{m_cost.group(1)}"
+        gid = r[c_eg_gid].strip()
+        if gid in existing_gids:
+            gid = f"Re_{gid}"
+
+        new_row = [""] * len(rgh)
+        for ci, col in enumerate(rgh):
+            if col == "ShopCategoryType":
+                new_row[ci] = _infer_re_shop_category(iid, exact_cat_map)
+            elif col == "GoodsId":
+                new_row[ci] = gid
+            elif col == "Cost":
+                new_row[ci] = re_cost
+            elif col in ("Start", "End"):
+                new_row[ci] = ""
+            elif col in col_map and col_map[col] < len(r):
+                new_row[ci] = r[col_map[col]]
+        rows.append(new_row)
+        existing_gids.add(gid)
+        added += 1
+    return added
+
+
 def append_exclusive_items(jp_rows, loc_rows_primary, loc_rows_fallback=None):
     """Append TW/EN-exclusive ItemIds (missing from JP 5.1.0, e.g. Item_Free_Gacha_R_Global_01)
     without ever overwriting existing JP 5.1.0 rows or ingesting malformed CSV fragments."""
@@ -798,6 +979,35 @@ def main():
         re_added_eids = append_missing_re_events(re_rows_loc, ev_rows_loc, lang)
         total_dates_ext += curate_events(ev_rows_loc, re_added_eids)
 
+        # Collect QuestGroupIds & ShopIds for newly added Re-Events so challenge tickets & shops match official JP rules
+        ev_hdr = ev_rows_loc[1]
+        c_ev_id = ev_hdr.index("EventId")
+        c_ev_qg = ev_hdr.index("QuestGroupId")
+        c_ev_sh = ev_hdr.index("ShopId")
+        c_ev_ver = ev_hdr.index("Version")
+        c_ev_st = ev_hdr.index("Start")
+        re_added_qg_ids = set()
+        re_added_shop_entries = []
+        for r in ev_rows_loc[2:]:
+            if max(c_ev_id, c_ev_qg, c_ev_sh, c_ev_ver, c_ev_st) >= len(r):
+                continue
+            eid = r[c_ev_id].strip()
+            if eid in re_added_eids:
+                qg = r[c_ev_qg].strip()
+                sh = r[c_ev_sh].strip()
+                if qg:
+                    re_added_qg_ids.add(qg)
+                if sh:
+                    re_added_shop_entries.append((r[c_ev_ver].strip(), sh, r[c_ev_st].strip()))
+        re_added_shop_entries.sort(key=lambda x: x[2])
+
+        # Pre-read JP EventGoodsTable.csv and determine which Re-Event ShopIds are missing from official ReShopTable.csv
+        _, jp_ev_goods_rows = read_csv_bytes(z_jp.read("Shop/EventGoodsTable.csv", pwd=PW))
+        _, jp_re_shop_rows = read_csv_bytes(z_jp.read("Shop/ReShopTable.csv", pwd=PW))
+        c_rs_sid = jp_re_shop_rows[1].index("ShopId")
+        official_re_shop_ids = {r[c_rs_sid].strip() for r in jp_re_shop_rows[2:] if c_rs_sid < len(r) and r[c_rs_sid].strip()}
+        missing_re_shop_ids = {sh for _, sh, _ in re_added_shop_entries if sh not in official_re_shop_ids}
+
         for name in jp_names:
             if name == "Event/Event.csv":
                 entries.append((name, dump_csv_bytes(ev_has_bom, ev_rows_loc)))
@@ -827,6 +1037,9 @@ def main():
                     for ri, r in enumerate(rows[2:], 2):
                         assert len(r) == h_len, f"ItemList.csv row {ri} len={len(r)} != {h_len}"
                         assert re.fullmatch(r"[A-Za-z0-9_.\-]+", r[cid_idx].strip()), f"Bad ItemId at row {ri}: {r[cid_idx]!r}"
+                # 1c. Curate newly added Re-Events' challenge tickets & permanent Re-Event shops
+                if name == "Quest/EventQuest.csv":
+                    curate_event_quests_for_re_events(rows, re_added_qg_ids)
                 # 2. Extend active End dates to 9999-12-30 (curate overlapping strips & keep dynamic schedules clean)
                 if name == "QuestCampaign/QuestCampaign.csv":
                     total_dates_ext += curate_quest_campaigns(rows)
@@ -843,7 +1056,10 @@ def main():
                 elif name == "Mission/LimitedMission.csv":
                     total_dates_ext += curate_limited_missions(rows)
                 elif name == "Shop/ReShopTable.csv":
+                    append_missing_re_shop_table(rows, re_added_shop_entries)
                     curate_re_shop_table(rows)
+                elif name == "Shop/ReEventGoodsTable.csv":
+                    append_missing_re_event_goods(rows, jp_ev_goods_rows, missing_re_shop_ids)
                 elif name == "Quest/QuestDailyReward.csv":
                     pass  # Keep historical retired COOP_001 & old 2022 SP rows retired; current active rows have empty EndAt
                 else:
@@ -854,13 +1070,59 @@ def main():
         out_zip = os.path.join(OUT_DIR, f"master_{lang.lower().replace('-', '_')}.zip")
         write_encrypted_zip(out_zip, entries, PW)
 
-        # Round-trip decrypt verification via stdlib zipfile
+        # Round-trip decrypt verification via stdlib zipfile + Re-Event challenge/shop invariants
         with zipfile.ZipFile(out_zip, "r") as vz:
             assert len(vz.namelist()) == len(entries), "entry count mismatch"
             sample_chk = vz.read("Version/Versions.csv", pwd=PW).decode("utf-8-sig")
             assert "5.1.0" in sample_chk, "Versions.csv missing 5.1.0"
             ch_chk = vz.read("Character/Character.csv", pwd=PW).decode("utf-8-sig")
             assert len(ch_chk.splitlines()) > 800, "Character.csv row loss"
+
+            # Verify all 115 Re-Events have ConsumeReEventTicket > 0 for every type=3 challenge quest
+            # and complete permanent ReShopTable + ReEventGoodsTable rows priced in Item_Re_EventPoint.
+            _, v_ev = read_csv_bytes(vz.read("Event/Event.csv", pwd=PW))
+            _, v_re = read_csv_bytes(vz.read("Event/ReEventGroup.csv", pwd=PW))
+            _, v_eq = read_csv_bytes(vz.read("Quest/EventQuest.csv", pwd=PW))
+            _, v_rs = read_csv_bytes(vz.read("Shop/ReShopTable.csv", pwd=PW))
+            _, v_rg = read_csv_bytes(vz.read("Shop/ReEventGoodsTable.csv", pwd=PW))
+
+            ev_by_id = {
+                r[v_ev[1].index("EventId")].strip(): (
+                    r[v_ev[1].index("QuestGroupId")].strip(),
+                    r[v_ev[1].index("ShopId")].strip(),
+                )
+                for r in v_ev[2:]
+            }
+            re_eids = [r[v_re[1].index("EventId")].strip() for r in v_re[2:] if r[v_re[1].index("EventId")].strip()]
+            assert len(re_eids) == 115, f"Expected 115 Re-Events, got {len(re_eids)}"
+            re_qg_set = {ev_by_id[eid][0] for eid in re_eids}
+            re_sh_set = {ev_by_id[eid][1] for eid in re_eids}
+
+            eq_h = v_eq[1]
+            c_eq_qg, c_eq_qt, c_eq_ret = eq_h.index("QuestGroupId"), eq_h.index("EventQuestType"), eq_h.index("ConsumeReEventTicket")
+            zero_ticket_challenges = [
+                r[eq_h.index("QuestId")]
+                for r in v_eq[2:]
+                if r[c_eq_qg].strip() in re_qg_set and r[c_eq_qt].strip() == "3" and int(r[c_eq_ret].strip() or "0") <= 0
+            ]
+            assert not zero_ticket_challenges, f"Re-Event challenge quests with ConsumeReEventTicket<=0: {zero_ticket_challenges[:5]}"
+
+            rs_h = v_rs[1]
+            rs_map = {r[rs_h.index("ShopId")].strip(): r[rs_h.index("End")].strip() for r in v_rs[2:]}
+            for sid in re_sh_set:
+                assert sid in rs_map, f"Missing ReShopTable entry for {sid}"
+                assert rs_map[sid] == "", f"Non-empty ReShopTable End for {sid}: {rs_map[sid]!r}"
+
+            rg_h = v_rg[1]
+            c_rg_sid, c_rg_cost = rg_h.index("ShopId"), rg_h.index("Cost")
+            rg_counts = {}
+            for r in v_rg[2:]:
+                sid = r[c_rg_sid].strip()
+                if sid in re_sh_set:
+                    assert r[c_rg_cost].strip().startswith("Item:Item_Re_EventPointx"), f"Bad ReEventGoods cost for {sid}: {r[c_rg_cost]!r}"
+                    rg_counts[sid] = rg_counts.get(sid, 0) + 1
+            missing_rg_shops = [sid for sid in sorted(re_sh_set) if rg_counts.get(sid, 0) == 0]
+            assert not missing_rg_shops, f"Re-Event shops with 0 goods in ReEventGoodsTable: {missing_rg_shops[:5]}"
 
         raw_zip = open(out_zip, "rb").read()
         md5 = hashlib.md5(raw_zip).hexdigest()
