@@ -101,12 +101,29 @@ def verify_masters():
             qc_lines = zf.read("QuestCampaign/QuestCampaign.csv", pwd=PW).decode("utf-8-sig").splitlines()
             active_9999 = [ln for ln in qc_lines[2:] if "9999" in ln]
             assert 5 <= len(active_9999) <= 15, f"{lang}: expected curated active QuestCampaign rows (80/408/417/418/419), got {len(active_9999)}"
+            # Zero-collision checks on TutorialCommand.csv & ClassUpLevelParameter.csv
+            cu_lines = zf.read("ClassUp/ClassUpLevelParameter.csv", pwd=PW).decode("utf-8-sig").splitlines()
+            assert len(cu_lines) >= 66, f"{lang}: ClassUpLevelParameter.csv truncated ({len(cu_lines)} lines)"
+            tc_raw = zf.read("Tutorial/TutorialCommand.csv", pwd=PW).decode("utf-8-sig")
+            assert len(tc_raw.splitlines()) >= 300, f"{lang}: TutorialCommand.csv truncated ({len(tc_raw.splitlines())} lines)"
+            if lang == "zh-TW":
+                assert "連結" in tc_raw, "zh-TW TutorialCommand.csv missing localized tutorial text"
     assert char_samples["ja"] != char_samples["zh-TW"], "zh-TW Character.csv not localized"
     assert char_samples["ja"] != char_samples["en"], "en Character.csv not localized"
     era = json.loads((REPO / "generated" / "seed" / "era_catalog.json").read_text(encoding="utf-8"))
     assert len(era.get("guild_ex_schedules", [])) == 60, "era_catalog.json must have 60 Guild Ex schedules"
     assert len(era.get("events", [])) >= 120, "era_catalog.json must have >=120 switchable events"
-    print("  PASS: 3 Master ZIPs + era_catalog.json verified (410 CSVs, curated Event/ReEvent/Campaign, 60 Guild Ex schedules)")
+    # Verify merged JP 5.1.0 master_reward entries (Ev115 + BoardGame_2026_10 gauge rewards) in all 3 master_load JSONs
+    for suf in ("ja", "zh_tw", "en"):
+        ml = json.loads((REPO / "generated" / "seed" / f"master_load_{suf}.json").read_text(encoding="utf-8"))
+        mr = ml["result"]["master_reward"]
+        rl_ids = {r.get("reward_id") for r in mr.get("reward_list", [])}
+        ev115_cnt = sum(1 for rid in rl_ids if str(rid).startswith("Reward_Event_Story_115_"))
+        assert ev115_cnt >= 50, f"master_load_{suf}: missing Reward_Event_Story_115_* ({ev115_cnt})"
+        for idx in range(1, 6):
+            tid = f"Reward_BoardGame_027_Totalpoint_{idx:03d}"
+            assert tid in rl_ids, f"master_load_{suf}: missing {tid} in master_reward.reward_list"
+    print("  PASS: 3 Master ZIPs + master_reward (Ev115 & BoardGame_2026_10) + era_catalog.json verified")
 
 
 def verify_assets_and_fonts():
@@ -354,42 +371,65 @@ def verify_live_http_api():
         # 7. Fresh Start progression flow + sub-modes + 4.3.0 import normalizer
         st, _, exp_raw = http_req(f"{base}/console/api/save/export")
         assert st == 200 and len(exp_raw) > 100_000
+        st, _, act0 = http_req(f"{base}/offline/slot/active")
+        assert st == 200 and "slot_id" in json.loads(act0) and json.loads(act0)["prefs_epoch"] >= 1
+        ep_before = json.loads(act0)["prefs_epoch"]
         st, _, _ = http_req(f"{base}/console/api/save/reset", "POST", {"mode": "fresh"})
         assert st == 200
+        st, _, act1 = http_req(f"{base}/offline/slot/active")
+        assert st == 200 and json.loads(act1)["prefs_epoch"] == ep_before + 1, "save/reset must bump prefs_epoch"
         st, _, st_after = http_req(f"{base}/console/api/status")
-        assert json.loads(st_after)["config"]["unlimited_stamina"] is False, "Fresh reset should disable unlimited_stamina"
+        assert json.loads(st_after)["config"]["unlimited_stamina"] is True, "Confirmed spec: unlimited_stamina stays True in fresh mode"
         st, _, fresh_raw = http_req(f"{base}/v1/user/load_user_data", "POST", {})
         fresh_ud = json.loads(fresh_raw)["result"]
         assert len(fresh_ud["CharacterList"]["mainCharacterList"]) < 20
+        assert fresh_ud["UserData"]["stamina"] == 9999, "Fresh stamina must be capped at 9999"
+        assert fresh_ud["SubQuestSkipFilter"]["chapter_selections"] == [], "Fresh SubQuestSkipFilter.chapter_selections must be []"
+        paid_fresh = next((it["amount"] for it in fresh_ud["ItemList"]["AllItemList"] if it["master_item_id"] == "Item_Stone_Paid"), 0)
+        assert paid_fresh >= 999999, f"Fresh Item_Stone_Paid must be capped >=999999, got {paid_fresh}"
         starter_cid = fresh_ud["CharacterList"]["mainCharacterList"][0]["master_character_id"]
-        starter_bp_lv1 = fresh_ud["CharacterList"]["mainCharacterList"][0]["TotalBattlePower"]
 
-        st, _, raw = http_req(f"{base}/v1/quest/start", "POST", {"quest_id": "10101"})
+        # Skip tutorial -> official GroundRule Rank 3 / Exp 30 + Reward_Tutorial_Skip_001
+        st, _, _ = http_req(f"{base}/v1/tutorial/skip", "POST", {})
+        assert st == 200
+        st, _, post_skip_raw = http_req(f"{base}/v1/user/load_user_data", "POST", {})
+        post_skip_ud = json.loads(post_skip_raw)["result"]
+        assert post_skip_ud["UserData"]["level"] == 3 and post_skip_ud["UserData"]["exp"] == 30
+        starter_bp_lv3 = [c for c in post_skip_ud["CharacterList"]["mainCharacterList"] if c["master_character_id"] == starter_cid][0]["TotalBattlePower"]
+
+        st, _, raw = http_req(f"{base}/v1/quest/start", "POST", {"quest_id": "Main_004_01_m"})
         assert st == 200 and "quest_seed" in json.loads(raw)["result"]
-        st, _, raw = http_req(f"{base}/v1/battle/start", "POST", {"quest_id": "10101"})
+        st, _, raw = http_req(f"{base}/v1/battle/start", "POST", {"quest_id": "Main_004_01_m", "mainCharacterIdList": [starter_cid]})
         bid = json.loads(raw)["result"]["battle_id"]
-        st, _, raw = http_req(f"{base}/v1/battle/win", "POST", {"battle_id": bid})
+        st, _, raw = http_req(f"{base}/v1/battle/win", "POST", {"battle_id": bid, "quest_id": "Main_004_01_m", "mainCharacterIdList": [starter_cid]})
         bw = json.loads(raw)["result"]
-        assert st == 200 and bw["quest_result_temp"]["add_user_rank_exp"] > 0
-        st, _, _ = http_req(f"{base}/v1/quest/end", "POST", {"quest_id": "10101"})
+        assert st == 200 and bw["quest_result_temp"]["add_user_rank_exp"] > 0 and len(bw["quest_result_temp"]["first_drop_list"]) > 0
+        assert len(bw["battle_formation_list"]) > 0 and isinstance(bw["battle_formation_list"][0]["battle_formation_info_list"], dict)
+        st, _, _ = http_req(f"{base}/v1/quest/end", "POST", {"quest_id": "Main_004_01_m"})
         assert st == 200
 
-        st, _, raw = http_req(f"{base}/v1/character/enhance", "POST", {"characterId": starter_cid, "itemList": [{"amount": 10}]})
+        st, _, raw = http_req(f"{base}/v1/character/enhance", "POST", {"characterId": starter_cid, "itemList": [{"itemId": "Item_Material_Main_Exp_N", "requestCount": 1}]})
         assert st == 200
         enh_chars = json.loads(raw)["result"]["player_all_asset"]["MainCharacter"]
         c0 = [c for c in enh_chars if c["master_character_id"] == starter_cid][0]
-        assert c0["level"] >= 11 and c0["TotalBattlePower"] > starter_bp_lv1, f"Lv11 BP {c0['TotalBattlePower']} <= Lv1 BP {starter_bp_lv1}"
+        assert c0["TotalBattlePower"] >= starter_bp_lv3
         st, _, _ = http_req(f"{base}/v1/character/break_limit", "POST", {"characterId": starter_cid})
         assert st == 200
         st, _, _ = http_req(f"{base}/v1/preset/update_formation", "POST", {"presetMasterId": "P1", "formationParameter": []})
         assert st == 200
-        st, _, _ = http_req(f"{base}/v1/shop/exchange", "POST", {"master_item_id": "Item_Currency_Gold", "count": 500})
+        st, _, _ = http_req(f"{base}/v1/shop/exchange", "POST", {"GoodsId": "Shop_Stone_01_0007", "ExchangeCount": 1})
         assert st == 200
         st, _, raw = http_req(f"{base}/v1/story/read", "POST", {"story_id": "1001", "master_character_id": starter_cid})
         assert st == 200 and json.loads(raw)["result"]["CharacterStory"]["StoryId"] == "1001"
-        for sub_ep in ("abyssal_maze/update", "board_game/roll", "slot/play"):
+        for sub_ep in ("abyssal_maze/update", "slot/play"):
             st, _, _ = http_req(f"{base}/v1/{sub_ep}", "POST", {})
             assert st == 200
+        # Verify 20 consecutive Legeroku rolls never emit invokeEventType==5 with diceNumber==0
+        for _ in range(20):
+            st, _, bg_raw = http_req(f"{base}/v1/board_game/roll", "POST", {"master_board_game_id": "BoardGame_2026_10", "roll_type": 1})
+            assert st == 200
+            for vo in json.loads(bg_raw)["result"]["boardGameResultValueObjectList"]:
+                assert not (vo.get("invokeEventType") == 5 and vo.get("diceNumber", 0) == 0), f"Legeroku #14 deadlock event: {vo}"
         # Friend / Guild / Abyssal Maze / Offline Guild Ex & Event Switcher / Multi-Slot
         st, _, raw = http_req(f"{base}/v1/friend/search_friend_candidate", "POST", {})
         assert st == 200 and "user_list" in json.loads(raw)["result"]

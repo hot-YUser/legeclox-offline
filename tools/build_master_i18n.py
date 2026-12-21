@@ -64,7 +64,7 @@ TABLE_RULES = {
     "Character/CharacterProfileText.csv": (("CharacterID", "Index"), ("ProfileText",)),
     "Character/CharacterVoice.csv": (("CharacterID", "CueName"), ("VoiceName", "VoiceText", "VoiceText2")),
     "Chat/PublicChatRoom.csv": (("Id",), ("Title",)),
-    "ClassUp/ClassUpLevelParameter.csv": (("CostID",), ("ClassName", "EffectDescription")),
+    "ClassUp/ClassUpLevelParameter.csv": (("CharacterType", "SoldierType", "Level"), ("ClassName", "EffectDescription")),
     "Engage/EngageSkill.csv": (("CharacterID", "BeforeSkillGroupID", "AfterSkillGroupID"), ("EffectDescription",)),
     "EquipmentEnchant/AmuletSkillValue.csv": (("Grade", "SkillGroupId"), ("EffectDescription",)),
     "EquipmentEnchant/AmuletStatusValue.csv": (("Grade", "StatusType"), ("EffectDescription",)),
@@ -116,7 +116,7 @@ TABLE_RULES = {
     "Quest/SubQuest.csv": (("QuestId",), ("Name",)),
     "Quest/SubQuestGroupRelease.csv": (("QuestGroupId",), ("ReleaseConditionText",)),
     "Quest/TowerQuest.csv": (("QuestId",), ("Name",)),
-    "QuestCampaign/QuestCampaign.csv": (("QuestCampaignId",), ("Name", "Description")),
+    "QuestCampaign/QuestCampaign.csv": (("QuestCampaignId", "ContentFixedValue"), ("Name", "Description")),
     "Ranking/RankingSetting.csv": (("rankingId",), ("name", "description")),
     "ReceiveFragmentCampaign/ReceiveFragmentCampaign.csv": (("FragmentCampaignId",), ("Name", "Description")),
     "ReleaseContentsSetting/ReleaseContentsSetting.csv": (("No", "PartId"), ("ContentName",)),
@@ -130,7 +130,7 @@ TABLE_RULES = {
     "Story/StoryList.csv": (("StoryId",), ("StoryName",)),
     "TrainingBoard/AdditionalLinkNode.csv": (("NodeType",), ("Explanation", "ExceptionNodeName", "ExceptionExplanation")),
     "TrainingBoard/NodeType.csv": (("NodeType", "DefaultCharacterType"), ("NodeName",)),
-    "Tutorial/TutorialCommand.csv": (("TutorialID", "TutorialCommandType", "AdventureId", "SubTutorialType"), ("Text",)),
+    "Tutorial/TutorialCommand.csv": (("__GROUP_ORDINAL__", "TutorialID", "TutorialCommandType"), ("Text",)),
 }
 
 SKILL_LIST_TABLES = {
@@ -898,6 +898,45 @@ def merge_table(rel, jp_rows, loc_rows):
                     replaced += 1
         return replaced
 
+    # Special case: grouped ordinal alignment (e.g. Tutorial/TutorialCommand.csv)
+    # Aligns rows by ordinal index within each group column, verifying type column matches.
+    if len(key_cols) >= 2 and key_cols[0] == "__GROUP_ORDINAL__":
+        grp_col = key_cols[1]
+        chk_col = key_cols[2] if len(key_cols) >= 3 else None
+        if grp_col not in h_jp or grp_col not in h_loc:
+            return 0
+        if chk_col and (chk_col not in h_jp or chk_col not in h_loc):
+            return 0
+        t_pairs = [(h_jp.index(c), h_loc.index(c)) for c in txt_cols if c in h_jp and c in h_loc]
+        if not t_pairs:
+            return 0
+        gj_i, gl_i = h_jp.index(grp_col), h_loc.index(grp_col)
+        cj_i = h_jp.index(chk_col) if chk_col else -1
+        cl_i = h_loc.index(chk_col) if chk_col else -1
+        loc_groups = {}
+        for r in loc_rows[2:]:
+            if gl_i >= len(r):
+                continue
+            loc_groups.setdefault(r[gl_i], []).append(r)
+        jp_ord = {}
+        for r in jp_rows[2:]:
+            if gj_i >= len(r):
+                continue
+            gval = r[gj_i]
+            idx = jp_ord.get(gval, 0)
+            jp_ord[gval] = idx + 1
+            lg = loc_groups.get(gval)
+            if not lg or idx >= len(lg):
+                continue
+            lr = lg[idx]
+            if cj_i >= 0 and (cj_i >= len(r) or cl_i >= len(lr) or r[cj_i] != lr[cl_i]):
+                continue
+            for tj, tl in t_pairs:
+                if tj < len(r) and tl < len(lr) and lr[tl]:
+                    r[tj] = lr[tl]
+                    replaced += 1
+        return replaced
+
     if not all(c in h_jp and c in h_loc for c in key_cols):
         return 0
     t_pairs = [(h_jp.index(c), h_loc.index(c), c) for c in txt_cols if c in h_jp and c in h_loc]
@@ -908,11 +947,14 @@ def merge_table(rel, jp_rows, loc_rows):
     k_loc = [h_loc.index(c) for c in key_cols]
 
     loc_map = {}
+    fallback_map = {}
     for r in loc_rows[2:]:
         if max(k_loc) >= len(r):
             continue
         key = tuple(r[i] for i in k_loc)
         loc_map[key] = r
+        if rel == "QuestCampaign/QuestCampaign.csv":
+            fallback_map.setdefault(r[k_loc[0]], r)
 
     for r in jp_rows[2:]:
         if max(k_jp) >= len(r):
@@ -925,6 +967,8 @@ def merge_table(rel, jp_rows, loc_rows):
             if len(r) > t_pairs[0][0] and re.match(r"^-?\d+(?:\.\d+)?$", r[t_pairs[0][0]].strip()):
                 continue
         lr = loc_map.get(key)
+        if not lr and rel == "QuestCampaign/QuestCampaign.csv":
+            lr = fallback_map.get(r[k_jp[0]])
         if not lr:
             continue
         for cj, cl, cname in t_pairs:
@@ -1123,6 +1167,24 @@ def main():
                     rg_counts[sid] = rg_counts.get(sid, 0) + 1
             missing_rg_shops = [sid for sid in sorted(re_sh_set) if rg_counts.get(sid, 0) == 0]
             assert not missing_rg_shops, f"Re-Event shops with 0 goods in ReEventGoodsTable: {missing_rg_shops[:5]}"
+
+            # Verify TutorialCommand ordinal alignment & ClassUp Main-Shooter EffectDescription (Bug #9)
+            if lang != "ja":
+                _, v_tc = read_csv_bytes(vz.read("Tutorial/TutorialCommand.csv", pwd=PW))
+                tc_h = v_tc[1]
+                tc_tid, tc_txt = tc_h.index("TutorialID"), tc_h.index("Text")
+                ch1_texts = [r[tc_txt] for r in v_tc[2:] if r[tc_tid] == "Battle_Chapter01" and r[tc_txt].strip()]
+                assert len(ch1_texts) >= 10, f"Too few Battle_Chapter01 tutorial texts: {len(ch1_texts)}"
+                assert len(set(ch1_texts)) > len(ch1_texts) // 2, f"TutorialCommand text collision detected in {lang}"
+
+                _, v_cu = read_csv_bytes(vz.read("ClassUp/ClassUpLevelParameter.csv", pwd=PW))
+                cu_h = v_cu[1]
+                c_ct, c_st, c_lv, c_ed = cu_h.index("CharacterType"), cu_h.index("SoldierType"), cu_h.index("Level"), cu_h.index("EffectDescription")
+                for r in v_cu[2:]:
+                    if r[c_ct] == "1" and r[c_st] == "4" and r[c_lv] in ("1", "2", "3"):
+                        assert "沒有特殊效果" not in r[c_ed] and "No special" not in r[c_ed], (
+                            f"ClassUp Main Shooter lv={r[c_lv]} corrupted in {lang}: {r[c_ed]!r}"
+                        )
 
         raw_zip = open(out_zip, "rb").read()
         md5 = hashlib.md5(raw_zip).hexdigest()

@@ -1163,21 +1163,154 @@ func (gs *GameState) handlePresentReceive(w http.ResponseWriter, r *http.Request
 }
 
 func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request, p string) {
-	gs.mu.RLock()
+	body := readJSONBody(r)
+	gs.mu.Lock()
 	res := gs.resultMapLocked()
+	grantedItems := []map[string]any{}
+	updatedMissions := []any{}
+	updatedLimited := []any{}
+	updatedTotals := []any{}
+
+	switch p {
+	case "mission/receive_total_reward":
+		totIDs := strSliceFromAny(body["total_reward_id_list"])
+		if len(totIDs) == 0 {
+			totIDs = strSliceFromAny(body["missionTotalRewardIdList"])
+		}
+		totCat, _ := gs.Catalog["mission_total_rewards"].(map[string]any)
+		arr, _ := res["mission_total_reward_list"].([]any)
+		for _, trid := range totIDs {
+			if trid == "" {
+				continue
+			}
+			var entry map[string]any
+			for _, it := range arr {
+				if m, ok := it.(map[string]any); ok && strField(m, "beginner_mission_total_reward_id") == trid {
+					entry = m
+					break
+				}
+			}
+			alreadyRec := entry != nil && entry["is_received"] == true
+			if entry == nil {
+				entry = map[string]any{"beginner_mission_total_reward_id": trid, "is_received": true}
+				arr = append(arr, entry)
+			} else {
+				entry["is_received"] = true
+			}
+			if !alreadyRec && totCat != nil {
+				if tc, ok := totCat[trid].(map[string]any); ok {
+					if rid := strField(tc, "reward_id"); rid != "" {
+						for _, gi := range gs.resolveRewardIDLocked(rid, 1) {
+							if gm, ok2 := gi.(map[string]any); ok2 {
+								grantedItems = append(grantedItems, gm)
+							}
+						}
+					}
+				}
+			}
+			updatedTotals = append(updatedTotals, entry)
+		}
+		res["mission_total_reward_list"] = arr
+
+	case "mission/receive_limited_reward":
+		mids := strSliceFromAny(body["mission_id_list"])
+		mcat, _ := gs.Catalog["missions"].(map[string]any)
+		arr, _ := res["limited_mission_progress_list"].([]any)
+		for _, mid := range mids {
+			if mid == "" {
+				continue
+			}
+			var entry map[string]any
+			for _, it := range arr {
+				if m, ok := it.(map[string]any); ok && strField(m, "mission_id") == mid {
+					entry = m
+					break
+				}
+			}
+			alreadyRec := entry != nil && entry["is_received"] == true
+			if entry != nil {
+				entry["is_achieved"] = true
+				entry["is_received"] = true
+				updatedLimited = append(updatedLimited, entry)
+			}
+			if !alreadyRec && mcat != nil {
+				if mc, ok := mcat[mid].(map[string]any); ok {
+					if rid := strField(mc, "reward_id"); rid != "" {
+						for _, gi := range gs.resolveRewardIDLocked(rid, 1) {
+							if gm, ok2 := gi.(map[string]any); ok2 {
+								grantedItems = append(grantedItems, gm)
+							}
+						}
+					}
+				}
+			}
+		}
+		res["limited_mission_progress_list"] = arr
+
+	default: // mission/receive_reward
+		mids := strSliceFromAny(body["mission_id_list"])
+		mcat, _ := gs.Catalog["missions"].(map[string]any)
+		arr, _ := res["MissionProgressList"].([]any)
+		for _, mid := range mids {
+			if mid == "" {
+				continue
+			}
+			var entry map[string]any
+			for _, it := range arr {
+				if m, ok := it.(map[string]any); ok && strField(m, "MissionId") == mid {
+					entry = m
+					break
+				}
+			}
+			alreadyRec := entry != nil && entry["IsReceived"] == true
+			mtype := 2
+			rewID := ""
+			if mcat != nil {
+				if mc, ok := mcat[mid].(map[string]any); ok {
+					mtype = toInt(mc["type"], 2)
+					rewID = strField(mc, "reward_id")
+				}
+			}
+			if entry == nil {
+				entry = map[string]any{
+					"MissionId":   mid,
+					"Progress":    1,
+					"IsAchieved":  true,
+					"IsReceived":  true,
+					"MissionType": mtype,
+				}
+				arr = append(arr, entry)
+			} else {
+				entry["IsAchieved"] = true
+				entry["IsReceived"] = true
+			}
+			if !alreadyRec && rewID != "" {
+				for _, gi := range gs.resolveRewardIDLocked(rewID, 1) {
+					if gm, ok2 := gi.(map[string]any); ok2 {
+						grantedItems = append(grantedItems, gm)
+					}
+				}
+			}
+			updatedMissions = append(updatedMissions, entry)
+		}
+		res["MissionProgressList"] = arr
+	}
+
+	gs.enforceInfiniteCapsLocked()
+	_ = gs.saveUserDataLocked()
 	pa := gs.buildPlayerAllAssetLocked()
 	ud := res["UserData"]
-	gs.mu.RUnlock()
+	gs.mu.Unlock()
 	out := map[string]any{
-		"item_format_list":              []any{},
+		"item_format_list":              mergeItemFormats(grantedItems),
 		"present_item_format_list":      []any{},
 		"player_all_asset":              pa,
-		"MissionProgressList":           []any{},
-		"limited_mission_progress_list": []any{},
+		"MissionProgressList":           updatedMissions,
+		"limited_mission_progress_list": updatedLimited,
 		"userData":                      ud,
 	}
 	if p == "mission/receive_total_reward" {
-		out["mission_total_reward_list"] = []any{}
+		out["mission_total_reward_list"] = updatedTotals
 	}
 	writeJSON(w, 200, map[string]any{"result": out})
 	gs.addLog(r.Method, "/v1/"+p, 200)
@@ -1219,7 +1352,7 @@ func (gs *GameState) handleSubQuestSkipFilter(w http.ResponseWriter, r *http.Req
 	cur, _ := res["SubQuestSkipFilter"].(map[string]any)
 	if cur == nil {
 		cur = map[string]any{
-			"chapter_selections":            []any{1, 2, 3, 4},
+			"chapter_selections":            []any{},
 			"item_tool_stamina_enabled_r":   true,
 			"item_tool_stamina_enabled_sr":  true,
 			"normal_skip_count":             0,
@@ -1260,33 +1393,16 @@ func (gs *GameState) handleSubQuestSkipFilter(w http.ResponseWriter, r *http.Req
 
 func (gs *GameState) handleContentsReleaseRead(w http.ResponseWriter, r *http.Request) {
 	body := readJSONBody(r)
-	gs.mu.Lock()
-	res := gs.resultMapLocked()
-	existing := map[int]bool{}
-	out := []int{}
-	if arr, ok := res["contents_release_read_list"].([]any); ok {
-		for _, v := range arr {
-			n := toInt(v, 0)
-			if n > 0 && !existing[n] {
-				existing[n] = true
-				out = append(out, n)
-			}
-		}
-	}
+	reqIDs := []int{}
 	if reqArr, ok := body["content_id"].([]any); ok {
 		for _, v := range reqArr {
-			n := toInt(v, 0)
-			if n > 0 && !existing[n] {
-				existing[n] = true
-				out = append(out, n)
+			if n := toInt(v, 0); n > 0 {
+				reqIDs = append(reqIDs, n)
 			}
 		}
 	}
-	anyOut := make([]any, len(out))
-	for i, n := range out {
-		anyOut[i] = n
-	}
-	res["contents_release_read_list"] = anyOut
+	gs.mu.Lock()
+	out := gs.markContentsReleaseReadLocked(reqIDs...)
 	_ = gs.saveUserDataLocked()
 	gs.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"result": map[string]any{

@@ -332,6 +332,30 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 	p := r.URL.Path
 
 	switch p {
+	case "/offline/slot/active":
+		gs.mu.RLock()
+		slotID := "slot_1"
+		epoch := 1
+		mode := gs.Cfg.SaveMode
+		if gs.Slots != nil && gs.Slots.ActiveSlotID != "" {
+			slotID = gs.Slots.ActiveSlotID
+			if sm := gs.findSlotMetaLocked(slotID); sm != nil {
+				if sm.PrefsEpoch > 0 {
+					epoch = sm.PrefsEpoch
+				}
+				if sm.Mode != "" {
+					mode = sm.Mode
+				}
+			}
+		}
+		gs.mu.RUnlock()
+		writeJSON(w, 200, map[string]any{
+			"slot_id":     slotID,
+			"prefs_epoch": epoch,
+			"mode":        mode,
+		})
+		return
+
 	case "/offline/guild_ex/state":
 		gs.mu.Lock()
 		sid := gs.activeGuildExScheduleLocked()
@@ -1195,34 +1219,7 @@ func (gs *GameState) handleTutorialProgress(w http.ResponseWriter, r *http.Reque
 	stage := intField(body, 0, "tutorialProgressType", "tutorial_progress_type", "stage")
 
 	gs.mu.Lock()
-	res := gs.resultMapLocked()
-	// TutorialProgressType: Savepoint4=4 (or 5 if Null=0), Savepoint15=15, Done=100 (or 17)
-	// Grant SAVEPOINT_4 as soon as stage >= 4 and SAVEPOINT_15 as soon as stage >= 15.
-	if stage >= 4 {
-		gs.grantTutorialSavePointLocked("SAVEPOINT_4")
-	}
-	if stage >= 15 {
-		gs.grantTutorialSavePointLocked("SAVEPOINT_15")
-	}
-	endTime := int64(0)
-	isDone := (stage >= 17 || stage == 100)
-	if isDone {
-		stage = 100
-		endTime = time.Now().Unix()
-		gs.recordQuestClearLocked("Main_001_01_m", 1)
-	}
-	tp := map[string]any{
-		"Stage":           stage,
-		"TutorialEndTime": endTime,
-	}
-	res["TutorialProgress"] = tp
-	if ud, ok := res["UserData"].(map[string]any); ok {
-		ud["tutorialStage"] = stage
-		ud["tutorialCheck"] = isDone
-		if isDone && strField(ud, "worldMapNodeId") == "1" {
-			ud["worldMapNodeId"] = "2"
-		}
-	}
+	tp := gs.advanceTutorialStageLocked(stage)
 	_ = gs.saveUserDataLocked()
 	pa := gs.buildPlayerAllAssetLocked()
 	gs.mu.Unlock()
@@ -1270,10 +1267,36 @@ func (gs *GameState) handleTutorialSkip(w http.ResponseWriter, r *http.Request) 
 	if ud != nil {
 		ud["tutorialStage"] = 100
 		ud["tutorialCheck"] = true
+		// Official GroundRule.csv: AfterSkipUserRank=3, AfterSkipUserExp=30
+		if toInt(ud["level"], 1) < 3 {
+			ud["level"] = 3
+			ud["exp"] = 30
+		}
 		if curNode := strField(ud, "worldMapNodeId"); curNode == "" || curNode == "1" || curNode == "2" {
 			ud["worldMapNodeId"] = "5"
 		}
 	}
+	// Official GroundRule.csv: AfterSkipHeroLevel/JeanneLevel/MichaelLevel = 3 (Exp = 41)
+	for _, cid := range []string{"Ch000100101", "Ch000200102", "Ch004900204"} {
+		if ch, isSupp := gs.findCharLocked(cid, 0); ch != nil {
+			if toInt(ch["level"], 1) < 3 {
+				ch["level"] = 3
+				ch["exp"] = 41
+				gs.recalcCharStatusLocked(ch, isSupp)
+			}
+		}
+	}
+	// Official GroundRule.csv: AfterSkipAcquireItem = Reward_Tutorial_Skip_001 (idempotent once per save)
+	skipClaimed, _ := res["offline_tutorial_skip_rewarded"].(bool)
+	if !skipClaimed {
+		gs.resolveRewardIDLocked("Reward_Tutorial_Skip_001", 1)
+		res["offline_tutorial_skip_rewarded"] = true
+	}
+	// Mark tutorial-skipped Chapter 1-3 unlocks (WorldMap=50, CharaQuest=500, MainCh2=1, MyPage=100) read
+	// so skipping tutorial does not emit stale unlock popups.
+	gs.markContentsReleaseReadLocked(50, 500, 1, 100)
+	gs.evaluateUnlockContentsLocked()
+	gs.enforceInfiniteCapsLocked()
 	aren, _ := gs.findCharLocked("Ch000100101", 0)
 	jeanne, _ := gs.findCharLocked("Ch000200102", 0)
 	michael, _ := gs.findCharLocked("Ch004900204", 0)

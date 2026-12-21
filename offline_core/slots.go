@@ -16,6 +16,7 @@ type SaveSlotMeta struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	Mode       string `json:"mode"` // "full_max" or "fresh"
+	PrefsEpoch int    `json:"prefs_epoch"`
 	PlayerName string `json:"player_name"`
 	Rank       int    `json:"rank"`
 	MainChars  int    `json:"main_chars"`
@@ -134,6 +135,11 @@ func (gs *GameState) initSlotsLocked() error {
 				idx.NextSeq = len(idx.Slots) + 1
 			}
 			gs.Slots = &idx
+			for _, s := range gs.Slots.Slots {
+				if s.PrefsEpoch <= 0 {
+					s.PrefsEpoch = 1
+				}
+			}
 			if gs.findSlotMetaLocked(gs.Slots.ActiveSlotID) == nil {
 				gs.Slots.ActiveSlotID = gs.Slots.Slots[0].ID
 			}
@@ -175,11 +181,12 @@ func (gs *GameState) initSlotsLocked() error {
 		NextSeq:      2,
 		Slots: []*SaveSlotMeta{
 			{
-				ID:        "slot_1",
-				Name:      slotName,
-				Mode:      mode,
-				CreatedAt: now,
-				UpdatedAt: now,
+				ID:         "slot_1",
+				Name:       slotName,
+				Mode:       mode,
+				PrefsEpoch: 1,
+				CreatedAt:  now,
+				UpdatedAt:  now,
 			},
 		},
 	}
@@ -221,6 +228,14 @@ func (gs *GameState) loadActiveSlotFromDiskLocked() error {
 		_ = json.Unmarshal(b, &gs.GachaHist)
 	}
 	gs.Cfg.SaveMode = sm.Mode
+	gs.Cfg.UnlimitedStamina = true
+	gs.enforceInfiniteCapsLocked()
+	if _, bumpEpoch := gs.sanitizeFreshTutorialStateLocked(); bumpEpoch {
+		if sm.PrefsEpoch <= 0 {
+			sm.PrefsEpoch = 1
+		}
+		sm.PrefsEpoch++
+	}
 	gs.refreshActiveSlotSummaryLocked()
 	_ = gs.saveUserDataLocked()
 	_ = gs.saveSlotsIndexLocked()
@@ -238,6 +253,7 @@ func (gs *GameState) listSlotsLocked() []map[string]any {
 			"id":          s.ID,
 			"name":        s.Name,
 			"mode":        s.Mode,
+			"prefs_epoch": s.PrefsEpoch,
 			"player_name": s.PlayerName,
 			"rank":        s.Rank,
 			"main_chars":  s.MainChars,
@@ -337,6 +353,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			ID:         newID,
 			Name:       name,
 			Mode:       mode,
+			PrefsEpoch: 1,
 			PlayerName: pn,
 			Rank:       rk,
 			MainChars:  mc,
@@ -350,7 +367,8 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			gs.UserData = seedObj
 			gs.GachaHist = []any{}
 			gs.Cfg.SaveMode = mode
-			gs.Cfg.UnlimitedStamina = (mode != "fresh")
+			gs.Cfg.UnlimitedStamina = true
+			gs.enforceInfiniteCapsLocked()
 			gs.syncDefaultPlayerNameLocked()
 			_ = gs.saveUserDataLocked()
 			gs.refreshActiveSlotSummaryLocked()
@@ -390,7 +408,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			gs.Cfg.SaveMode = target.Mode
-			gs.Cfg.UnlimitedStamina = (target.Mode != "fresh")
+			gs.Cfg.UnlimitedStamina = true
 			_ = gs.saveConfigLocked()
 			gs.writeHookIniLocked()
 		}
@@ -449,6 +467,10 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			mode = "full_max"
 		}
 		sm.Mode = mode
+		if sm.PrefsEpoch <= 0 {
+			sm.PrefsEpoch = 1
+		}
+		sm.PrefsEpoch++
 		seedFile := "full_max_user_data.json"
 		if mode == "fresh" {
 			seedFile = "fresh_start_user_data.json"
@@ -471,7 +493,8 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			gs.UserData = seedObj
 			gs.GachaHist = []any{}
 			gs.Cfg.SaveMode = mode
-			gs.Cfg.UnlimitedStamina = (mode != "fresh")
+			gs.Cfg.UnlimitedStamina = true
+			gs.enforceInfiniteCapsLocked()
 			gs.syncDefaultPlayerNameLocked()
 			_ = gs.saveUserDataLocked()
 			gs.refreshActiveSlotSummaryLocked()

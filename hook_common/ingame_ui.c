@@ -1688,6 +1688,7 @@ static int detect_pending_gx_battle_from_cache(void) {
 // 1a. BattleScene.BattleController.SetupModelRoot() — arms g_in_gx_battle BEFORE ModelRoot.SetupPartyModel() builds units!
 static void hook_BattleController_SetupModelRoot(void* self, void* method) {
     (void)method;
+    hook_common_on_battle_setup();
     clear_gx_battle_state();
     int is_gx = detect_pending_gx_battle_from_cache();
     if (is_gx) {

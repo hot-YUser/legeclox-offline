@@ -187,8 +187,7 @@ func (gs *GameState) serveAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	platform := strings.ToLower(parts[0]) // "winr" or "dgs"
-	relPath := strings.TrimPrefix(filepath.Clean("/"+parts[1]), "/")
-	relSlash := filepath.ToSlash(relPath)
+	relSlash := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+parts[1])), "/")
 
 	gs.mu.RLock()
 	lang := gs.langKey(gs.Cfg.Language)
@@ -271,8 +270,7 @@ func miscContentType(rel string) string {
 }
 
 func (gs *GameState) serveMisc(w http.ResponseWriter, r *http.Request) {
-	rel := strings.TrimPrefix(filepath.Clean("/"+strings.TrimPrefix(r.URL.Path, "/misc/")), "/")
-	relSlash := filepath.ToSlash(rel)
+	relSlash := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+strings.TrimPrefix(r.URL.Path, "/misc/"))), "/")
 	relFS := filepath.FromSlash(relSlash)
 	gs.mu.RLock()
 	lang := gs.langKey(gs.Cfg.Language)

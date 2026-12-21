@@ -128,8 +128,13 @@ type GameState struct {
 	Era          *EraCatalog    // auto-derived Guild Ex 1-57 schedules, char/equip/amulet versions, 125 events
 	Slots       *SlotsIndex    // multi-slot save manager index
 	GachaRatios map[string]any // bundled 92 live-captured official gacha providing ratios
-	ActiveBtl   map[string]string // battleId -> questId
-	LogBuf      []RequestLogEntry
+	ActiveBtl           map[string]string // battleId -> questId
+	LastBattleWinQID    string            // questId just cleared by battle/win so trailing quest/end does not double-count
+	LastClearedQuest    map[string]any    // populated by battle/win for immediate user/update_user_data sync
+	PendingAchievements []any
+	PendingTrials       []any
+	PendingUnlocks      []int
+	LogBuf              []RequestLogEntry
 	MasterCache map[string][]byte // cacheKey -> raw master_load_{lang}.json bytes
 	Packs       *PackManager
 }
@@ -310,6 +315,7 @@ func (gs *GameState) loadSeedLocked(mode string) error {
 		return fmt.Errorf("parse seed %s: %w", seedFile, err)
 	}
 	gs.UserData = obj
+	gs.enforceInfiniteCapsLocked()
 	return gs.saveUserDataLocked()
 }
 

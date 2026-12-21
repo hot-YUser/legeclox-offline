@@ -70,6 +70,7 @@ void* hook_common_find_image(const char* target_name);
 void  hook_common_install_all(void* il2cpp_lib);
 int   hook_common_is_installed(void);
 int   hook_common_str_to_utf8(void* il2cpp_str, char* out, size_t out_sz);
+void  hook_common_on_battle_setup(void);
 void  ingame_ui_bind_extra_symbols(void* il2cpp_lib);
 void  ingame_ui_install_hooks(void* app_img, void* core_img);
 

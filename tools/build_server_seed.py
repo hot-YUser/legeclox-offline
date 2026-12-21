@@ -478,7 +478,16 @@ def compute_exact_status(
     return sl, bp
 
 
-def make_main_char(uid, cid, tables, engaged_set, maxed=True):
+def initial_star_for_rarity(rarity):
+    # Official GroundRule.csv: StarInitialCountOfRarity_{N=1, R=1, SR=2, SSR=3, UR=3}
+    if rarity >= 4:
+        return 3
+    if rarity == 3:
+        return 2
+    return 1
+
+
+def make_main_char(uid, cid, tables, engaged_set, maxed=True, rarity=4):
     if maxed:
         lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 4
         sl, bp = compute_exact_status(
@@ -487,7 +496,7 @@ def make_main_char(uid, cid, tables, engaged_set, maxed=True):
             is_engaged=(cid in engaged_set),
         )
     else:
-        lv, exp, bl, fav, fav_exp, cls_lv = 1, 0, 1, 1, 0, 0
+        lv, exp, bl, fav, fav_exp, cls_lv = 1, 0, initial_star_for_rarity(rarity), 1, 0, 0
         sl, bp = compute_exact_status(
             tables, cid, True, lv, bl, fav, cls_lv, mr=0,
             tb_max_board=0, mb_ver_limit="", lm_max_group=0, tenmei_lv=0,
@@ -516,7 +525,7 @@ def make_main_char(uid, cid, tables, engaged_set, maxed=True):
     }
 
 
-def make_support_char(uid, cid, tables, maxed=True):
+def make_support_char(uid, cid, tables, maxed=True, rarity=4):
     if maxed:
         lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 4
         sl, bp = compute_exact_status(
@@ -525,7 +534,7 @@ def make_support_char(uid, cid, tables, maxed=True):
             is_engaged=False,
         )
     else:
-        lv, exp, bl, fav, fav_exp, cls_lv = 1, 0, 1, 1, 0, 0
+        lv, exp, bl, fav, fav_exp, cls_lv = 1, 0, initial_star_for_rarity(rarity), 1, 0, 0
         sl, bp = compute_exact_status(
             tables, cid, False, lv, bl, fav, cls_lv, mr=0,
             tb_max_board=0, mb_ver_limit="", lm_max_group=0, tenmei_lv=0,
@@ -699,6 +708,7 @@ def build_master_load_for_lang(
     ratios_bundle,
     valid_item_ids=None,
     fileinfo_paths=None,
+    jp_reward_csvs=None,
 ):
     data = json.load(open(src_path, "r", encoding="utf-8"))
     mg = data["result"]["master_gacha"]
@@ -1052,18 +1062,111 @@ def build_master_load_for_lang(
     if valid_item_ids:
         used_btns = {di["button_setting"] for di in mg.get("gacha_detail_info", []) if di.get("gacha_id") in active_gids}
         for btn in mg.get("gacha_button_setting", []):
-            if btn.get("button_setting") not in used_btns:
+            bid = btn.get("button_id") or btn.get("button_setting") or ""
+            if bid not in used_btns:
                 continue
-            for cost_key in ("cost_item", "cost_item_format", "substitute_item"):
-                ci = btn.get(cost_key)
-                if isinstance(ci, dict) and ci.get("sheet_type") == 1 and ci.get("master_id"):
-                    mid = ci["master_id"]
-                    assert mid in valid_item_ids, f"[Gacha Invariant] Missing cost item {mid} for button {btn.get('button_setting')}"
+            ci = btn.get("price")
+            if isinstance(ci, dict) and ci.get("sheet_type") == 1 and ci.get("master_id"):
+                mid = ci["master_id"]
+                assert mid in valid_item_ids, f"[Gacha Invariant] Missing cost item {mid} for button {bid}"
+
+    # 5. Merge JP 5.1.0 official Reward/*.csv into master_reward so JP 4.4-5.1 events
+    #    (e.g. Eve_Story_115) & Legeroku BoardGame_2026_10 totalpoint rewards never throw NRE.
+    added_rl = added_dec = added_rnd = added_disp = 0
+    if jp_reward_csvs:
+        mr = data["result"].setdefault("master_reward", {})
+        rl_list = mr.setdefault("reward_list", [])
+        dec_list = mr.setdefault("decision_reward_table", [])
+        rnd_list = mr.setdefault("random_reward_table", [])
+        disp_list = mr.setdefault("display_reward_table", [])
+
+        seen_rl = {
+            (x.get("reward_id", ""), int(x.get("reward_type", 0) or 0), x.get("reward_table_id", ""))
+            for x in rl_list
+        }
+        for r in jp_reward_csvs["reward_list"]:
+            rid = (r.get("RewardId") or "").strip()
+            rtid = (r.get("RewardTableId") or "").strip()
+            rtype = safe_int(r.get("RewardType"), 1)
+            if not rid or not rtid:
+                continue
+            k = (rid, rtype, rtid)
+            if k not in seen_rl:
+                seen_rl.add(k)
+                rl_list.append({"reward_id": rid, "reward_type": rtype, "reward_table_id": rtid})
+                added_rl += 1
+
+        seen_dec_ids = {x.get("reward_id", "") for x in dec_list if x.get("reward_id")}
+        for r in jp_reward_csvs["decision"]:
+            rtid = (r.get("RewardTableId") or "").strip()
+            mid = (r.get("RewardItemId") or "").strip()
+            if not rtid or not mid or rtid in seen_dec_ids:
+                continue
+            act = (r.get("ActivateDateTime") or "").strip() or None
+            dec_list.append({
+                "reward_id": rtid,
+                "reward": {
+                    "sheet_type": safe_int(r.get("SheetType"), 1),
+                    "master_id": mid,
+                    "amount": safe_int(r.get("Count"), 1),
+                    "activate": act,
+                },
+            })
+            added_dec += 1
+
+        seen_rnd_ids = {x.get("reward_id", "") for x in rnd_list if x.get("reward_id")}
+        for r in jp_reward_csvs["random"]:
+            rtid = (r.get("RewardTableId") or "").strip()
+            mid = (r.get("RewardItemId") or "").strip()
+            if not rtid or not mid or rtid in seen_rnd_ids:
+                continue
+            act = (r.get("ActivateDateTime") or "").strip() or None
+            rnd_list.append({
+                "reward_id": rtid,
+                "reward": {
+                    "sheet_type": safe_int(r.get("SheetType"), 1),
+                    "master_id": mid,
+                    "amount": safe_int(r.get("Count"), 1),
+                    "activate": act,
+                },
+            })
+            added_rnd += 1
+
+        seen_disp_ids = {x.get("reward_id", "") for x in disp_list if x.get("reward_id")}
+        for r in jp_reward_csvs["display"]:
+            rtid = (r.get("RewardTableId") or "").strip()
+            mid = (r.get("RewardItemId") or "").strip()
+            if not rtid or not mid or rtid in seen_disp_ids:
+                continue
+            act = (r.get("ActivateDateTime") or "").strip() or None
+            disp_list.append({
+                "reward_id": rtid,
+                "reward": {
+                    "sheet_type": safe_int(r.get("SheetType"), 1),
+                    "master_id": mid,
+                    "amount": safe_int(r.get("Count"), 0),
+                    "activate": act,
+                },
+            })
+            added_disp += 1
+
+        # Hard invariants for JP 4.4-5.1 event & Legeroku reward completeness (Bug #3 & #8)
+        rl_tables_by_id = {}
+        for x in rl_list:
+            rl_tables_by_id.setdefault(x.get("reward_id", ""), []).append(x.get("reward_table_id", ""))
+        all_dec_ids = {x.get("reward_id", "") for x in dec_list}
+        for i in range(1, 6):
+            bg_rid = f"Reward_BoardGame_027_Totalpoint_{i:03d}"
+            tids = rl_tables_by_id.get(bg_rid, [])
+            assert tids and all(t in all_dec_ids for t in tids), f"[Reward Invariant] Missing {bg_rid} -> {tids}"
+        ev115_ids = [rid for rid in rl_tables_by_id if rid.startswith("Reward_Event_Story_115_")]
+        assert len(ev115_ids) >= 50, f"[Reward Invariant] Missing Reward_Event_Story_115_* ({len(ev115_ids)})"
 
     print(
         f"  [master_load/{lang}] groups={len(mg['gacha_group'])}, "
         f"backfilled_blank={backfilled_blank}, synthesized_fsp={synthesized_fsp}, "
-        f"synthesized_display_parts={synthesized_dp} (invariants PASS)"
+        f"synthesized_display_parts={synthesized_dp}, "
+        f"merged_rewards=+{added_rl}/+{added_dec}/+{added_rnd}/+{added_disp} (invariants PASS)"
     )
     return data
 
@@ -1106,6 +1209,31 @@ def main():
     am_lv_up = read_csv_dicts(zf, "Fusion/AmuletLevelUp.csv")
     bg_detail_csv = read_csv_dicts(zf, "BoardGame/BoardGameDetailData.csv")
     bg_event_csv = read_csv_dicts(zf, "BoardGame/BoardGameEventData.csv")
+    bg_total_reward_csv = read_csv_dicts(zf, "BoardGame/BoardGameTotalReward.csv")
+    jp_reward_csvs = {
+        "reward_list": read_csv_dicts(zf, "Reward/RewardList.csv"),
+        "decision": read_csv_dicts(zf, "Reward/DecisionRewardTable.csv"),
+        "random": read_csv_dicts(zf, "Reward/RandomRewardTable.csv"),
+        "display": read_csv_dicts(zf, "Reward/DisplayRewardTable.csv"),
+        "box": read_csv_dicts(zf, "Reward/RewardBoxTable.csv"),
+    }
+    user_rank_lv_csv = read_csv_dicts(zf, "Fusion/UserRankLevelUp.csv")
+    char_lv_csv = read_csv_dicts(zf, "Fusion/CharacterLevelUp.csv")
+    fav_lv_csv = read_csv_dicts(zf, "Fusion/FavoriteLevelUp.csv")
+    mat_list_csv = read_csv_dicts(zf, "Item/MaterialList.csv")
+    frag_list_csv = read_csv_dicts(zf, "Item/FragmentList.csv")
+    frag_exch_csv = read_csv_dicts(zf, "Fusion/FragmentExchange.csv")
+    pack_item_csv = read_csv_dicts(zf, "Item/PackItemList.csv")
+    shop_goods_csv = read_csv_dicts(zf, "Shop/GoodsTable.csv")
+    shop_ev_goods_csv = read_csv_dicts(zf, "Shop/EventGoodsTable.csv")
+    shop_guild_goods_csv = read_csv_dicts(zf, "Shop/GuildGoodsTable.csv")
+    # Use generated master_ja.zip ReEventGoodsTable.csv if present so newly appended Re-Event goods are included!
+    gen_ja_mzip = "$LEGECLO_OFFLINE_DIR/generated/master/master_ja.zip"
+    if os.path.exists(gen_ja_mzip):
+        with zipfile.ZipFile(gen_ja_mzip) as zgj:
+            shop_re_goods_csv = read_csv_dicts(zgj, "Shop/ReEventGoodsTable.csv")
+    else:
+        shop_re_goods_csv = read_csv_dicts(zf, "Shop/ReEventGoodsTable.csv")
     norm_missions = read_csv_dicts(zf, "Mission/NormalMissionContent.csv")
     beg_missions = read_csv_dicts(zf, "Mission/BeginnerMissionContent.csv")
     beg_total_rewards = read_csv_dicts(zf, "Mission/BeginnerMissionTotalReward.csv")
@@ -1114,6 +1242,8 @@ def main():
     rel_contents = read_csv_dicts(zf, "ReleaseContentsSetting/ReleaseContentsSetting.csv")
     char_talents = read_csv_dicts(zf, "Character/CharacterTalentSkill.csv")
     tut_savepoints_csv = read_csv_dicts(zf, "Tutorial/TutorialSavePoint.csv")
+    joined_rewards_csv = read_csv_dicts(zf, "JoinedReword/JoinedReword.csv")
+    ground_rule_csv = read_csv_dicts(zf, "GroundRule/GroundRule.csv")
     eq_list_csv = read_csv_dicts(zf, "Item/EquipmentList.csv")
     am_list_csv = read_csv_dicts(zf, "Item/AmuletList.csv")
     guild_ex_sched_csv = read_csv_dicts(zf, "Guild/GuildQuestExSchedule.csv")
@@ -1162,16 +1292,16 @@ def main():
     status_tables = build_status_tables(zf, char_by_id, main_init, supp_init, all_main_ids, all_supp_ids)
     engaged_set = {e["CharacterID"].strip() for e in engages if e.get("CharacterID", "").strip()}
 
-    full_mains = [make_main_char(10000 + i, cid, status_tables, engaged_set, maxed=True) for i, cid in enumerate(all_main_ids)]
-    full_supps = [make_support_char(20000 + i, cid, status_tables, maxed=True) for i, cid in enumerate(all_supp_ids)]
+    full_mains = [make_main_char(10000 + i, cid, status_tables, engaged_set, maxed=True, rarity=safe_int(char_by_id[cid].get("Rarity"), 4)) for i, cid in enumerate(all_main_ids)]
+    full_supps = [make_support_char(20000 + i, cid, status_tables, maxed=True, rarity=safe_int(char_by_id[cid].get("Rarity"), 4)) for i, cid in enumerate(all_supp_ids)]
 
     # Starter characters for Fresh Start mode (Allen, Jeanne, Arthur/first 4 mains + 2 supports)
     starter_mains_ids = [cid for cid in ["Ch000100101", "Ch000200102", "Ch000300101", "Ch000400101"] if cid in main_init]
     if len(starter_mains_ids) < 4:
         starter_mains_ids = all_main_ids[:4]
     starter_supps_ids = all_supp_ids[:2]
-    fresh_mains = [make_main_char(10000 + i, cid, status_tables, engaged_set, maxed=False) for i, cid in enumerate(starter_mains_ids)]
-    fresh_supps = [make_support_char(20000 + i, cid, status_tables, maxed=False) for i, cid in enumerate(starter_supps_ids)]
+    fresh_mains = [make_main_char(10000 + i, cid, status_tables, engaged_set, maxed=False, rarity=safe_int(char_by_id[cid].get("Rarity"), 4)) for i, cid in enumerate(starter_mains_ids)]
+    fresh_supps = [make_support_char(20000 + i, cid, status_tables, maxed=False, rarity=safe_int(char_by_id[cid].get("Rarity"), 4)) for i, cid in enumerate(starter_supps_ids)]
 
     # Build all_character_max_status_list (for character encyclopedia / gacha preview)
     all_char_max_status = []
@@ -1335,13 +1465,21 @@ def main():
     # Engaged character IDs (all 244 engageable characters)
     engaged_ids = sorted({e["CharacterID"].strip() for e in engages if e.get("CharacterID", "").strip()})
 
+    # Map QuestGroupId -> EventId so event quests credit event points properly
+    ev_by_qgroup = {}
+    for e in events:
+        qg = (e.get("QuestGroupId") or "").strip()
+        eid = (e.get("EventId") or "").strip()
+        if qg and eid:
+            ev_by_qgroup[qg] = eid
+
     # All Quests across all quest tables unlocked & cleared
     quest_tables = [
         (1, "Quest/MainQuest.csv", "QuestId"),
         (2, "Quest/SubQuest.csv", "QuestId"),
         (3, "Quest/InvasionQuest.csv", "QuestId"),
         (4, "Quest/SpQuest.csv", "QuestId"),
-        (5, "Character/CharacterQuest.csv", "QuestId"),
+        (5, "Quest/QuestCharacterQuest.csv", "QuestId"),
         (6, "Quest/TowerQuest.csv", "QuestId"),
         (8, "Quest/EventQuest.csv", "QuestId"),
         (9, "Quest/GuildQuest.csv", "QuestId"),
@@ -1371,14 +1509,32 @@ def main():
                 "DailySkipCount": 0,
                 "DailyItemUseCount": 0,
             })
-            quest_catalog[qid] = {
+            qg = (r.get("QuestGroupId") or "").strip()
+            q_entry = {
                 "type": qtype,
-                "battle_id": r.get("BattleId") or r.get("BattleID") or "",
-                "stamina": safe_int(r.get("Stamina") or r.get("NeedStamina"), 0),
-                "player_exp": safe_int(r.get("PlayerExp") or r.get("GetPlayerExp"), 100),
-                "chara_exp": safe_int(r.get("CharacterExp") or r.get("GetCharaExp"), 200),
-                "gold": safe_int(r.get("Gold") or r.get("GetGold"), 1000),
+                "group_id": qg,
+                "battle_id": (r.get("BattleId") or r.get("BattleID") or r.get("BattleIdList") or "").strip(),
+                "stamina": safe_int(r.get("ConsumeStamina"), 0),
+                "player_exp": safe_int(r.get("AcquirePlayerRankExp"), 0),
+                "chara_exp": safe_int(r.get("AcquireExp"), 0),
+                "gold": safe_int(r.get("AcquireGold"), 0),
             }
+            drid = (r.get("DropRewardId") or "").strip()
+            frid = (r.get("FirstClearRewardId") or "").strip()
+            dyrid = (r.get("DailyRewardId") or "").strip()
+            if drid:
+                q_entry["drop_reward_id"] = drid
+            if frid:
+                q_entry["first_reward_id"] = frid
+            if dyrid:
+                q_entry["daily_reward_id"] = dyrid
+            if qtype == 1:
+                q_entry["part"] = safe_int(r.get("Part"), 0)
+                q_entry["chapter"] = safe_int(r.get("Chapter"), 0)
+                q_entry["section"] = safe_int(r.get("Section"), 0)
+            if qg and qg in ev_by_qgroup:
+                q_entry["event_id"] = ev_by_qgroup[qg]
+            quest_catalog[qid] = q_entry
 
     # All Missions marked Achieved + Received (ZERO red dots while keeping top-left entrances intact!)
     # Official IL2CPP UserAssetMissionDataStore.UpdateUserMissionList:
@@ -1622,7 +1778,7 @@ def main():
                     "exp": 120312 if maxed else 0,
                     "master_rank": len(jewel_list) if maxed else 0,
                     "maxStamina": 240 if maxed else 100,
-                    "stamina": 9999 if maxed else 100,
+                    "stamina": 9999,
                     "lastStaminaRecoverUnixTime": NOW_UNIX,
                     "recoverGemDailyCount": 0,
                     "cheatOffSetTime": 0,
@@ -1659,7 +1815,7 @@ def main():
                     "amulet_list": amulet_list if maxed else [],
                     "AllItemList": all_items_full if maxed else [
                         {"master_item_id": "Item_Stone_Free", "amount": 3000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
-                        {"master_item_id": "Item_Stone_Paid", "amount": 0, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                        {"master_item_id": "Item_Stone_Paid", "amount": 999999, "has_expired_at": False, "expired_at": 0, "has_locked": False},
                         {"master_item_id": "Item_Currency_Gold", "amount": 10000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
                         {"master_item_id": "Item_MyPageBackground_0000", "amount": 1, "has_expired_at": False, "expired_at": 0, "has_locked": False},
                         {"master_item_id": "Item_MyPageBGM_0000", "amount": 1, "has_expired_at": False, "expired_at": 0, "has_locked": False},
@@ -1719,11 +1875,11 @@ def main():
                 },
                 "TodayReceivedFragmentList": [],
                 "xgHttpStatus": 200,
-                "paidStoneBalance": 999999 if maxed else 0,
+                "paidStoneBalance": 999999,
                 "freeStoneBalance": 999999 if maxed else 3000,
                 "is_new_one_time_operation": False,
                 "SubQuestSkipFilter": {
-                    "chapter_selections": [1, 2, 3, 4],
+                    "chapter_selections": [],
                     "item_tool_stamina_enabled_r": True,
                     "item_tool_stamina_enabled_sr": True,
                     "normal_skip_count": 0,
@@ -1990,9 +2146,19 @@ def main():
             "event_id": eid,
             "event_type": safe_int(ev.get("InvokedEventType"), 0),
             "item_id": ev.get("DisplayItemId", "").strip(),
+            "reward_id": ev.get("ReceiveRewardId", "").strip(),
             "unique_value": ev.get("UniqueValue", "").strip(),
         })
     bg_2026_10_spaces.sort(key=lambda x: x["index"])
+    bg_2026_10_total_rewards = sorted(
+        [
+            {"point": safe_int(r.get("BoardGamePoint"), 0), "reward_id": (r.get("RewardId") or "").strip()}
+            for r in bg_total_reward_csv
+            if (r.get("BoardGameId") or "").strip() == "BoardGame_2026_10" and safe_int(r.get("BoardGamePoint"), 0) > 0
+        ],
+        key=lambda x: x["point"],
+    )
+    assert len(bg_2026_10_total_rewards) == 5, f"Expected 5 BoardGame_2026_10 total rewards, got {len(bg_2026_10_total_rewards)}"
 
     # Build first_table_id -> gacha_group_id map (incl. JP 4.5-4.23 NPicks)
     first_table_to_group = {}
@@ -2332,26 +2498,6 @@ def main():
         f"skill_costs={len(skill_costs)}, events={len(events_catalog)}"
     )
 
-    # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation, board game, abyssal maze, slot, tutorial, exact status engine)
-    catalog = {
-        "main_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": main_init[cid]} for cid in all_main_ids},
-        "support_chars": {cid: {"name": char_names_jp.get(cid, cid), "rarity": char_rarity.get(cid, 4), "init": supp_init[cid]} for cid in all_supp_ids},
-        "global_pools": {"ssr": global_ssr, "sr": global_sr, "r": global_r},
-        "gacha_pools": gacha_pools,
-        "gacha_id_to_group": gacha_id_to_group,
-        "first_table_to_group": first_table_to_group,
-        "quests": quest_catalog,
-        "char_stories": {cid: [s["StoryID"] for s in stories if s.get("CharacterID") == cid] for cid in (all_main_ids + all_supp_ids)},
-        "board_game_2026_10": bg_2026_10_spaces,
-        "equip_max_exp": {str(k): v for k, v in eq_max_exp_by_rarity.items()},
-        "amulet_max_exp": {str(k): v for k, v in am_max_exp_by_rarity.items()},
-        "tutorial_savepoints": tutorial_savepoints,
-        "abyssal_maze": abyssal_maze_catalog,
-        "slot": slot_catalog,
-        "status_tables": status_tables,
-    }
-    dump_json("game_catalog.json", catalog)
-
     jp_news_descs = load_official_jp_news_descriptions(char_names_jp)
 
     # Load generated master_zh_tw.zip ItemList & fileInfo_dgs_zh_tw.json for strict build-time gacha invariants
@@ -2366,15 +2512,289 @@ def main():
         fi_obj = json.load(open(gen_fi, "r", encoding="utf-8"))
         fileinfo_paths = {e["Path"].lower() for e in fi_obj.get("FileInfoList", []) if isinstance(e, dict) and e.get("Path")}
 
-    # Build trilingual /v1/master/load_master_data JSONs (all active gachas extended to 9999 + JP 4.5-4.23 NPicks)
+    # Build trilingual /v1/master/load_master_data JSONs (all active gachas extended to 9999 + JP 4.5-4.23 NPicks + JP 5.1.0 master_reward)
+    ml_by_lang = {}
     for lang, src in [("ja", TW_MASTER_LOAD), ("zh-TW", TW_MASTER_LOAD), ("en", EN_MASTER_LOAD)]:
         ml = build_master_load_for_lang(
             src, lang, all_main_ids, all_supp_ids, char_names_jp,
             jp_news_descs, gacha_pools, ratios_bundle,
             valid_item_ids=valid_item_ids,
             fileinfo_paths=fileinfo_paths,
+            jp_reward_csvs=jp_reward_csvs,
         )
+        ml_by_lang[lang] = ml
         dump_json(f"master_load_{lang.lower().replace('-', '_')}.json", ml)
+
+    # Build authoritative runtime catalogs for Go offline_core (rewards, gacha pricing/bonuses, fragments, curves, unlocks, shop, packs, missions)
+    mg_built = ml_by_lang["zh-TW"]["result"]["master_gacha"]
+    gacha_buttons = {}
+    for btn in mg_built.get("gacha_button_setting", []):
+        bid = (btn.get("button_id") or "").strip()
+        if not bid:
+            continue
+        pr = btn.get("price") or {}
+        gacha_buttons[bid] = {
+            "roll_number": safe_int(btn.get("roll_number"), 1),
+            "sheet_type": safe_int(pr.get("sheet_type"), 1),
+            "master_id": (pr.get("master_id") or "").strip(),
+            "amount": safe_int(pr.get("amount"), 0),
+        }
+    gacha_bonuses = {}
+    for di in mg_built.get("gacha_detail_info", []):
+        gid = (di.get("gacha_id") or "").strip()
+        bset = (di.get("button_setting") or "").strip()
+        br = di.get("bonus_reward") or []
+        if gid and bset and br:
+            items_b = []
+            for b in br:
+                mid = (b.get("master_id") or "").strip()
+                amt = safe_int(b.get("amount"), 0)
+                if mid and amt > 0:
+                    items_b.append([safe_int(b.get("sheet_type"), 1), mid, amt])
+            if items_b:
+                gacha_bonuses[f"{gid}|{bset}"] = items_b
+
+    # Compact reward engine tables from JP 5.1.0 Reward/*.csv
+    rew_list_map = {}
+    for r in jp_reward_csvs["reward_list"]:
+        rid = (r.get("RewardId") or "").strip()
+        rtid = (r.get("RewardTableId") or "").strip()
+        if rid and rtid:
+            rew_list_map.setdefault(rid, []).append([
+                safe_int(r.get("RewardType"), 1),
+                rtid,
+                max(1, safe_int(r.get("LotteryCount"), 1)),
+            ])
+    rew_dec_map = {}
+    for r in jp_reward_csvs["decision"]:
+        rtid = (r.get("RewardTableId") or "").strip()
+        mid = (r.get("RewardItemId") or "").strip()
+        if rtid and mid:
+            rew_dec_map.setdefault(rtid, []).append([
+                safe_int(r.get("SheetType"), 1),
+                mid,
+                max(1, safe_int(r.get("Count"), 1)),
+            ])
+    rew_rnd_map = {}
+    for r in jp_reward_csvs["random"]:
+        rtid = (r.get("RewardTableId") or "").strip()
+        mid = (r.get("RewardItemId") or "").strip()
+        if rtid and mid:
+            rew_rnd_map.setdefault(rtid, []).append([
+                safe_int(r.get("SheetType"), 1),
+                mid,
+                max(1, safe_int(r.get("Count"), 1)),
+                max(1, safe_int(r.get("Weight"), 1)),
+            ])
+    rew_box_map = {}
+    for r in jp_reward_csvs["box"]:
+        bid = (r.get("DropBoxId") or "").strip()
+        mid = (r.get("RewardItemId") or "").strip()
+        if bid and mid:
+            rew_box_map.setdefault(bid, []).append([
+                safe_int(r.get("SheetType"), 1),
+                mid,
+                max(1, safe_int(r.get("Count"), 1)),
+                max(1, safe_int(r.get("Weight"), 1)),
+            ])
+    # Also map TW/EN-only reward entries from master_load into rew_list/rew_dec if missing from JP CSV
+    mr_built = ml_by_lang["zh-TW"]["result"]["master_reward"]
+    for x in mr_built.get("reward_list", []):
+        rid = (x.get("reward_id") or "").strip()
+        rtid = (x.get("reward_table_id") or "").strip()
+        if rid and rtid and rid not in rew_list_map:
+            rew_list_map.setdefault(rid, []).append([safe_int(x.get("reward_type"), 1), rtid, 1])
+    for x in mr_built.get("decision_reward_table", []):
+        rtid = (x.get("reward_id") or "").strip()
+        rw = x.get("reward") or {}
+        mid = (rw.get("master_id") or "").strip()
+        if rtid and mid and rtid not in rew_dec_map:
+            rew_dec_map.setdefault(rtid, []).append([safe_int(rw.get("sheet_type"), 1), mid, max(1, safe_int(rw.get("amount"), 1))])
+
+    frag_by_char = {
+        (r.get("CharacterId") or "").strip(): (r.get("ItemId") or "").strip()
+        for r in frag_list_csv
+        if (r.get("CharacterId") or "").strip() and (r.get("ItemId") or "").strip()
+    }
+    frag_by_rarity = {
+        str(safe_int(r.get("Rarity"), 1)): safe_int(r.get("FragmentCount"), 1)
+        for r in frag_exch_csv
+        if safe_int(r.get("Rarity"), 0) > 0
+    }
+
+    curves = {
+        "user_rank": sorted(
+            [[safe_int(r.get("Lv"), 0), safe_int(r.get("NeedExp"), 0)] for r in user_rank_lv_csv if safe_int(r.get("Lv"), 0) > 0],
+            key=lambda x: x[0],
+        ),
+        "char_lv_1": sorted(
+            [[safe_int(r.get("Lv"), 0), safe_int(r.get("NeedExp"), 0)] for r in char_lv_csv if r.get("DefaultUnitType") == "1" and safe_int(r.get("Lv"), 0) > 0],
+            key=lambda x: x[0],
+        ),
+        "char_lv_2": sorted(
+            [[safe_int(r.get("Lv"), 0), safe_int(r.get("NeedExp"), 0)] for r in char_lv_csv if r.get("DefaultUnitType") == "2" and safe_int(r.get("Lv"), 0) > 0],
+            key=lambda x: x[0],
+        ),
+        "favorite_lv": sorted(
+            [[safe_int(r.get("Lv"), 0), safe_int(r.get("NeedExp"), 0)] for r in fav_lv_csv if safe_int(r.get("Lv"), 0) > 0],
+            key=lambda x: x[0],
+        ),
+        "exp_materials": {
+            (r.get("ItemId") or "").strip(): {
+                "eq_type": safe_int(r.get("EquipmentLevelUp"), 0),
+                "effect": safe_int(r.get("EffectValue"), 0),
+                "gold_cost": safe_int((r.get("GoldCost") or "").split("x")[-1], 0) if "x" in (r.get("GoldCost") or "") else 0,
+            }
+            for r in mat_list_csv
+            if (r.get("ItemId") or "").strip()
+        },
+    }
+
+    release_contents_rules = []
+    for r in rel_contents:
+        no = safe_int(r.get("No"), 0)
+        uc = safe_int(r.get("UnlockContent"), 0)
+        if no > 0 and uc > 0:
+            release_contents_rules.append({
+                "no": no,
+                "part": safe_int(r.get("PartId"), 0),
+                "chapter": safe_int(r.get("ChapterId"), 0),
+                "section": safe_int(r.get("SectionId"), 0),
+                "rank": safe_int(r.get("PlayerRank"), 0),
+                "unlock": uc,
+            })
+
+    shop_goods = {}
+    for is_ev, rows_g in (
+        (False, shop_goods_csv),
+        (False, shop_guild_goods_csv),
+        (True, shop_ev_goods_csv),
+        (True, shop_re_goods_csv),
+    ):
+        for r in rows_g:
+            if (r.get("Flag") or "True").strip().lower() == "false":
+                continue
+            gid = (r.get("GoodsId") or "").strip()
+            iid = (r.get("ItemId") or "").strip()
+            if not gid or not iid:
+                continue
+            shop_goods[gid] = {
+                "shop_id": (r.get("ShopId") or "").strip(),
+                "sheet_type": safe_int(r.get("SheetType"), 1),
+                "item_id": iid,
+                "count": max(1, safe_int(r.get("Count"), 1)),
+                "cost": (r.get("Cost") or "").strip(),
+                "limit": safe_int(r.get("Limit"), 0),
+                "daily": safe_int(r.get("DailyLimit"), 0),
+                "weekly": safe_int(r.get("WeeklyLimit"), 0),
+                "monthly": safe_int(r.get("MonthlyLimit"), 0),
+                "is_event": is_ev,
+            }
+    packs_map = {}
+    for r in pack_item_csv:
+        if (r.get("Flag") or "True").strip().lower() == "false":
+            continue
+        pid = (r.get("ItemId") or "").strip()
+        oid = (r.get("OutputItemId") or "").strip()
+        if pid and oid:
+            packs_map.setdefault(pid, []).append([oid, max(1, safe_int(r.get("Count"), 1))])
+
+    missions_catalog = {}
+    for mtype, mrows in ((3, beg_missions), (2, norm_missions), (1, lim_missions)):
+        for r in mrows:
+            mid = (r.get("MissionId") or "").strip()
+            if not mid:
+                continue
+            missions_catalog[mid] = {
+                "group_id": (r.get("MissionGroupId") or "").strip(),
+                "type": mtype,
+                "content_type": safe_int(r.get("MissionContentType"), 0),
+                "v1": (r.get("MissionValue1") or "").strip(),
+                "v2": safe_int(r.get("MissionValue2"), 1),
+                "reward_id": (r.get("RewardId") or "").strip(),
+            }
+    mission_total_rewards_catalog = {
+        (r.get("BeginnerMissionTotalRewardId") or "").strip(): {
+            "clear_count": safe_int(r.get("ClearCount"), 1),
+            "reward_id": (r.get("RewardIdList") or "").strip(),
+        }
+        for r in beg_total_rewards
+        if (r.get("BeginnerMissionTotalRewardId") or "").strip()
+    }
+
+    def _init_skills_for(cid):
+        raw_sk = (char_by_id[cid].get("InitialSkillId") or "").strip()
+        return [s for s in re.split(r"[,;\s]+", raw_sk) if s] if raw_sk else []
+
+    joined_rewards = {}
+    for r in joined_rewards_csv:
+        cid = (r.get("CharacterID") or "").strip()
+        iid = (r.get("ItemID") or "").strip()
+        amt = safe_int(r.get("Amount"), 0)
+        if cid and iid and amt > 0:
+            joined_rewards[cid] = {"item_id": iid, "amount": amt}
+    ground_rule_map = {
+        (r.get("RuleName") or "").strip(): (r.get("Value") or "").strip()
+        for r in ground_rule_csv
+        if (r.get("RuleName") or "").strip()
+    }
+    new_char_bonus_free_gem = safe_int(ground_rule_map.get("New_Acquisition_Character_Bonus_FreeGem"), 50)
+
+    # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation, board game, abyssal maze, slot, tutorial, exact status engine)
+    catalog = {
+        "main_chars": {
+            cid: {
+                "name": char_names_jp.get(cid, cid),
+                "rarity": char_rarity.get(cid, 4),
+                "initial_skills": _init_skills_for(cid),
+                "init": main_init[cid],
+            }
+            for cid in all_main_ids
+        },
+        "support_chars": {
+            cid: {
+                "name": char_names_jp.get(cid, cid),
+                "rarity": char_rarity.get(cid, 4),
+                "initial_skills": _init_skills_for(cid),
+                "init": supp_init[cid],
+            }
+            for cid in all_supp_ids
+        },
+        "global_pools": {"ssr": global_ssr, "sr": global_sr, "r": global_r},
+        "gacha_pools": gacha_pools,
+        "gacha_id_to_group": gacha_id_to_group,
+        "first_table_to_group": first_table_to_group,
+        "gacha_buttons": gacha_buttons,
+        "gacha_bonuses": gacha_bonuses,
+        "joined_rewards": joined_rewards,
+        "new_char_bonus_free_gem": new_char_bonus_free_gem,
+        "fragments": {"by_char": frag_by_char, "by_rarity": frag_by_rarity},
+        "quests": quest_catalog,
+        "rewards": {"list": rew_list_map, "decision": rew_dec_map, "random": rew_rnd_map, "box": rew_box_map},
+        "curves": curves,
+        "release_contents": release_contents_rules,
+        "shop_goods": shop_goods,
+        "packs": packs_map,
+        "missions": missions_catalog,
+        "mission_total_rewards": mission_total_rewards_catalog,
+        "char_stories": {cid: [s["StoryID"] for s in stories if s.get("CharacterID") == cid] for cid in (all_main_ids + all_supp_ids)},
+        "board_game_2026_10": bg_2026_10_spaces,
+        "board_game_2026_10_total_rewards": bg_2026_10_total_rewards,
+        "equip_max_exp": {str(k): v for k, v in eq_max_exp_by_rarity.items()},
+        "amulet_max_exp": {str(k): v for k, v in am_max_exp_by_rarity.items()},
+        "tutorial_savepoints": tutorial_savepoints,
+        "abyssal_maze": abyssal_maze_catalog,
+        "slot": slot_catalog,
+        "status_tables": status_tables,
+    }
+    assert catalog["quests"]["Main_001_01_m"]["player_exp"] == 10, "Main_001_01_m player_exp mismatch"
+    assert catalog["quests"]["Sub_01_01_Normal_b"]["gold"] == 367, "Sub_01_01_Normal_b gold mismatch"
+    assert catalog["gacha_buttons"]["無償魔宝石_10回引く"]["amount"] == 3000, "Gacha 10-roll button price mismatch"
+    assert len(catalog["shop_goods"]) > 15000, f"Unexpected shop_goods size: {len(catalog['shop_goods'])}"
+    assert len(catalog["joined_rewards"]) == 400, f"Unexpected joined_rewards size: {len(catalog['joined_rewards'])}"
+    assert catalog["joined_rewards"]["Ch002700103"]["item_id"] == "Item_rune_master_01"
+    assert catalog["new_char_bonus_free_gem"] == 50, "New_Acquisition_Character_Bonus_FreeGem mismatch"
+    dump_json("game_catalog.json", catalog)
 
     # Build trilingual announcements
     for lang, src in [("ja", TW_ANN), ("zh-TW", TW_ANN), ("en", EN_ANN)]:

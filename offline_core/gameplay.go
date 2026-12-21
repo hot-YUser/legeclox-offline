@@ -592,13 +592,42 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 	gachaID := strField(body, "gachaId", "gacha_id", "GachaId")
 	buttonID := strField(body, "buttonId", "button_id", "ButtonId")
 	appearNum := intField(body, 1, "appearNumber", "appear_number", "AppearNumber")
-	count := 10
-	bLow := strings.ToLower(buttonID)
-	if strings.Contains(buttonID, "1回") || strings.Contains(bLow, "single") || strings.HasSuffix(buttonID, "_1") {
-		count = 1
-	}
+	tutStage := intField(body, 0, "tutorialProgressType", "tutorial_progress_type")
 
 	gs.mu.Lock()
+	// Look up official button pricing & roll count from game_catalog.json -> gacha_buttons
+	count := 10
+	costItem := ""
+	costAmt := 0
+	if gbMap, ok := gs.Catalog["gacha_buttons"].(map[string]any); ok {
+		if bm, ok2 := gbMap[buttonID].(map[string]any); ok2 {
+			if rn := toInt(bm["roll_number"], 0); rn > 0 {
+				count = rn
+			}
+			costItem = strField(bm, "master_id")
+			costAmt = toInt(bm["amount"], 0)
+		}
+	}
+	if costItem == "" {
+		bLow := strings.ToLower(buttonID)
+		if strings.Contains(buttonID, "1回") || strings.Contains(bLow, "single") || strings.HasSuffix(buttonID, "_1") {
+			count = 1
+		}
+	}
+
+	// Enforce confirmed dual-mode gacha pricing:
+	//   - full_max: free/unlimited, never deducts.
+	//   - fresh: Paid Magic Stone (Item_Stone_Paid) is capped & never deducted;
+	//            Free Magic Stone (Item_Stone_Free) & Gacha Tickets are faithfully deducted (error if insufficient).
+	if gs.isFreshModeLocked() && costItem != "" && costAmt > 0 && costItem != "Item_Stone_Paid" {
+		if !gs.consumeItemLocked(costItem, costAmt) {
+			gs.mu.Unlock()
+			writeGameAPIError(w, 2001, "insufficient item: "+costItem)
+			gs.addLog(r.Method, "/v1/gacha/roll [insufficient "+costItem+"]", 200)
+			return
+		}
+	}
+
 	suppMap, _ := gs.Catalog["support_chars"].(map[string]any)
 	tableKey := gachaID
 	if tableKey == "" {
@@ -633,13 +662,23 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 
 	nowSec := time.Now().Unix()
 	emissions := make([]map[string]any, 0, count)
+	newCharIDs := make([]string, 0, count)
 	hasPickup := false
+	isTutorialGacha := (groupID == "Other_Tutorial1" || strings.HasPrefix(gachaID, "Other_Tutorial1"))
 	for i := 0; i < count; i++ {
-		minRar := 0
-		if count >= 10 && i == count-1 {
-			minRar = 3 // 10th pull guaranteed SR+
+		var cid string
+		var isPu bool
+		if isTutorialGacha && count >= 10 && i == count-1 {
+			// Official Other_Tutorial1 10th slot guarantees featured SSR Jeanne d'Arc (Ch002700103),
+			// which is also in JoinedReword.csv (Item_rune_master_01 x 5).
+			cid, isPu = "Ch002700103", true
+		} else {
+			minRar := 0
+			if count >= 10 && i == count-1 {
+				minRar = 3 // 10th pull guaranteed SR+
+			}
+			cid, isPu = sampleRateTable(rateTable, minRar)
 		}
-		cid, isPu := sampleRateTable(rateTable, minRar)
 		if isPu {
 			hasPickup = true
 		}
@@ -650,13 +689,19 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 			isNew = !ownedSupp[cid]
 			if isNew {
 				ownedSupp[cid] = true
+				newCharIDs = append(newCharIDs, cid)
 				gs.addSupportCharLocked(cid)
+			} else if fid, fcnt := gs.fragmentForDuplicateCharLocked(cid); fid != "" && fcnt > 0 {
+				gs.addOrIncrementItemLocked(fid, fcnt)
 			}
 		} else {
 			isNew = !ownedMain[cid]
 			if isNew {
 				ownedMain[cid] = true
+				newCharIDs = append(newCharIDs, cid)
 				gs.addMainCharLocked(cid)
+			} else if fid, fcnt := gs.fragmentForDuplicateCharLocked(cid); fid != "" && fcnt > 0 {
+				gs.addOrIncrementItemLocked(fid, fcnt)
 			}
 		}
 		// Official schema: ALL characters (both Main AND Support) use SheetType = 2!
@@ -679,14 +724,130 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 	if len(gs.GachaHist) > 200 {
 		gs.GachaHist = gs.GachaHist[:200]
 	}
+
+	// Grant official gacha bonus_reward (e.g. Gacha Medals) from gacha_bonuses
+	bonusItems := []map[string]any{}
+	if gbBonuses, ok := gs.Catalog["gacha_bonuses"].(map[string]any); ok {
+		bKey := gachaID + "|" + buttonID
+		if rows, ok2 := gbBonuses[bKey].([]any); ok2 {
+			for _, br := range rows {
+				if row, ok3 := br.([]any); ok3 && len(row) >= 3 {
+					st := toInt(row[0], 1)
+					mid, _ := row[1].(string)
+					amt := toInt(row[2], 0)
+					if mid != "" && amt > 0 {
+						bonusItems = append(bonusItems, gs.grantSingleAssetLocked(st, mid, amt)...)
+					}
+				}
+			}
+		}
+	}
+	// Grant official new-character acquisition bonuses in BonusList (matches JP 5.1.0 GachaResultPageBehaviour):
+	//   1) GroundRule.csv New_Acquisition_Character_Bonus_FreeGem (50 Free Gems per newly acquired character)
+	//      -> Bucket 2 BonusGrantPopup (ItemCategory != 12 && ItemMiddleType != 15)
+	//   2) JoinedReword/JoinedReword.csv (Item_rune_master_01 x 5 per newly acquired character)
+	//      -> Bucket 3 BonusGrantPopup (ItemCategory == 1 && ItemMiddleType == 15)
+	// Both popups are also directly expected by JP 5.1.0 MyPage_Gacha tutorial commands [17] and [19] (CommonOKButton x2).
+	if len(newCharIDs) > 0 {
+		freeGemPerNew := toInt(gs.Catalog["new_char_bonus_free_gem"], 50)
+		if freeGemPerNew > 0 {
+			bonusItems = append(bonusItems, gs.grantSingleAssetLocked(1, "Item_Stone_Free", freeGemPerNew*len(newCharIDs))...)
+		}
+		if jrMap, ok := gs.Catalog["joined_rewards"].(map[string]any); ok {
+			for _, cid := range newCharIDs {
+				if jre, ok2 := jrMap[cid].(map[string]any); ok2 {
+					iid := strField(jre, "item_id")
+					amt := toInt(jre["amount"], 0)
+					if iid != "" && amt > 0 {
+						bonusItems = append(bonusItems, gs.grantSingleAssetLocked(1, iid, amt)...)
+					}
+				}
+			}
+		}
+	}
+	bonusListOut := mergeItemFormats(bonusItems)
+
+	// Record UserAssetGachaGroupList roll counts
+	uaGroups, _ := res["UserAssetGachaGroupList"].([]any)
+	var targetGrp map[string]any
+	for _, it := range uaGroups {
+		if m, ok := it.(map[string]any); ok && strField(m, "gachaGroupId") == groupID {
+			targetGrp = m
+			break
+		}
+	}
+	if targetGrp == nil && groupID != "" {
+		targetGrp = map[string]any{
+			"gachaGroupId":         groupID,
+			"lastGachaId":          gachaID,
+			"gachaList":            []any{},
+			"selectPickResetCount": 0,
+		}
+		uaGroups = append(uaGroups, targetGrp)
+		res["UserAssetGachaGroupList"] = uaGroups
+	}
+	if targetGrp != nil {
+		if gachaID != "" {
+			targetGrp["lastGachaId"] = gachaID
+		}
+		gList, _ := targetGrp["gachaList"].([]any)
+		var gEntry map[string]any
+		for _, gi := range gList {
+			if gm, ok := gi.(map[string]any); ok && strField(gm, "gachaId") == gachaID {
+				gEntry = gm
+				break
+			}
+		}
+		if gEntry == nil {
+			gEntry = map[string]any{
+				"gachaId":      gachaID,
+				"appearNumber": appearNum,
+				"buttonList":   []any{},
+			}
+			gList = append(gList, gEntry)
+			targetGrp["gachaList"] = gList
+		}
+		bList, _ := gEntry["buttonList"].([]any)
+		var bEntry map[string]any
+		for _, bi := range bList {
+			if bm, ok := bi.(map[string]any); ok && strField(bm, "buttonId") == buttonID {
+				bEntry = bm
+				break
+			}
+		}
+		if bEntry == nil {
+			bEntry = map[string]any{
+				"buttonId":       buttonID,
+				"totalCount":     0,
+				"dailyCount":     0,
+				"lastUpdateTime": nowSec,
+			}
+			bList = append(bList, bEntry)
+			gEntry["buttonList"] = bList
+		}
+		bEntry["totalCount"] = toInt(bEntry["totalCount"], 0) + 1
+		bEntry["dailyCount"] = toInt(bEntry["dailyCount"], 0) + 1
+		bEntry["lastUpdateTime"] = nowSec
+	}
+
+	if tutStage > 0 {
+		gs.advanceTutorialStageLocked(tutStage)
+	}
+	missionProgOut := gs.advanceMissionsOnActionLocked("gacha_roll", groupID, count)
+	gs.enforceInfiniteCapsLocked()
 	_ = gs.saveUserDataLocked()
 	_ = gs.saveGachaHistLocked()
 	pa := gs.buildPlayerAllAssetLocked()
+	paidBal, freeBal := gs.stoneBalancesLocked()
+	uaGroupsOut := []any{}
+	if targetGrp != nil {
+		uaGroupsOut = []any{targetGrp}
+	}
 	gs.mu.Unlock()
 
 	writeJSON(w, 200, map[string]any{"result": map[string]any{
 		"player_all_asset":       pa,
-		"bonus_player_all_asset": emptyPlayerAllAsset(),
+		"bonus_player_all_asset": pa,
 		"CurrentGachaInfo": map[string]any{
 			"GachaGroupId": groupID,
 			"AppearNumber": appearNum,
@@ -695,16 +856,25 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 			"TryRollCount": count,
 			"ForceReset":   false,
 		},
-		"BonusList": []any{},
+		"BonusList": bonusListOut,
 		"GachaEmisions": map[string]any{
 			"GachaEmissions":            emissions,
 			"IsContainsPickUpCharacter": hasPickup,
 		},
-		"UserAssetGachaGroupList":       []any{},
+		"UserAssetGachaGroupList":       uaGroupsOut,
 		"UserAssetBoxGachaGroupList":    []any{},
 		"isGachaPeriod":                 true,
-		"MissionProgressList":           []any{},
+		"MissionProgressList":           missionProgOut,
 		"limited_mission_progress_list": []any{},
+		"xgHttpStatus":                  200,
+		"platformId":                    "offline",
+		"deviceId":                      "offline",
+		"ratingId":                      "r18",
+		"type":                          "dmm",
+		"paymentId":                     "",
+		"status":                        "ok",
+		"paidStoneBalance":              paidBal,
+		"freeStoneBalance":              freeBal,
 	}})
 	gs.addLog(r.Method, "/v1/gacha/roll", 200)
 }
@@ -1519,43 +1689,78 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		enhType := intField(body, 0, "type")
 		items, _ := body["itemList"].([]any)
 		isFav := (p == "character/favorability") || (enhType == 1)
-		totalCnt := 0
+		type enhItem struct {
+			ID  string
+			Cnt int
+		}
+		var reqItems []enhItem
+		totalExp := 0
 		for _, it := range items {
 			if im, ok := it.(map[string]any); ok {
 				iid := strField(im, "itemId", "item_id", "master_item_id")
-				cnt := toInt(im["requestCount"], toInt(im["amount"], toInt(im["useCount"], 1)))
-				if cnt > 0 {
-					totalCnt += cnt
+				cnt := toInt(im["requestCount"], toInt(im["amount"], toInt(im["useCount"], 0)))
+				if iid != "" && cnt > 0 {
+					reqItems = append(reqItems, enhItem{ID: iid, Cnt: cnt})
+					if strings.Contains(iid, "Favorite") || strings.Contains(iid, "Favorability") || strings.Contains(iid, "Present") {
+						isFav = true
+					} else if strings.Contains(iid, "Exp") {
+						isFav = false
+					}
+					if eff, okMat := gs.materialExpValueLocked(iid); okMat && eff > 0 {
+						totalExp += eff * cnt
+					} else if isFav {
+						totalExp += 100 * cnt
+					} else {
+						totalExp += 50 * cnt
+					}
 				}
-				if strings.Contains(iid, "Favorability") || strings.Contains(iid, "Present") {
-					isFav = true
-				} else if strings.Contains(iid, "Exp") {
-					isFav = false
+			}
+		}
+		// In fresh mode verify & consume materials before applying EXP
+		if gs.isFreshModeLocked() {
+			for _, ri := range reqItems {
+				if gs.itemAmountLocked(ri.ID) < ri.Cnt {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2002, "insufficient enhance material: "+ri.ID)
+					gs.addLog(r.Method, "/v1/"+p+" [insufficient "+ri.ID+"]", 200)
+					return
 				}
+			}
+			for _, ri := range reqItems {
+				gs.consumeItemLocked(ri.ID, ri.Cnt)
 			}
 		}
 		var mainOut any = map[string]any{}
 		var suppOut any = map[string]any{}
+		missionProgOut := []any{}
 		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
-			addAmt := totalCnt
-			if addAmt <= 0 {
-				addAmt = 5
+			if totalExp <= 0 {
+				totalExp = 100
 			}
 			if isFav {
-				flv := toInt(ch["favorability_level"], 1) + addAmt
-				if flv > 20 {
-					flv = 20
-				}
-				ch["favorability_level"] = flv
-				ch["favorability_exp"] = flv * 4500
+				favTbl := gs.curveTableLocked("favorite_lv")
+				bLv := toInt(ch["favorability_level"], 1)
+				bExp := toInt(ch["favorability_exp"], 0)
+				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(favTbl, bLv, bExp, totalExp, 20)
+				ch["favorability_level"] = aLv
+				ch["favorability_exp"] = aTotalExp
 				gs.unlockStoriesForCharLocked(strField(ch, "master_character_id"))
 			} else {
-				lv := toInt(ch["level"], 1) + addAmt
-				if lv > 120 {
-					lv = 120
+				tbl := gs.curveTableLocked("char_lv_1")
+				if isSupp {
+					if t2 := gs.curveTableLocked("char_lv_2"); len(t2) > 0 {
+						tbl = t2
+					}
 				}
-				ch["level"] = lv
-				ch["exp"] = lv * lv * 650
+				bLv := toInt(ch["level"], 1)
+				bExp := toInt(ch["exp"], 0)
+				maxLv := gs.maxCharLevelForPlayerLocked()
+				if bLv > maxLv {
+					maxLv = bLv
+				}
+				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(tbl, bLv, bExp, totalExp, maxLv)
+				ch["level"] = aLv
+				ch["exp"] = aTotalExp
 			}
 			gs.recalcCharStatusLocked(ch, isSupp)
 			if isSupp {
@@ -1563,6 +1768,10 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 			} else {
 				mainOut = ch
 			}
+			missionProgOut = gs.advanceMissionsOnActionLocked("char_enhance", strField(ch, "master_character_id"), 1)
+		}
+		if tutStage := intField(body, 0, "tutorialProgressType", "tutorial_progress_type"); tutStage > 0 {
+			gs.advanceTutorialStageLocked(tutStage)
 		}
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
@@ -1572,7 +1781,7 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 			"main_character":                mainOut,
 			"support_character":             suppOut,
 			"player_all_asset":              pa,
-			"MissionProgressList":           []any{},
+			"MissionProgressList":           missionProgOut,
 			"guild_internal_data":           gid,
 			"limited_mission_progress_list": []any{},
 		}})
@@ -1586,45 +1795,65 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		enhType := intField(body, 0, "type")
 		mainList := []any{}
 		suppList := []any{}
+		missionProgOut := []any{}
+		favTbl := gs.curveTableLocked("favorite_lv")
+		charTbl1 := gs.curveTableLocked("char_lv_1")
+		charTbl2 := gs.curveTableLocked("char_lv_2")
+		maxLvCap := gs.maxCharLevelForPlayerLocked()
 		applyOne := func(targetCID string, targetUID int, items []any) {
 			ch, isSupp := gs.findCharLocked(targetCID, targetUID)
 			if ch == nil {
 				return
 			}
 			isFav := enhType == 1
-			total := 0
+			totalExp := 0
 			for _, it := range items {
 				if im, ok := it.(map[string]any); ok {
 					iid := strField(im, "itemId", "item_id", "master_item_id")
-					cnt := toInt(im["requestCount"], toInt(im["amount"], toInt(im["useCount"], 1)))
-					if cnt > 0 {
-						total += cnt
-					}
-					if strings.Contains(iid, "Favorability") || strings.Contains(iid, "Present") {
-						isFav = true
-					} else if strings.Contains(iid, "Exp") {
-						isFav = false
+					cnt := toInt(im["requestCount"], toInt(im["amount"], toInt(im["useCount"], 0)))
+					if iid != "" && cnt > 0 {
+						if gs.isFreshModeLocked() && !gs.consumeItemLocked(iid, cnt) {
+							continue
+						}
+						if strings.Contains(iid, "Favorite") || strings.Contains(iid, "Favorability") || strings.Contains(iid, "Present") {
+							isFav = true
+						} else if strings.Contains(iid, "Exp") {
+							isFav = false
+						}
+						if eff, okMat := gs.materialExpValueLocked(iid); okMat && eff > 0 {
+							totalExp += eff * cnt
+						} else if isFav {
+							totalExp += 100 * cnt
+						} else {
+							totalExp += 50 * cnt
+						}
 					}
 				}
 			}
-			if total <= 0 {
-				total = 5
+			if totalExp <= 0 {
+				return
 			}
 			if isFav {
-				flv := toInt(ch["favorability_level"], 1) + total
-				if flv > 20 {
-					flv = 20
-				}
-				ch["favorability_level"] = flv
-				ch["favorability_exp"] = flv * 4500
+				bLv := toInt(ch["favorability_level"], 1)
+				bExp := toInt(ch["favorability_exp"], 0)
+				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(favTbl, bLv, bExp, totalExp, 20)
+				ch["favorability_level"] = aLv
+				ch["favorability_exp"] = aTotalExp
 				gs.unlockStoriesForCharLocked(strField(ch, "master_character_id"))
 			} else {
-				lv := toInt(ch["level"], 1) + total
-				if lv > 120 {
-					lv = 120
+				tbl := charTbl1
+				if isSupp && len(charTbl2) > 0 {
+					tbl = charTbl2
 				}
-				ch["level"] = lv
-				ch["exp"] = lv * lv * 650
+				bLv := toInt(ch["level"], 1)
+				bExp := toInt(ch["exp"], 0)
+				maxLv := maxLvCap
+				if bLv > maxLv {
+					maxLv = bLv
+				}
+				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(tbl, bLv, bExp, totalExp, maxLv)
+				ch["level"] = aLv
+				ch["exp"] = aTotalExp
 			}
 			gs.recalcCharStatusLocked(ch, isSupp)
 			if isSupp {
@@ -1632,6 +1861,7 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 			} else {
 				mainList = append(mainList, ch)
 			}
+			missionProgOut = append(missionProgOut, gs.advanceMissionsOnActionLocked("char_enhance", strField(ch, "master_character_id"), 1)...)
 		}
 		if bulk, ok := body["bulkInfoList"].([]any); ok && len(bulk) > 0 {
 			for _, bi := range bulk {
@@ -1652,7 +1882,7 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 			"main_character_list":           mainList,
 			"support_character_list":        suppList,
 			"player_all_asset":              pa,
-			"MissionProgressList":           []any{},
+			"MissionProgressList":           missionProgOut,
 			"guild_internal_data":           gid,
 			"limited_mission_progress_list": []any{},
 		}})
@@ -2220,44 +2450,51 @@ func (gs *GameState) handleShopV2(w http.ResponseWriter, r *http.Request, p stri
 			qty = 1
 		}
 		if goodsID != "" {
-			gs.addOrIncrementItemLocked(goodsID, qty)
-			fmtList = append(fmtList, map[string]any{
-				"sheet_type": 1,
-				"master_id":  goodsID,
-				"amount":     qty,
-				"activate":   "",
-			})
+			granted, okEx, errMsg := gs.exchangeShopGoodsLocked(goodsID, qty)
+			if !okEx {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 2003, errMsg)
+				gs.addLog(r.Method, "/v1/"+p+" ["+errMsg+"]", 200)
+				return
+			}
+			fmtList = mergeItemFormats(granted)
+			gs.enforceInfiniteCapsLocked()
 			_ = gs.saveUserDataLocked()
 		}
-	case "shop/exchange_list":
-		if arr, ok := body["ExchangeList"].([]any); ok {
-			for _, it := range arr {
-				if em, ok := it.(map[string]any); ok {
-					gid := strField(em, "GoodsId", "goodsId", "goods_id")
-					qty := intField(em, 1, "ExchangeCount", "exchange_count", "count")
-					if gid != "" && qty > 0 {
-						gs.addOrIncrementItemLocked(gid, qty)
-						fmtList = append(fmtList, map[string]any{
-							"sheet_type": 1,
-							"master_id":  gid,
-							"amount":     qty,
-							"activate":   "",
-						})
+	case "shop/exchange_list", "shop/exchange_bulk":
+		var rawList []any
+		for _, lk := range []string{"ExchangeList", "exchange_list", "exchangeList", "goods_list"} {
+			if arr, ok := body[lk].([]any); ok && len(arr) > 0 {
+				rawList = arr
+				break
+			}
+		}
+		allGranted := []map[string]any{}
+		for _, it := range rawList {
+			if em, ok := it.(map[string]any); ok {
+				gid := strField(em, "GoodsId", "goodsId", "goods_id")
+				qty := intField(em, 1, "ExchangeCount", "exchange_count", "count", "amount")
+				if gid != "" && qty > 0 {
+					granted, okEx, errMsg := gs.exchangeShopGoodsLocked(gid, qty)
+					if !okEx {
+						gs.mu.Unlock()
+						writeGameAPIError(w, 2003, errMsg)
+						gs.addLog(r.Method, "/v1/"+p+" ["+errMsg+"]", 200)
+						return
 					}
+					allGranted = append(allGranted, granted...)
 				}
 			}
-			_ = gs.saveUserDataLocked()
 		}
+		fmtList = mergeItemFormats(allGranted)
+		gs.enforceInfiniteCapsLocked()
+		_ = gs.saveUserDataLocked()
 	case "shop/fragment_exchange":
+		allGranted := []map[string]any{}
 		for _, iid := range strSliceFromAny(body["item_id_list"]) {
-			gs.addOrIncrementItemLocked(iid, 1)
-			fmtList = append(fmtList, map[string]any{
-				"sheet_type": 1,
-				"master_id":  iid,
-				"amount":     1,
-				"activate":   "",
-			})
+			allGranted = append(allGranted, gs.grantSingleAssetLocked(1, iid, 1)...)
 		}
+		fmtList = mergeItemFormats(allGranted)
 		_ = gs.saveUserDataLocked()
 	}
 
@@ -2378,112 +2615,294 @@ func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p s
 	case "board_game/roll":
 		rollType := intField(body, 1, "roll_type", "rollType")
 		limNum := intField(body, 0, "limited_dice_number", "limitedDiceNumber")
-		dice := limNum
-		if dice < 1 || dice > 6 {
-			dice = rand.Intn(6) + 1
+		firstDice := limNum
+		if firstDice < 1 || firstDice > 6 {
+			firstDice = rand.Intn(6) + 1
 		}
-		nextPos := ((nowPos - 1 + dice) % 24) + 1
-		bgs["now_position"] = nextPos
-		bgs["total_dice_num"] = toInt(bgs["total_dice_num"], 0) + dice
-		bgs["daily_dice_num"] = toInt(bgs["daily_dice_num"], 0) + dice
-		bgs["total_rolled_count"] = toInt(bgs["total_rolled_count"], 0) + 1
-		dailyCnt := toInt(bgs["daily_rolled_count"], 0) + 1
-		bgs["daily_rolled_count"] = dailyCnt
 
-		// Look up space event from catalog board_game_2026_10
-		evID := 0
-		evType := 0
-		rewardItemID := ""
-		rewardAmt := 10
+		// Index all 24 BoardGame_2026_10 spaces & safe warp targets (excluding Start/RollAgain/Double/Warp)
+		type bgSpace struct {
+			Index    int
+			EventID  int
+			EventTyp int
+			ItemID   string
+			RewardID string
+		}
+		spaceMap := map[int]bgSpace{}
+		var warpTargets []int
 		if spaces, ok := gs.Catalog["board_game_2026_10"].([]any); ok {
 			for _, sp := range spaces {
-				if sm, ok := sp.(map[string]any); ok && toInt(sm["index"], 0) == nextPos {
-					evID = toInt(sm["event_id"], 0)
-					evType = toInt(sm["event_type"], 0)
-					if iid, ok := sm["item_id"].(string); ok && iid != "" {
-						rewardItemID = iid
+				if sm, ok2 := sp.(map[string]any); ok2 {
+					idx := toInt(sm["index"], 0)
+					et := toInt(sm["event_type"], 0)
+					spaceMap[idx] = bgSpace{
+						Index:    idx,
+						EventID:  toInt(sm["event_id"], 0),
+						EventTyp: et,
+						ItemID:   strField(sm, "item_id"),
+						RewardID: strField(sm, "reward_id"),
 					}
-					break
+					if idx >= 1 && idx <= 24 && et != 1 && et != 5 && et != 7 && et != 8 {
+						warpTargets = append(warpTargets, idx)
+					}
 				}
 			}
 		}
-		// Resolve display-only placeholder IDs (*_Display) to real reward items
-		switch {
-		case strings.Contains(rewardItemID, "StoneFree150"):
-			rewardItemID, rewardAmt = "Item_Stone_Free", 150
-		case strings.Contains(rewardItemID, "StaminaSR"):
-			rewardItemID, rewardAmt = "Item_Tool_Stamina_SR", 3
-		case strings.HasSuffix(rewardItemID, "_Display"):
-			rewardItemID, rewardAmt = "Item_Stone_Free", 100
-		case evType == 6: // Gold space
-			rewardItemID, rewardAmt = "Item_Currency_Gold", 10000
-		case evType == 1: // Start space
-			rewardItemID, rewardAmt = "Item_Currency_Gold", 5000
-		case evType == 2 && rewardItemID == "":
-			rewardItemID, rewardAmt = "Item_Material_Main_Exp_SSR", 10
+		if len(warpTargets) == 0 {
+			warpTargets = []int{3, 4, 5, 6, 8, 10, 11, 12}
 		}
 
-		rewardFmt := []any{}
-		histOut := []any{}
-		if rewardItemID != "" {
-			gs.addOrIncrementItemLocked(rewardItemID, rewardAmt)
-			rewardFmt = append(rewardFmt, map[string]any{
-				"sheet_type": 1,
-				"master_id":  rewardItemID,
-				"amount":     rewardAmt,
-			})
-			nowSec := time.Now().Unix()
-			histEntry := map[string]any{
-				"master_board_game_id": bgID,
-				"sheet_type":           1,
-				"master_content_id":    rewardItemID,
-				"amount":               rewardAmt,
-				"message":              "",
-				"received_at":          nowSec,
+		// Load active double-reward effect counter from persistent board_game_state
+		activeEffects, _ := bgs["effects"].([]any)
+		getDoubleEffect := func() map[string]any {
+			for _, it := range activeEffects {
+				if em, ok := it.(map[string]any); ok && toInt(em["event_type"], 0) == 7 && toInt(em["value2"], 0) > 0 {
+					return em
+				}
 			}
-			histOut = append(histOut, histEntry)
+			return nil
+		}
+		consumeDoubleMult := func() int {
+			em := getDoubleEffect()
+			if em == nil {
+				return 1
+			}
+			mul := toInt(em["value1"], 2)
+			if mul < 2 {
+				mul = 2
+			}
+			rem := toInt(em["value2"], 1) - 1
+			em["value2"] = rem
+			if rem <= 0 {
+				kept := make([]any, 0, len(activeEffects))
+				for _, it := range activeEffects {
+					if m, ok := it.(map[string]any); ok && toInt(m["value2"], 0) > 0 {
+						kept = append(kept, m)
+					}
+				}
+				activeEffects = kept
+			}
+			return mul
+		}
+
+		nowSec := time.Now().Unix()
+		histOut := []any{}
+		appendHistory := func(items []any) {
 			hist, _ := bgs["history"].([]any)
-			hist = append([]any{histEntry}, hist...)
+			for _, it := range items {
+				m, ok := it.(map[string]any)
+				if !ok {
+					continue
+				}
+				he := map[string]any{
+					"master_board_game_id": bgID,
+					"sheet_type":           toInt(m["sheet_type"], 1),
+					"master_content_id":    strField(m, "master_id"),
+					"amount":               toInt(m["amount"], 1),
+					"message":              "",
+					"received_at":          nowSec,
+				}
+				histOut = append(histOut, he)
+				hist = append([]any{he}, hist...)
+			}
 			if len(hist) > 100 {
 				hist = hist[:100]
 			}
 			bgs["history"] = hist
 		}
 
+		resolveSpaceReward := func(sp bgSpace, mult int) []any {
+			if sp.RewardID != "" {
+				if items := gs.resolveRewardIDLocked(sp.RewardID, mult); len(items) > 0 {
+					appendHistory(items)
+					return items
+				}
+			}
+			// Safe fallback if a space has no ReceiveRewardId
+			iid, amt := "Item_Currency_Gold", 10000
+			if sp.EventTyp == 1 {
+				iid, amt = "Item_Material_Book_SSR_01", 1000
+			} else if sp.EventTyp == 6 {
+				iid, amt = "Item_Currency_Gold", 100000
+			}
+			items := mergeItemFormats(gs.grantSingleAssetLocked(1, iid, amt*mult))
+			appendHistory(items)
+			return items
+		}
+
+		// Entry[0]: initial dice animation + movement from nowPos by firstDice
+		voList := []any{
+			map[string]any{
+				"stopMassIndex":     0,
+				"invokeEventId":     0,
+				"invokeEventType":   0,
+				"diceNumber":        firstDice,
+				"receiveMassReward": []any{},
+			},
+		}
+
+		curPos := nowPos
+		stepDice := firstDice
+		totalDiceAdded := 0
+		fragIncrease := 0
+
+		for chain := 0; chain < 10; chain++ {
+			if stepDice > 0 {
+				prevPos := curPos
+				curPos = ((curPos - 1 + stepDice) % 24) + 1
+				totalDiceAdded += stepDice
+				// Passing Start space (#01) without landing on it grants start-pass reward into inventory
+				if prevPos+stepDice > 24 && curPos != 1 {
+					if startSp, ok := spaceMap[1]; ok && startSp.RewardID != "" {
+						passItems := gs.resolveRewardIDLocked(startSp.RewardID, 1)
+						appendHistory(passItems)
+					}
+				}
+				stepDice = 0
+			}
+
+			sp := spaceMap[curPos]
+			switch sp.EventTyp {
+			case 5: // #14 もう1回マス (Roll Again!)
+				// CRITICAL: LegerokuPageBehaviour jumps directly to State 16 reading THIS entry's diceNumber
+				// to load UILegeroku_NormalDiceRoll_{diceNumber:02d}; diceNumber MUST be 1..6 (never 0!).
+				nextDice := rand.Intn(6) + 1
+				if chain >= 8 {
+					nextDice = 1 // force landing on #15 to guarantee loop termination
+				}
+				voList = append(voList, map[string]any{
+					"stopMassIndex":     curPos,
+					"invokeEventId":     sp.EventID,
+					"invokeEventType":   5,
+					"diceNumber":        nextDice,
+					"receiveMassReward": []any{},
+				})
+				stepDice = nextDice
+				continue
+
+			case 8: // #09 ワープマス (Warp!)
+				targetPos := warpTargets[rand.Intn(len(warpTargets))]
+				voList = append(voList, map[string]any{
+					"stopMassIndex":     targetPos,
+					"invokeEventId":     sp.EventID,
+					"invokeEventType":   8,
+					"diceNumber":        0,
+					"receiveMassReward": []any{},
+				})
+				curPos = targetPos
+				continue
+
+			case 7: // #02/#13 2倍報酬マス (Double next space reward)
+				if em := getDoubleEffect(); em != nil {
+					em["value2"] = toInt(em["value2"], 0) + 1
+				} else {
+					activeEffects = append(activeEffects, map[string]any{
+						"master_board_game_id": bgID,
+						"event_type":           7,
+						"value1":               2,
+						"value2":               1,
+					})
+				}
+				voList = append(voList, map[string]any{
+					"stopMassIndex":     curPos,
+					"invokeEventId":     sp.EventID,
+					"invokeEventType":   7,
+					"diceNumber":        0,
+					"receiveMassReward": []any{},
+				})
+
+			case 3: // #07/#19 虹の煌めきマス (Fragment receive count +1)
+				fragIncrease++
+				voList = append(voList, map[string]any{
+					"stopMassIndex":     curPos,
+					"invokeEventId":     sp.EventID,
+					"invokeEventType":   3,
+					"diceNumber":        0,
+					"receiveMassReward": []any{},
+				})
+
+			default: // Start (1), Normal (2), Gold (6)
+				mult := consumeDoubleMult()
+				rewFmt := resolveSpaceReward(sp, mult)
+				voList = append(voList, map[string]any{
+					"stopMassIndex":     curPos,
+					"invokeEventId":     sp.EventID,
+					"invokeEventType":   sp.EventTyp,
+					"diceNumber":        0,
+					"receiveMassReward": rewFmt,
+				})
+			}
+			break
+		}
+
+		newTotalDice := toInt(bgs["total_dice_num"], 0) + totalDiceAdded
+		bgs["now_position"] = curPos
+		bgs["total_dice_num"] = newTotalDice
+		bgs["daily_dice_num"] = toInt(bgs["daily_dice_num"], 0) + totalDiceAdded
+		bgs["total_rolled_count"] = toInt(bgs["total_rolled_count"], 0) + 1
+		dailyCnt := toInt(bgs["daily_rolled_count"], 0) + 1
+		bgs["daily_rolled_count"] = dailyCnt
+		bgs["effects"] = activeEffects
+
+		// Check cumulative BoardGameTotalReward milestones (24/48/72/96/120 -> Reward_BoardGame_027_Totalpoint_001..005)
+		receivedPts := map[int]bool{}
+		if rpArr, ok := bgs["received_gauge_points"].([]any); ok {
+			for _, v := range rpArr {
+				if pt := toInt(v, 0); pt > 0 {
+					receivedPts[pt] = true
+				}
+			}
+		}
+		gaugeGranted := []map[string]any{}
+		if totRews, ok := gs.Catalog["board_game_2026_10_total_rewards"].([]any); ok {
+			for _, tr := range totRews {
+				tm, ok2 := tr.(map[string]any)
+				if !ok2 {
+					continue
+				}
+				pt := toInt(tm["point"], 0)
+				rid := strField(tm, "reward_id")
+				if pt > 0 && newTotalDice >= pt && !receivedPts[pt] && rid != "" {
+					receivedPts[pt] = true
+					items := gs.resolveRewardIDLocked(rid, 1)
+					appendHistory(items)
+					for _, it := range items {
+						if m, ok3 := it.(map[string]any); ok3 {
+							gaugeGranted = append(gaugeGranted, m)
+						}
+					}
+				}
+			}
+		}
+		rpList := make([]any, 0, len(receivedPts))
+		for pt := range receivedPts {
+			rpList = append(rpList, pt)
+		}
+		bgs["received_gauge_points"] = rpList
+		newGaugeRewsOut := mergeItemFormats(gaugeGranted)
+		effectsOut := activeEffects
+		if effectsOut == nil {
+			effectsOut = []any{}
+		}
+
+		gs.enforceInfiniteCapsLocked()
 		_ = gs.saveUserDataLocked()
 		bgObj := makeBoardGameObj()
 		pa := gs.buildPlayerAllAssetLocked()
 		gs.mu.Unlock()
 
-		// LegerokuPageBehaviour dequeues entry[0] in Roll callback (b__38_20/24) for dice animation/movement,
-		// then dequeues entry[1] in OnUpdateState(+0d60) after landing to trigger space event & reward popup.
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
 			"boardGame": bgObj,
 			"boardGameDailyRolledCount": map[string]any{
 				"roll_type":          rollType,
 				"daily_rolled_count": dailyCnt,
 			},
-			"fragmentReceiveCountIncrease": map[string]any{"increased_count": 0},
-			"boardGameResultValueObjectList": []any{
-				map[string]any{
-					"stopMassIndex":     0,
-					"invokeEventId":     0,
-					"invokeEventType":   0,
-					"diceNumber":        dice,
-					"receiveMassReward": []any{},
-				},
-				map[string]any{
-					"stopMassIndex":     nextPos,
-					"invokeEventId":     evID,
-					"invokeEventType":   evType,
-					"diceNumber":        0,
-					"receiveMassReward": rewardFmt,
-				},
-			},
+			"fragmentReceiveCountIncrease":      map[string]any{"increased_count": fragIncrease},
+			"boardGameResultValueObjectList":    voList,
 			"boardGameRewardReceiptHistoryList": histOut,
 			"player_all_asset":                  pa,
-			"newReceiveGaugeRewardList":         []any{},
-			"boardGameEffectEventList":          []any{},
+			"newReceiveGaugeRewardList":         newGaugeRewsOut,
+			"boardGameEffectEventList":          effectsOut,
 			"auto_sell_item_list":               []any{},
 			"MissionProgressList":               []any{},
 			"limited_mission_progress_list":     []any{},
@@ -2495,6 +2914,10 @@ func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p s
 		// board_game/update
 		bgObj := makeBoardGameObj()
 		dailyCnt := toInt(bgs["daily_rolled_count"], 0)
+		effectsOut, _ := bgs["effects"].([]any)
+		if effectsOut == nil {
+			effectsOut = []any{}
+		}
 		gs.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
 			"boardGame": bgObj,
@@ -2503,7 +2926,7 @@ func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p s
 				map[string]any{"roll_type": 2, "daily_rolled_count": 0},
 			},
 			"fragmentReceiveCountIncrease": map[string]any{"increased_count": 0},
-			"boardGameEffectEventList":     []any{},
+			"boardGameEffectEventList":     effectsOut,
 		}})
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
@@ -2559,7 +2982,7 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 		"tenmei_enhance_info_list": []any{},
 	})
 	setDef("SubQuestSkipFilter", map[string]any{
-		"chapter_selections":           []any{1, 2, 3, 4},
+		"chapter_selections":           []any{},
 		"item_tool_stamina_enabled_r":  true,
 		"item_tool_stamina_enabled_sr": true,
 		"normal_skip_count":            0,
@@ -2567,8 +2990,12 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 		"hard_skip_count":              0,
 		"hard_assault_skip_count":      5,
 	})
-	// Migrate legacy wrong SubQuestSkipFilter field names & int values to exact IL2CPP bool fields
+	// Migrate legacy wrong SubQuestSkipFilter field names, int values & poisoned 1-based [1,2,3,4] chapter_selections
 	if sqf, ok := res["SubQuestSkipFilter"].(map[string]any); ok && sqf != nil {
+		if arr, ok2 := sqf["chapter_selections"].([]any); ok2 && len(arr) == 4 &&
+			toInt(arr[0], -1) == 1 && toInt(arr[1], -1) == 2 && toInt(arr[2], -1) == 3 && toInt(arr[3], -1) == 4 {
+			sqf["chapter_selections"] = []any{}
+		}
 		if _, hasNew := sqf["item_tool_stamina_enabled_r"]; !hasNew {
 			if old, ok2 := sqf["item_tool_stamina_r_enabled"]; ok2 {
 				sqf["item_tool_stamina_enabled_r"] = boolFromAny(old, true)
@@ -2827,5 +3254,23 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 	}
 	// Losslessly upgrade legacy rough-multiplier saves to exact JP 5.1.0 official StatusList
 	gs.migrateSaveStatusFormulaLocked(res)
+	// Ensure owned characters all carry their official InitialSkillId in SetSkillList
+	if cl, ok := res["CharacterList"].(map[string]any); ok && cl != nil {
+		prevUD := gs.UserData
+		gs.UserData = parsed
+		for _, ck := range []string{"mainCharacterList", "supportCharacterList"} {
+			if arr, ok2 := cl[ck].([]any); ok2 {
+				for _, it := range arr {
+					if ch, ok3 := it.(map[string]any); ok3 {
+						if cid := strField(ch, "master_character_id"); cid != "" {
+							gs.ensureInitialSkillsLocked(cid)
+						}
+					}
+				}
+			}
+		}
+		gs.enforceInfiniteCapsLocked()
+		gs.UserData = prevUD
+	}
 	return parsed
 }

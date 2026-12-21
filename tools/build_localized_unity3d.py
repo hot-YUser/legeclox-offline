@@ -682,9 +682,9 @@ def _norm_go_path(path: str) -> str:
     return path.replace("/ButtonGroup/", "/")
 
 
-def transplant_scene_texts(env_jp, env_oth) -> dict:
+def transplant_scene_texts(env_jp, env_oth, lang: str = "") -> dict:
     """Transplant all built-in scene & resources.assets static TMP/UI.Text strings from env_oth into env_jp."""
-    stats = {"files": 0, "matched": 0, "replaced": 0, "norm_replaced": 0, "fiction_verified": 0, "menu_verified": 0}
+    stats = {"files": 0, "matched": 0, "replaced": 0, "norm_replaced": 0, "fiction_verified": 0, "menu_verified": 0, "purchase_confirm_verified": 0}
     for af_name, jp_af in env_jp.file.files.items():
         if not hasattr(jp_af, "objects"):
             continue
@@ -730,6 +730,38 @@ def transplant_scene_texts(env_jp, env_oth) -> dict:
                         stats["fiction_verified"] += 1
                     if "MenuPlate/" in key[1]:
                         stats["menu_verified"] += 1
+
+        # Fix PurchaseConfirmationPopup TextSwitchGroup layout difference between JP 5.1.0 and TW/EN 4.3.0:
+        # JP layout: [ItemName] [Text='を'] [ItemNumber] [InfoText='消費します。']
+        # TW official prefab moved '消耗' to TextGroup1/InfoText and '個' to TextGroup1/TextGroup2/Text
+        #   -> map Text='消耗', InfoText='個' so JP HorizontalLayout reads "[ItemName] 消耗 [ItemNumber] 個" (100% official TW words).
+        # EN official prefab moved 'will be consumed.' to TextSwitchGroup/InfoText and cleared Text=''
+        #   -> map Text='', InfoText='will be consumed.' so JP HorizontalLayout reads "[ItemName] [ItemNumber] will be consumed.".
+        if af_name == "resources.assets" and lang in ("zh-TW", "en"):
+            p_base = "PurchaseConfirmationPopup/CommonMainPlate/TextSwitchGroup"
+            k_jp_txt = ("TMPro.TextMeshProUGUI", f"{p_base}/TextGroup1/TextGroup2/Text (TMP)")
+            k_jp_inf = ("TMPro.TextMeshProUGUI", f"{p_base}/TextGroup1/TextGroup2/InfoText (TMP)")
+            if k_jp_txt in jp_txts and k_jp_inf in jp_txts:
+                if lang == "zh-TW":
+                    o_consume = (oth_txts.get(("TMPro.TextMeshProUGUI", f"{p_base}/TextGroup1/InfoText (TMP)")) or [None])[0]
+                    o_unit = (oth_txts.get(k_jp_txt) or [None])[0]
+                    if o_consume and o_unit:
+                        new_txt_s, new_inf_s = o_consume[3], o_unit[3]
+                    else:
+                        new_txt_s, new_inf_s = None, None
+                else:
+                    o_inf = (oth_txts.get(("TMPro.TextMeshProUGUI", f"{p_base}/InfoText (TMP)")) or [None])[0]
+                    new_txt_s = ""
+                    new_inf_s = o_inf[3] if o_inf else None
+                if new_txt_s is not None and new_inf_s is not None:
+                    # Re-extract fresh offsets because k_jp_txt may have been patched above
+                    fresh_txts = extract_af_texts(jp_af)
+                    for target_k, repl_s in ((k_jp_txt, new_txt_s), (k_jp_inf, new_inf_s)):
+                        for j_obj, j_off, j_len, j_str in fresh_txts.get(target_k, []):
+                            if j_str != repl_s:
+                                j_obj.set_raw_data(splice_unity_string(j_obj.get_raw_data(), j_off, j_len, repl_s))
+                                stats["replaced"] += 1
+                            stats["purchase_confirm_verified"] += 1
     return stats
 
 
@@ -951,9 +983,10 @@ def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None
     tex_stats = transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc=is_pc)
 
     print(f"[{plat}/{lang}] 4/5 Transplanting built-in scene, MenuPlate & resources.assets static texts...", flush=True)
-    txt_stats = transplant_scene_texts(env_jp, env_oth)
+    txt_stats = transplant_scene_texts(env_jp, env_oth, lang=lang)
     assert txt_stats["fiction_verified"] >= 2, f"Expected >=2 fiction disclaimers replaced, got {txt_stats}"
     assert txt_stats["menu_verified"] >= 16, f"Expected >=16 MenuPlate TMP labels replaced, got {txt_stats}"
+    assert txt_stats["purchase_confirm_verified"] >= 2, f"Expected PurchaseConfirmationPopup texts patched, got {txt_stats}"
 
     print(f"[{plat}/{lang}] 5/5 Transplanting 4 QuestMapNodeData world-map ScriptableObjects...", flush=True)
     qmn_stats = transplant_quest_map_nodes(env_jp, env_oth)

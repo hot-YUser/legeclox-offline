@@ -127,17 +127,24 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			mode = "full_max"
 		}
 		gs.Cfg.SaveMode = mode
-		gs.Cfg.UnlimitedStamina = (mode != "fresh")
+		gs.Cfg.UnlimitedStamina = true
 		if gs.Slots != nil {
 			if sm := gs.findSlotMetaLocked(gs.Slots.ActiveSlotID); sm != nil {
 				sm.Mode = mode
+				if sm.PrefsEpoch <= 0 {
+					sm.PrefsEpoch = 1
+				}
+				sm.PrefsEpoch++
 			}
 		}
 		_ = gs.saveConfigLocked()
 		gs.writeHookIniLocked()
 		err := gs.loadSeedLocked(mode)
+		gs.enforceInfiniteCapsLocked()
+		_ = gs.saveUserDataLocked()
 		gs.GachaHist = []any{}
 		_ = gs.saveGachaHistLocked()
+		_ = gs.saveSlotsIndexLocked()
 		gs.mu.Unlock()
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})

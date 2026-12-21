@@ -443,6 +443,16 @@ _VERIFIED_LEN_DIFF_PAIRS: dict[str, list[tuple[str, str, str]]] = {
             "本当に撤退しますか？",
             "確定撤離關卡嗎？",
         ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.QuestMapListViewItem::UpdateContent/1",
+            "メインクエスト  ",
+            "通關主線關卡",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.QuestMapListViewItem::UpdateContent/1",
+            "をクリアで解放",
+            "後解放",
+        ),
     ],
     "en": [
         (
@@ -539,6 +549,16 @@ _VERIFIED_LEN_DIFF_PAIRS: dict[str, list[tuple[str, str, str]]] = {
             "Assembly-CSharp.dll|Domains.UseCase.LegendMasteryUseCase::GetLegendMasteryEffectDescriptionText/3",
             "{0}％アップ",
             " {0}% up",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.ItemConsumptionPopupBehaviour::Initialize/4",
+            "を{0}消費します。\n本当に出撃しますか?",
+            "{0} will be consumed.\nDo you really want to sortie?",
+        ),
+        (
+            "Assembly-CSharp.dll|Alter.UI.QuestMapListViewItem::UpdateContent/1",
+            "メインクエスト  ",
+            "Released by clearing ",
         ),
     ],
 }
@@ -706,6 +726,12 @@ def build_translation_map(jp_lits, jp_body, jp_tbls, oth_lits, oth_body, oth_tbl
             en_lm = [oth_lits[i] for i in oth_body[lm_sig]]
             if "まで" in jp_lm and not any("まで" in s for s in en_lm):
                 mapping["まで"] = ""
+        qm_sig = "Assembly-CSharp.dll|Alter.UI.QuestMapListViewItem::UpdateContent/1"
+        if qm_sig in jp_body and qm_sig in oth_body:
+            jp_qm = [jp_lits[i] for i in jp_body[qm_sig]]
+            en_qm = [oth_lits[i] for i in oth_body[qm_sig]]
+            if "をクリアで解放" in jp_qm and "Released by clearing " in en_qm and "をクリアで解放" not in en_qm:
+                mapping["をクリアで解放"] = ""
 
     # Method-verified official 4.3 <-> 5.1 len_diff UI entries (asserted verbatim in both APKs).
     for sig, jp_s, oth_s in _VERIFIED_LEN_DIFF_PAIRS.get(lang_code, ()):

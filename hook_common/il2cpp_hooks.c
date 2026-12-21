@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 HookConfig g_hcfg = {
     18590,
@@ -34,6 +35,13 @@ fn_type_get_object p_type_get_object = NULL;
 fn_runtime_invoke p_runtime_invoke = NULL;
 fn_comp_get_go p_comp_get_go = NULL;
 fn_go_set_active p_go_set_active = NULL;
+
+typedef void* (*fn_value_box)(void* klass, void* data);
+typedef void* (*fn_array_new)(void* elem_cls, uintptr_t len);
+typedef void  (*fn_field_static_get_value)(void* field, void* value);
+static fn_value_box p_value_box = NULL;
+static fn_array_new p_array_new = NULL;
+static fn_field_static_get_value p_field_static_get_value = NULL;
 
 typedef struct {
     void* klass;
@@ -224,12 +232,15 @@ static size_t g_pim_off_idt = 0;
 static size_t g_pim_off_acc = 0;
 static int g_pim_logged = 0;
 
+static void refresh_active_slot_tag(int force);
+
 static void hook_PlayerIdentifierModel_ctor(void* self, void* pid, void* pwd, void* idt, void* acc, void* method) {
     (void)method;
     if (!self) return;
     // Guard against MSVC /OPT:ICF & LLD ICF folding PlayerIdentifierModel..ctor with other
     // 4-field constructors (e.g. AnnouncementPopupModel..ctor, SynergyMasterModel..ctor).
     if (g_pim_cls && p_object_get_class && p_object_get_class(self) == g_pim_cls) {
+        refresh_active_slot_tag(1);
         if (is_il2cpp_str_empty(pid)) pid = p_string_new("100001");
         if (is_il2cpp_str_empty(pwd)) pwd = p_string_new("offline-password-v600");
         if (is_il2cpp_str_empty(idt)) idt = p_string_new("offline-id-token-v600");
@@ -275,6 +286,7 @@ static fn_void_self p_erb_setup_toggle = NULL;
 static void hook_EventRotationBehaviour_Setup(void* self, void* model, void* method) {
     (void)method;
     if (!self) return;
+    refresh_active_slot_tag(1);
     int remaining = 1;
     if (model && p_object_get_class) {
         void* vm_cls = p_object_get_class(model);
@@ -569,6 +581,243 @@ static void hook_ClientUseCase_SendError(void* code_str, void* msg_str, void* me
     plat_log("[v6hook] ClientUseCase.SendError code=%s msg=%s", code, msg);
 }
 
+// ---- 2f. Cross-Platform Save-Slot PlayerPrefs Isolation + Tutorial Standard-Battle Guard ----
+// Hooks Common.CommonEnum.PlayerPrefsTypeExtend.GetKey(PlayerPrefsType) — identical on PC & Android!
+//   - Device-level settings in GetIgnoreKeyList() (sound, graphics quality, review, etc.) remain shared.
+//   - All gameplay preferences (BattleOption=12, SubQuestContent=87, sort/filters, etc.) are namespaced
+//     by "s_<slot_id>_e<prefs_epoch>_" fetched from GET /offline/slot/active, flushing in-memory Cache on switch/reset.
+//   - During tutorial (TutorialUseCase.IsPlaying()), BattleOption (12) is always isolated to an empty key
+//     so simplified-battle/auto-battle settings from another slot can NEVER freeze tutorial battles.
+typedef uint8_t (*fn_bool_0)(void* method);
+typedef void (*fn_void_int32)(int32_t v, void* method);
+
+static void* g_cls_prefs_type = NULL;
+static void* g_mi_enum_tostring = NULL;
+static void* g_fld_prefs_cache = NULL;
+static fn_void_int32 p_prefs_delete_cache = NULL;
+static fn_void_int32 p_prefs_delete_key = NULL;
+static fn_bool_0 p_tut_is_playing = NULL;
+
+static char g_slot_prefs_tag[96] = "s_slot_1_e1";
+static time_t g_slot_prefs_last_poll = 0;
+static int g_slot_prefs_inited = 0;
+
+static int is_global_device_pref_key(int32_t t) {
+    // Official PlayerPrefsHelperMethod.GetIgnoreKeyList() global device/UI preference keys
+    switch (t) {
+        case 14: case 32: case 33: case 34:
+        case 42: case 44: case 46:
+        case 70: case 71: case 73: case 74:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static void parse_json_str_field(const char* json, const char* key, char* out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!json || !key) return;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(json, pat);
+    if (!p) return;
+    p += strlen(pat);
+    while (*p == ' ' || *p == ':' || *p == '\t') p++;
+    if (*p != '"') return;
+    p++;
+    size_t j = 0;
+    while (*p && *p != '"' && j + 1 < out_sz) {
+        char c = *p++;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out[j++] = c;
+        }
+    }
+    out[j] = '\0';
+}
+
+static int parse_json_int_field(const char* json, const char* key, int def_val) {
+    if (!json || !key) return def_val;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(json, pat);
+    if (!p) return def_val;
+    p += strlen(pat);
+    while (*p == ' ' || *p == ':' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return def_val;
+    return atoi(p);
+}
+
+static void flush_playerprefs_cache(void) {
+    if (!g_fld_prefs_cache || !p_field_static_get_value || !p_object_get_class || !p_runtime_invoke) return;
+    void* dict = NULL;
+    p_field_static_get_value(g_fld_prefs_cache, &dict);
+    if (!dict) return;
+    void* dcls = p_object_get_class(dict);
+    void* m_clr = dcls ? p_class_get_method_from_name(dcls, "Clear", 0) : NULL;
+    if (m_clr) {
+        void* exc = NULL;
+        p_runtime_invoke(m_clr, dict, NULL, &exc);
+        if (!exc) plat_log("[v6hook] Flushed PlayerPrefsHelperMethod.Cache for slot switch (%s)", g_slot_prefs_tag);
+    }
+}
+
+static void refresh_active_slot_tag(int force) {
+    time_t now = time(NULL);
+    if (!force && g_slot_prefs_inited && (now - g_slot_prefs_last_poll) < 2) return;
+    g_slot_prefs_last_poll = now;
+    char resp[512];
+    int n = plat_http_local("GET", "/offline/slot/active", NULL, resp, sizeof(resp));
+    if (n > 0 && resp[0] != '\0') {
+        char sid[48];
+        parse_json_str_field(resp, "slot_id", sid, sizeof(sid));
+        int ep = parse_json_int_field(resp, "prefs_epoch", 1);
+        if (ep <= 0) ep = 1;
+        if (sid[0] == '\0') snprintf(sid, sizeof(sid), "slot_1");
+        char next_tag[96];
+        snprintf(next_tag, sizeof(next_tag), "s_%s_e%d", sid, ep);
+        if (!g_slot_prefs_inited) {
+            snprintf(g_slot_prefs_tag, sizeof(g_slot_prefs_tag), "%s", next_tag);
+            g_slot_prefs_inited = 1;
+            plat_log("[v6hook] Slot PlayerPrefs isolation active: prefix=%s", g_slot_prefs_tag);
+        } else if (strcmp(g_slot_prefs_tag, next_tag) != 0) {
+            snprintf(g_slot_prefs_tag, sizeof(g_slot_prefs_tag), "%s", next_tag);
+            flush_playerprefs_cache();
+        }
+    }
+}
+
+void hook_common_on_battle_setup(void) {
+    refresh_active_slot_tag(1);
+    if (p_tut_is_playing && p_tut_is_playing(NULL)) {
+        if (p_prefs_delete_key) {
+            p_prefs_delete_key(12, NULL); // Delete __tut_clean_BattleOption + evict Cache[12]
+        } else if (p_prefs_delete_cache) {
+            p_prefs_delete_cache(12, NULL); // Fallback: evict BattleOption from Cache
+        }
+        plat_log("[v6hook] Tutorial battle detected -> cleared BattleOption (forcing standard animation)");
+    }
+}
+
+static void* hook_PlayerPrefsTypeExtend_GetKey(int32_t type, void* method) {
+    (void)method;
+    char base_key[96];
+    base_key[0] = '\0';
+    if (g_cls_prefs_type && g_mi_enum_tostring && p_value_box && p_runtime_invoke) {
+        int32_t tv = type;
+        void* boxed = p_value_box(g_cls_prefs_type, &tv);
+        if (boxed) {
+            void* exc = NULL;
+            void* s = p_runtime_invoke(g_mi_enum_tostring, boxed, NULL, &exc);
+            if (!exc && s) il2cpp_str_to_utf8(s, base_key, sizeof(base_key));
+        }
+    }
+    if (base_key[0] == '\0') {
+        snprintf(base_key, sizeof(base_key), "PrefKey_%d", (int)type);
+    }
+    if (is_global_device_pref_key(type)) {
+        return p_string_new(base_key);
+    }
+    if (type == 12 && p_tut_is_playing && p_tut_is_playing(NULL)) {
+        // Tutorial battle guard: isolate BattleOption to a guaranteed-empty key
+        return p_string_new("__tut_clean_BattleOption");
+    }
+    refresh_active_slot_tag(0);
+    char scoped[224];
+    snprintf(scoped, sizeof(scoped), "%s_%s", g_slot_prefs_tag, base_key);
+    return p_string_new(scoped);
+}
+
+// ---- 2g. Alter.UI.ItemConsumptionPopupBehaviour.Initialize (TW official word order + EN spacing) ----
+typedef void (*fn_popup_setup_close)(void* self, void* ua, void* method);
+typedef void (*fn_btn_change_normal)(void* btn, void* method);
+typedef void (*fn_btn_set_listener)(void* btn, int32_t sound_type, void* ua_arr, void* method);
+typedef void* (*fn_base_get_state)(void* self, void* method);
+typedef void (*fn_substate_set_state)(void* st, int32_t state, uint8_t force, void* method);
+typedef void (*fn_ua_ctor)(void* ua, void* target, intptr_t method_ptr, void* method);
+
+static size_t g_icp_off_decide = 0;
+static size_t g_icp_off_cancel = 0;
+static size_t g_icp_off_btn_cancel = 0;
+static size_t g_icp_off_btn_ok = 0;
+static size_t g_icp_off_message = 0;
+static void* g_icp_mi_b0 = NULL;
+static void* g_icp_mi_b1 = NULL;
+static void* g_icp_mi_b2 = NULL;
+static void* g_cls_unity_action = NULL;
+static fn_ua_ctor p_ua_ctor = NULL;
+static fn_popup_setup_close p_popup_setup_close = NULL;
+static fn_btn_change_normal p_btn_change_normal = NULL;
+static fn_btn_set_listener p_btn_set_listener = NULL;
+static fn_base_get_state p_base_get_state = NULL;
+static fn_substate_set_state p_substate_set_state = NULL;
+static void* g_mi_tmp_set_text_icp = NULL;
+
+static void* make_unity_action_for(void* target, void* mi) {
+    if (!g_cls_unity_action || !p_object_new || !p_ua_ctor || !mi) return NULL;
+    void* ua = p_object_new(g_cls_unity_action);
+    if (!ua) return NULL;
+    p_ua_ctor(ua, target, (intptr_t)mi, NULL);
+    return ua;
+}
+
+static void* make_unity_action_arr1(void* ua) {
+    if (!g_cls_unity_action || !p_array_new || !ua) return NULL;
+    void* arr = p_array_new(g_cls_unity_action, 1);
+    if (!arr) return NULL;
+    *(void**)((uint8_t*)arr + 32) = ua;
+    return arr;
+}
+
+static void hook_ItemConsumptionPopup_Initialize(
+    void* self, void* item_name, int32_t item_count, void* decide_cb, void* cancel_cb, void* method) {
+    (void)method;
+    if (!self) return;
+    if (g_icp_off_decide) *(void**)((uint8_t*)self + g_icp_off_decide) = decide_cb;
+    if (g_icp_off_cancel) *(void**)((uint8_t*)self + g_icp_off_cancel) = cancel_cb;
+
+    void* btn_cancel = g_icp_off_btn_cancel ? *(void**)((uint8_t*)self + g_icp_off_btn_cancel) : NULL;
+    void* btn_ok     = g_icp_off_btn_ok     ? *(void**)((uint8_t*)self + g_icp_off_btn_ok)     : NULL;
+    if (btn_cancel && p_btn_change_normal) p_btn_change_normal(btn_cancel, NULL);
+    if (btn_ok     && p_btn_change_normal) p_btn_change_normal(btn_ok, NULL);
+
+    if (p_popup_setup_close && g_icp_mi_b0) {
+        void* ua0 = make_unity_action_for(self, g_icp_mi_b0);
+        if (ua0) p_popup_setup_close(self, ua0, NULL);
+    }
+    if (btn_cancel && p_btn_set_listener && g_icp_mi_b1) {
+        void* arr1 = make_unity_action_arr1(make_unity_action_for(self, g_icp_mi_b1));
+        if (arr1) p_btn_set_listener(btn_cancel, 0, arr1, NULL);
+    }
+    if (btn_ok && p_btn_set_listener && g_icp_mi_b2) {
+        void* arr2 = make_unity_action_arr1(make_unity_action_for(self, g_icp_mi_b2));
+        if (arr2) p_btn_set_listener(btn_ok, 0, arr2, NULL);
+    }
+
+    void* msg_tmp = g_icp_off_message ? *(void**)((uint8_t*)self + g_icp_off_message) : NULL;
+    if (msg_tmp && g_mi_tmp_set_text_icp && p_runtime_invoke) {
+        char name_buf[256];
+        hook_common_str_to_utf8(item_name, name_buf, sizeof(name_buf));
+        char formatted[512];
+        if (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0) {
+            // Verbatim official TW 4.3.0 literals from ItemConsumptionPopupBehaviour::Initialize
+            snprintf(formatted, sizeof(formatted), "將消耗%d個<color=#ff8c00>%s</color>。\n確定要出擊嗎?", (int)item_count, name_buf);
+        } else {
+            // Verbatim official EN 4.3.0 literals from ItemConsumptionPopupBehaviour::Initialize
+            snprintf(formatted, sizeof(formatted), "<color=#ff8c00>%s</color> %d will be consumed.\nDo you really want to sortie?", name_buf, (int)item_count);
+        }
+        void* s = p_string_new(formatted);
+        void* params[1] = { s };
+        void* exc = NULL;
+        p_runtime_invoke(g_mi_tmp_set_text_icp, msg_tmp, params, &exc);
+    }
+
+    if (p_base_get_state && p_substate_set_state) {
+        void* st = p_base_get_state(self, NULL);
+        if (st) p_substate_set_state(st, 2, 1, NULL);
+    }
+}
+
 // ---- 3. Shared Synchronous Hook Installer ----
 void* hook_common_find_image(const char* target_name) {
     if (!p_domain_get || !p_domain_get_assemblies) return NULL;
@@ -615,6 +864,9 @@ void hook_common_install_all(void* il2cpp_lib) {
     p_class_get_type = (fn_class_get_type)plat_dlsym(il2cpp_lib, "il2cpp_class_get_type");
     p_type_get_object = (fn_type_get_object)plat_dlsym(il2cpp_lib, "il2cpp_type_get_object");
     p_runtime_invoke = (fn_runtime_invoke)plat_dlsym(il2cpp_lib, "il2cpp_runtime_invoke");
+    p_value_box = (fn_value_box)plat_dlsym(il2cpp_lib, "il2cpp_value_box");
+    p_array_new = (fn_array_new)plat_dlsym(il2cpp_lib, "il2cpp_array_new");
+    p_field_static_get_value = (fn_field_static_get_value)plat_dlsym(il2cpp_lib, "il2cpp_field_static_get_value");
     ingame_ui_bind_extra_symbols(il2cpp_lib);
 
     if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image || !p_image_get_name ||
@@ -965,6 +1217,89 @@ void hook_common_install_all(void* il2cpp_lib) {
         if (m_op && *(void**)m_op) {
             int ok = plat_patch_jmp(*(void**)m_op, (void*)hook_PathUtility_GetOpeningMoviePath);
             plat_log("[v6hook] Hooked PathUtility.GetOpeningMoviePath ok=%d", ok);
+        }
+    }
+
+    // F1b) Cross-Platform Save-Slot PlayerPrefs Isolation + Tutorial Battle Guard
+    {
+        void* mscorlib_img = hook_common_find_image("mscorlib.dll");
+        void* enum_cls = mscorlib_img ? p_class_from_name(mscorlib_img, "System", "Enum") : NULL;
+        g_mi_enum_tostring = enum_cls ? p_class_get_method_from_name(enum_cls, "ToString", 0) : NULL;
+        g_cls_prefs_type = p_class_from_name(img, "Common.CommonEnum", "PlayerPrefsType");
+
+        void* pphm_cls = p_class_from_name(img, "Domains.User.LocalPlayerSetting", "PlayerPrefsHelperMethod");
+        if (pphm_cls) {
+            g_fld_prefs_cache = p_class_get_field_from_name(pphm_cls, "Cache");
+            void* m_dc = p_class_get_method_from_name(pphm_cls, "DeleteCache", 1);
+            void* m_dk = p_class_get_method_from_name(pphm_cls, "DeleteKey", 1);
+            if (m_dc && *(void**)m_dc) p_prefs_delete_cache = (fn_void_int32)(*(void**)m_dc);
+            if (m_dk && *(void**)m_dk) p_prefs_delete_key = (fn_void_int32)(*(void**)m_dk);
+        }
+        void* tut_cls = p_class_from_name(img, "Domains.UseCase.Tutorial", "TutorialUseCase");
+        if (tut_cls) {
+            void* m_ip = p_class_get_method_from_name(tut_cls, "IsPlaying", 0);
+            if (m_ip && *(void**)m_ip) p_tut_is_playing = (fn_bool_0)(*(void**)m_ip);
+        }
+        void* ppte_cls = p_class_from_name(img, "Common.CommonEnum", "PlayerPrefsTypeExtend");
+        if (ppte_cls && g_cls_prefs_type && g_mi_enum_tostring && p_value_box) {
+            void* m_gk = p_class_get_method_from_name(ppte_cls, "GetKey", 1);
+            if (m_gk && *(void**)m_gk) {
+                refresh_active_slot_tag(1);
+                int ok = plat_patch_jmp(*(void**)m_gk, (void*)hook_PlayerPrefsTypeExtend_GetKey);
+                plat_log("[v6hook] Hooked PlayerPrefsTypeExtend.GetKey (slot prefs isolation + tutorial guard) ok=%d tag=%s",
+                         ok, g_slot_prefs_tag);
+            }
+        }
+    }
+
+    // F1c) ItemConsumptionPopupBehaviour.Initialize localized wording (TW reordered official text + EN spacing)
+    if (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0 ||
+        strcmp(g_hcfg.lang, "en") == 0 || strcmp(g_hcfg.lang, "EN") == 0) {
+        void* icp_cls = p_class_from_name(img, "Alter.UI", "ItemConsumptionPopupBehaviour");
+        void* pop_cls = p_class_from_name(img, "Base.Component", "PopupComponentBehaviour");
+        void* bb_cls  = p_class_from_name(img, "Common", "BaseBehaviour");
+        void* ss_cls  = p_class_from_name(img, "Common.Utils", "SubState");
+        void* abs_cls = p_class_from_name(img, "Common.UI.ButtonSimple", "AlterButtonSimple");
+        void* tmp_img = hook_common_find_image("Unity.TextMeshPro.dll");
+        void* tmp_cls = tmp_img ? p_class_from_name(tmp_img, "TMPro", "TMP_Text") : NULL;
+        g_cls_unity_action = core_img ? p_class_from_name(core_img, "UnityEngine.Events", "UnityAction") : NULL;
+        if (icp_cls && pop_cls && bb_cls && ss_cls && abs_cls && tmp_cls && g_cls_unity_action && p_array_new && p_object_new) {
+            void* f_dec = p_class_get_field_from_name(icp_cls, "m_decideCallback");
+            void* f_can = p_class_get_field_from_name(icp_cls, "m_cancelCallback");
+            void* f_bc  = p_class_get_field_from_name(icp_cls, "cancelButton");
+            void* f_bo  = p_class_get_field_from_name(icp_cls, "okButton");
+            void* f_msg = p_class_get_field_from_name(icp_cls, "message");
+            if (f_dec) g_icp_off_decide     = p_field_get_offset(f_dec);
+            if (f_can) g_icp_off_cancel     = p_field_get_offset(f_can);
+            if (f_bc)  g_icp_off_btn_cancel = p_field_get_offset(f_bc);
+            if (f_bo)  g_icp_off_btn_ok     = p_field_get_offset(f_bo);
+            if (f_msg) g_icp_off_message    = p_field_get_offset(f_msg);
+
+            g_icp_mi_b0 = p_class_get_method_from_name(icp_cls, "<Initialize>b__12_0", 0);
+            g_icp_mi_b1 = p_class_get_method_from_name(icp_cls, "<Initialize>b__12_1", 0);
+            g_icp_mi_b2 = p_class_get_method_from_name(icp_cls, "<Initialize>b__12_2", 0);
+            void* m_uac = p_class_get_method_from_name(g_cls_unity_action, ".ctor", 2);
+            void* m_scb = p_class_get_method_from_name(pop_cls, "SetupCloseButton", 1);
+            void* m_cn  = p_class_get_method_from_name(abs_cls, "ChangeNormal", 0);
+            void* m_sl  = p_class_get_method_from_name(abs_cls, "SetListenerOnClick", 2);
+            void* m_gs  = p_class_get_method_from_name(bb_cls, "get_state", 0);
+            void* m_ss  = p_class_get_method_from_name(ss_cls, "SetState", 2);
+            g_mi_tmp_set_text_icp = p_class_get_method_from_name(tmp_cls, "set_text", 1);
+            void* m_init = p_class_get_method_from_name(icp_cls, "Initialize", 4);
+
+            if (m_uac && *(void**)m_uac) p_ua_ctor = (fn_ua_ctor)(*(void**)m_uac);
+            if (m_scb && *(void**)m_scb) p_popup_setup_close = (fn_popup_setup_close)(*(void**)m_scb);
+            if (m_cn  && *(void**)m_cn)  p_btn_change_normal = (fn_btn_change_normal)(*(void**)m_cn);
+            if (m_sl  && *(void**)m_sl)  p_btn_set_listener  = (fn_btn_set_listener)(*(void**)m_sl);
+            if (m_gs  && *(void**)m_gs)  p_base_get_state    = (fn_base_get_state)(*(void**)m_gs);
+            if (m_ss  && *(void**)m_ss)  p_substate_set_state = (fn_substate_set_state)(*(void**)m_ss);
+
+            if (m_init && *(void**)m_init && g_icp_off_message && g_icp_mi_b0 && g_icp_mi_b1 && g_icp_mi_b2 &&
+                p_ua_ctor && p_popup_setup_close && p_btn_change_normal && p_btn_set_listener &&
+                p_base_get_state && p_substate_set_state && g_mi_tmp_set_text_icp) {
+                int ok = plat_patch_jmp(*(void**)m_init, (void*)hook_ItemConsumptionPopup_Initialize);
+                plat_log("[v6hook] Hooked ItemConsumptionPopupBehaviour.Initialize (%s) ok=%d", g_hcfg.lang, ok);
+            }
         }
     }
 
