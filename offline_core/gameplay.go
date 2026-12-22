@@ -999,57 +999,179 @@ func (gs *GameState) computeBannerRateTableLocked(groupID, gachaOrTableID string
 		}
 	}
 
-	// 2. Unified formula for historical & JP 4.5-4.23 banners:
-	//    SSR-only pools -> 100.0% SSR; standard pools -> 3.0% SSR (55% to pickups), 18.0% SR, 79.0% R
+	// 2. Authoritative unified rate profile from game_catalog.json["gacha_rate_profiles"]
+	//    (identical single source of truth used to synthesize master_load_*.json providing_ratio_display_parts)
 	pickups, ssr, sr, rPool := gs.resolveBannerPoolsLocked(groupID, gachaOrTableID)
 	puSet := make(map[string]bool, len(pickups))
 	for _, c := range pickups {
 		puSet[c] = true
 	}
-	var out []rateEntry
-	ssrTotalPct := 3.0
-	if len(sr) == 0 && len(rPool) == 0 {
+	var srMain, srSupp, rMain, rSupp []string
+	for _, c := range sr {
+		if gs.isSupportCharLocked(c) {
+			srSupp = append(srSupp, c)
+		} else {
+			srMain = append(srMain, c)
+		}
+	}
+	for _, c := range rPool {
+		if gs.isSupportCharLocked(c) {
+			rSupp = append(rSupp, c)
+		} else {
+			rMain = append(rMain, c)
+		}
+	}
+	appendRoleSplit := func(out []rateEntry, rar int, mainList, suppList []string, mPct, sPct float64) []rateEntry {
+		if len(mainList) == 0 && len(suppList) > 0 {
+			sPct += mPct
+			mPct = 0
+		} else if len(mainList) > 0 && len(suppList) == 0 {
+			mPct += sPct
+			sPct = 0
+		}
+		if len(mainList) > 0 && mPct > 0 {
+			each := mPct / float64(len(mainList))
+			for _, c := range mainList {
+				out = append(out, rateEntry{CharID: c, Rarity: rar, IsPickup: puSet[c], Pct: each})
+			}
+		}
+		if len(suppList) > 0 && sPct > 0 {
+			each := sPct / float64(len(suppList))
+			for _, c := range suppList {
+				out = append(out, rateEntry{CharID: c, Rarity: rar, IsPickup: puSet[c], Pct: each})
+			}
+		}
+		return out
+	}
+
+	if profiles, ok := gs.Catalog["gacha_rate_profiles"].(map[string]any); ok {
+		if rp, ok := profiles[resolvedGroup].(map[string]any); ok {
+			puWeights, _ := rp["pu_weights"].(map[string]any)
+			nonPuM := toFloat64(rp["non_pu_ssr_m"], 0)
+			nonPuS := toFloat64(rp["non_pu_ssr_s"], 0)
+			srM := toFloat64(rp["sr_m"], 0)
+			srS := toFloat64(rp["sr_s"], 0)
+			rM := toFloat64(rp["r_m"], 0)
+			rS := toFloat64(rp["r_s"], 0)
+
+			var puSSR, npuMain, npuSupp []string
+			for _, c := range ssr {
+				if puSet[c] {
+					puSSR = append(puSSR, c)
+				} else if gs.isSupportCharLocked(c) {
+					npuSupp = append(npuSupp, c)
+				} else {
+					npuMain = append(npuMain, c)
+				}
+			}
+			// Roll over non-PU SSR quota if one side is absent
+			if len(npuMain) == 0 && len(npuSupp) > 0 {
+				nonPuS += nonPuM
+				nonPuM = 0
+			} else if len(npuMain) > 0 && len(npuSupp) == 0 {
+				nonPuM += nonPuS
+				nonPuS = 0
+			}
+			extraPerPU := 0.0
+			if len(npuMain) == 0 && len(npuSupp) == 0 && len(puSSR) > 0 && (nonPuM+nonPuS) > 0 {
+				extraPerPU = (nonPuM + nonPuS) / float64(len(puSSR))
+				nonPuM, nonPuS = 0, 0
+			}
+
+			out := make([]rateEntry, 0, len(ssr)+len(sr)+len(rPool))
+			for _, c := range puSSR {
+				w := toFloat64(puWeights[c], 0) + extraPerPU
+				if w <= 0 && len(puSSR) > 0 {
+					w = toFloat64(rp["ssr_total"], 4.0) / float64(len(puSSR))
+				}
+				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: true, Pct: w})
+			}
+			if len(npuMain) > 0 && nonPuM > 0 {
+				each := nonPuM / float64(len(npuMain))
+				for _, c := range npuMain {
+					out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: false, Pct: each})
+				}
+			}
+			if len(npuSupp) > 0 && nonPuS > 0 {
+				each := nonPuS / float64(len(npuSupp))
+				for _, c := range npuSupp {
+					out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: false, Pct: each})
+				}
+			}
+			out = appendRoleSplit(out, 3, srMain, srSupp, srM, srS)
+			out = appendRoleSplit(out, 2, rMain, rSupp, rM, rS)
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+
+	// 3. Official fallback formula if no rate profile exists:
+	//    SSR-only pools -> 100.0% SSR; standard pools -> 4.0% SSR (1-PU: 1.0%+1.5%M+1.5%S; 2+ PU: 2.4%+0.8%M+0.8%S; 0-PU: 2.0%M+2.0%S),
+	//    22.0% SR (11%M+11%S), 74.0% R (37%M+37%S).
+	out := make([]rateEntry, 0, len(ssr)+len(sr)+len(rPool))
+	isSSROnly := len(sr) == 0 && len(rPool) == 0
+	ssrTotalPct := 4.0
+	if isSSROnly {
 		ssrTotalPct = 100.0
 	}
-	// SSR tier
 	if len(ssr) > 0 {
-		var puSSR, nonPuSSR []string
+		var puSSR, npuMain, npuSupp []string
 		for _, c := range ssr {
 			if puSet[c] {
 				puSSR = append(puSSR, c)
+			} else if gs.isSupportCharLocked(c) {
+				npuSupp = append(npuSupp, c)
 			} else {
-				nonPuSSR = append(nonPuSSR, c)
+				npuMain = append(npuMain, c)
 			}
 		}
-		if len(puSSR) > 0 && len(nonPuSSR) > 0 {
-			puPct := (ssrTotalPct * 0.55) / float64(len(puSSR))
-			remPct := (ssrTotalPct * 0.45) / float64(len(nonPuSSR))
-			for _, c := range puSSR {
-				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: true, Pct: puPct})
+		var puTot, npuM, npuS float64
+		if len(puSSR) > 0 && (len(npuMain) > 0 || len(npuSupp) > 0) {
+			if isSSROnly {
+				puTot = 60.0
+				npuM, npuS = 20.0, 20.0
+			} else if len(puSSR) == 1 {
+				puTot = 1.0
+				npuM, npuS = 1.5, 1.5
+			} else {
+				puTot = 2.4
+				npuM, npuS = 0.8, 0.8
 			}
-			for _, c := range nonPuSSR {
-				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: false, Pct: remPct})
-			}
+		} else if len(puSSR) > 0 {
+			puTot = ssrTotalPct
 		} else {
-			each := ssrTotalPct / float64(len(ssr))
-			for _, c := range ssr {
-				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: puSet[c], Pct: each})
+			npuM, npuS = ssrTotalPct/2.0, ssrTotalPct/2.0
+		}
+		if len(npuMain) == 0 && len(npuSupp) > 0 {
+			npuS += npuM
+			npuM = 0
+		} else if len(npuMain) > 0 && len(npuSupp) == 0 {
+			npuM += npuS
+			npuS = 0
+		}
+		if len(puSSR) > 0 && puTot > 0 {
+			each := puTot / float64(len(puSSR))
+			for _, c := range puSSR {
+				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: true, Pct: each})
+			}
+		}
+		if len(npuMain) > 0 && npuM > 0 {
+			each := npuM / float64(len(npuMain))
+			for _, c := range npuMain {
+				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: false, Pct: each})
+			}
+		}
+		if len(npuSupp) > 0 && npuS > 0 {
+			each := npuS / float64(len(npuSupp))
+			for _, c := range npuSupp {
+				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: false, Pct: each})
 			}
 		}
 	}
-	// SR tier (18.0%)
-	if len(sr) > 0 {
-		each := 18.0 / float64(len(sr))
-		for _, c := range sr {
-			out = append(out, rateEntry{CharID: c, Rarity: 3, IsPickup: puSet[c], Pct: each})
-		}
-	}
-	// R tier (79.0%)
-	if len(rPool) > 0 {
-		each := 79.0 / float64(len(rPool))
-		for _, c := range rPool {
-			out = append(out, rateEntry{CharID: c, Rarity: 2, IsPickup: puSet[c], Pct: each})
-		}
+	if !isSSROnly {
+		out = appendRoleSplit(out, 3, srMain, srSupp, 11.0, 11.0)
+		out = appendRoleSplit(out, 2, rMain, rSupp, 37.0, 37.0)
 	}
 	return out
 }

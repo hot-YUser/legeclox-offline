@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -1189,8 +1190,9 @@ func TestGachaNoProtagonistGuaranteesAndJPButtonUnit(t *testing.T) {
 			}
 		}
 	}
-	if len(strSliceFromAny(glob["ssr"])) != 340 {
-		t.Fatalf("expected 340 gacha-eligible SSRs in global_pools.ssr, got %d", len(strSliceFromAny(glob["ssr"])))
+	if len(strSliceFromAny(glob["ssr"])) != 124 || len(strSliceFromAny(glob["sr"])) != 22 || len(strSliceFromAny(glob["r"])) != 19 {
+		t.Fatalf("expected canonical permanent global_pools 124 SSR / 22 SR / 19 R, got %d / %d / %d",
+			len(strSliceFromAny(glob["ssr"])), len(strSliceFromAny(glob["sr"])), len(strSliceFromAny(glob["r"])))
 	}
 	allPools := gs.Catalog["gacha_pools"].(map[string]any)
 	for ggid, raw := range allPools {
@@ -1224,7 +1226,7 @@ func TestGachaNoProtagonistGuaranteesAndJPButtonUnit(t *testing.T) {
 	// Check live providing_ratio endpoint for Sp90050, Sp90003, Sp90070, Special_Chara1
 	for _, ft := range []string{"First_Sp90050_01", "Unowned_SSR_01", "Fafnir_guaranteed_Global_01", "First_Special_Chara1_01"} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/master/load_gacha_providing_ratio_master_data?firstTableId="+ft, nil))
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/master/load_gacha_providing_ratio_master_data?firstTableId="+url.QueryEscape(ft), nil))
 		if rec.Code != 200 {
 			t.Fatalf("providing_ratio %s HTTP %d", ft, rec.Code)
 		}
@@ -1639,4 +1641,271 @@ func TestTrilingualGachaAnnouncementsAndMiscServing(t *testing.T) {
 			t.Fatalf("%s GET %s failed: status=%d", tc.lang, tc.path, rec.Code)
 		}
 	}
+}
+
+func TestHistoricalGachaEraRostersAndRates(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	// Load built master_load_zh_tw & era_catalog character_versions
+	mlTW := doJSONReq(t, h, "POST", "/v1/master/load_master_data", map[string]any{})["result"].(map[string]any)["master_gacha"].(map[string]any)
+	gidToGG := map[string]string{}
+	for _, it := range mlTW["gacha_group_setting"].([]any) {
+		m := it.(map[string]any)
+		gidToGG[strField(m, "gacha_id")] = strField(m, "gacha_group_id")
+	}
+	ggToPrimaryFT := map[string]string{}
+	for _, it := range mlTW["gacha_base_info"].([]any) {
+		m := it.(map[string]any)
+		ggid := gidToGG[strField(m, "gacha_id")]
+		ft := strField(m, "first_table_id")
+		if ggid != "" && ft != "" && ggToPrimaryFT[ggid] == "" {
+			ggToPrimaryFT[ggid] = ft
+		}
+	}
+	// Index non-SelectPick providing_ratio_display_parts by first_table_id -> rarity -> [main, supp]
+	dpByFT := map[string]map[int][2]float64{}
+	for _, it := range mlTW["providing_ratio_display_parts"].([]any) {
+		m := it.(map[string]any)
+		if strField(m, "LotteryType") != "" {
+			continue
+		}
+		ft := strField(m, "first_table_id")
+		rar := toInt(m["rarity_type"], 0)
+		if ft == "" || rar == 0 {
+			continue
+		}
+		mv, _ := strconv.ParseFloat(strField(m, "main_providing_ratio"), 64)
+		sv, _ := strconv.ParseFloat(strField(m, "support_providing_ratio"), 64)
+		if dpByFT[ft] == nil {
+			dpByFT[ft] = map[int][2]float64{}
+		}
+		dpByFT[ft][rar] = [2]float64{mv, sv}
+	}
+
+	if gs.Era == nil || len(gs.Era.CharacterVersions) == 0 {
+		t.Fatalf("missing gs.Era.CharacterVersions")
+	}
+	charVers := gs.Era.CharacterVersions
+	parseVer := func(s string) int {
+		parts := strings.Split(strings.TrimSpace(s), ".")
+		if len(parts) < 2 {
+			return 0
+		}
+		a, _ := strconv.Atoi(parts[0])
+		b, _ := strconv.Atoi(parts[1])
+		c := 0
+		if len(parts) >= 3 {
+			c, _ = strconv.Atoi(parts[2])
+		}
+		return a*10000 + b*100 + c
+	}
+
+	fetchRatios := func(ft string) []map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/master/load_gacha_providing_ratio_master_data?firstTableId="+url.QueryEscape(ft), nil))
+		if rec.Code != 200 {
+			t.Fatalf("providing_ratio %s HTTP %d", ft, rec.Code)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal %s: %v", ft, err)
+		}
+		raw := resp["result"].(map[string]any)["master_gacha"].(map[string]any)["providing_ratio_item"].([]any)
+		out := make([]map[string]any, 0, len(raw))
+		for _, x := range raw {
+			out = append(out, x.(map[string]any))
+		}
+		return out
+	}
+
+	// 1. Era truncation monotonicity: v1.0.0 NPick00001 < v2.16.0 NPick00100 < v3.20.0 NPick00203 < v4.23.0 NPick00297
+	gs.mu.RLock()
+	allPools := gs.Catalog["gacha_pools"].(map[string]any)
+	globSR := map[string]bool{}
+	for _, c := range strSliceFromAny(gs.Catalog["global_pools"].(map[string]any)["sr"]) {
+		globSR[c] = true
+	}
+	rateProfiles := gs.Catalog["gacha_rate_profiles"].(map[string]any)
+	gs.mu.RUnlock()
+
+	ssrCount := func(ggid string) int {
+		return len(strSliceFromAny(allPools[ggid].(map[string]any)["ssr"]))
+	}
+	c001 := ssrCount("NPick00001")
+	c100 := ssrCount("NPick00100")
+	c203 := ssrCount("NPick00203")
+	c297 := ssrCount("NPick00297")
+	if !(c001 >= 15 && c001 <= 21 && c001 < c100 && c100 < c203 && c203 < c297 && c297 <= 126) {
+		t.Fatalf("expected strict monotonic era SSR growth: NPick00001=%d, NPick00100=%d, NPick00203=%d, NPick00297=%d", c001, c100, c203, c297)
+	}
+	// Verify NPick00001 (v1.0.0) non-PU SSRs are strictly <= v1.0.0 and zero welfare SRs leak
+	np1Items := fetchRatios(ggToPrimaryFT["NPick00001"])
+	for _, it := range np1Items {
+		cid := it["item_format"].(map[string]any)["master_id"].(string)
+		pt := toInt(it["gacha_display_parts_type"], 31)
+		isPu, _ := it["is_pickup"].(bool)
+		if (pt == 31 || pt == 32) && !isPu {
+			if v := parseVer(charVers[cid]); v > 10000 {
+				t.Fatalf("NPick00001 (v1.0.0) leaked future non-PU SSR %s (ver=%s)", cid, charVers[cid])
+			}
+		}
+		if pt == 21 || pt == 22 {
+			if !globSR[cid] {
+				t.Fatalf("NPick00001 leaked non-permanent/welfare SR %s", cid)
+			}
+		}
+	}
+
+	// 2. Frozen Second_* table reuse (SelectPick00138 & SelectPick00176 keep seasonal limited SSR roster, not 340)
+	for _, spGG := range []string{"SelectPick00138", "SelectPick00176"} {
+		n := ssrCount(spGG)
+		if n < 10 || n >= 60 {
+			t.Fatalf("%s expected frozen seasonal limited SSR roster (10..59), got %d", spGG, n)
+		}
+	}
+
+	// 3. Official rate curves & exact alignment with providing_ratio_display_parts
+	checkBanner := func(ggid string, wantSSR, wantSR, wantR float64, wantSortedPUs []float64) {
+		t.Helper()
+		ft := ggToPrimaryFT[ggid]
+		if ft == "" {
+			t.Fatalf("missing primary first_table_id for %s", ggid)
+		}
+		items := fetchRatios(ft)
+		var sums [5][2]float64 // [rarity][0=main,1=supp]
+		var puPcts []float64
+		for _, it := range items {
+			pt := toInt(it["gacha_display_parts_type"], 31)
+			rv, err := strconv.ParseFloat(strField(it, "providing_ratio"), 64)
+			if err != nil {
+				t.Fatalf("%s bad ratio %q", ggid, it["providing_ratio"])
+			}
+			rar := rarityFromDisplayPartsType(pt)
+			isSupp := (pt%10 == 2)
+			idx := 0
+			if isSupp {
+				idx = 1
+			}
+			sums[rar][idx] += rv
+			if isPu, _ := it["is_pickup"].(bool); isPu && rar == 4 {
+				puPcts = append(puPcts, rv)
+			}
+		}
+		totSSR := sums[4][0] + sums[4][1]
+		totSR := sums[3][0] + sums[3][1]
+		totR := sums[2][0] + sums[2][1]
+		totAll := totSSR + totSR + totR
+		if math.Abs(totAll-100.0) > 0.02 {
+			t.Fatalf("%s total=%.5f != 100.0", ggid, totAll)
+		}
+		if math.Abs(totSSR-wantSSR) > 0.02 || math.Abs(totSR-wantSR) > 0.02 || math.Abs(totR-wantR) > 0.02 {
+			t.Fatalf("%s tier sums=(%.3f/%.3f/%.3f), want (%.1f/%.1f/%.1f)", ggid, totSSR, totSR, totR, wantSSR, wantSR, wantR)
+		}
+		if wantSortedPUs != nil {
+			sort.Float64s(puPcts)
+			if len(puPcts) != len(wantSortedPUs) {
+				t.Fatalf("%s pickup count=%d (%v), want %v", ggid, len(puPcts), puPcts, wantSortedPUs)
+			}
+			for i := range wantSortedPUs {
+				if math.Abs(puPcts[i]-wantSortedPUs[i]) > 0.005 {
+					t.Fatalf("%s sorted PU rates=%v, want %v", ggid, puPcts, wantSortedPUs)
+				}
+			}
+		}
+		// Compare against master_load providing_ratio_display_parts per rarity & role
+		dp := dpByFT[ft]
+		for _, rar := range []int{4, 3, 2} {
+			if sums[rar][0]+sums[rar][1] == 0 {
+				continue
+			}
+			gotDP, ok := dp[rar]
+			if !ok {
+				t.Fatalf("%s (%s) missing display_parts for rarity %d", ggid, ft, rar)
+			}
+			if math.Abs(sums[rar][0]-gotDP[0]) > 0.01 || math.Abs(sums[rar][1]-gotDP[1]) > 0.01 {
+				t.Fatalf("%s (%s) rar=%d detail=(%.5f,%.5f) != display_parts=(%.5f,%.5f)",
+					ggid, ft, rar, sums[rar][0], sums[rar][1], gotDP[0], gotDP[1])
+			}
+		}
+	}
+
+	checkBanner("NPick00001", 4.0, 22.0, 74.0, []float64{1.2, 1.2})                // 2-PU v1.0.0 standard equal
+	checkBanner("NPick00241", 4.0, 22.0, 74.0, []float64{0.8, 0.8, 0.8})           // 3-PU JP 4.6 standard equal
+	checkBanner("NPick00237", 4.0, 22.0, 74.0, []float64{1.2, 1.2})                // 2-PU JP 4.5 equal
+	checkBanner("NPick00238", 4.0, 22.0, 74.0, []float64{1.0})                     // 1-PU JP 4.5 single
+	checkBanner("NPick00203", 4.0, 22.0, 74.0, []float64{0.8, 1.6})                // 2-PU solo focus (Gabriel 1.6%)
+	checkBanner("NPick00204", 4.0, 22.0, 74.0, []float64{0.8, 1.6})                // 2-PU solo focus swapped (Sugawara 1.6%)
+	checkBanner("NPick00109", 4.0, 22.0, 74.0, []float64{0.45, 0.45, 1.5})         // 3-PU solo focus
+	checkBanner("Sp90002", 6.0, 20.0, 74.0, nil)                                   // 1.5x Legend Fes (6% SSR / 20% SR / 74% R)
+	checkBanner("Sp90070", 100.0, 0.0, 0.0, nil)                                   // 100% SSR-only 2 Fafnirs (50% each)
+	if fafItems := fetchRatios(ggToPrimaryFT["Sp90070"]); len(fafItems) != 2 || strField(fafItems[0], "providing_ratio") != "50.00000" || strField(fafItems[1], "providing_ratio") != "50.00000" {
+		t.Fatalf("Sp90070 expected 2x 50.00000%% Fafnirs, got %v", fafItems)
+	}
+
+	// Verify NPick00203 & NPick00204 assign 1.6% to DIFFERENT focus characters
+	focusOf := func(ggid string) string {
+		for _, it := range fetchRatios(ggToPrimaryFT[ggid]) {
+			if isPu, _ := it["is_pickup"].(bool); isPu && strField(it, "providing_ratio") == "1.60000" {
+				return it["item_format"].(map[string]any)["master_id"].(string)
+			}
+		}
+		return ""
+	}
+	f203, f204 := focusOf("NPick00203"), focusOf("NPick00204")
+	if f203 == "" || f204 == "" || f203 == f204 {
+		t.Fatalf("expected distinct 1.6%% focus chars for NPick00203 (%s) vs NPick00204 (%s)", f203, f204)
+	}
+
+	// 4. Exhaustive cross-check across ALL 680 gacha_rate_profiles: detail sums match display_parts & total==100.0%
+	checked := 0
+	for ggid := range rateProfiles {
+		ft := ggToPrimaryFT[ggid]
+		if ft == "" {
+			continue
+		}
+		// Skip multi-banner shared first_table_ids where primary mapping points to a different group
+		gs.mu.RLock()
+		resolvedGG, _ := gs.resolveGachaGroupAndTableLocked("", ft)
+		gs.mu.RUnlock()
+		if resolvedGG != ggid {
+			continue
+		}
+		items := fetchRatios(ft)
+		var sums [5][2]float64
+		for _, it := range items {
+			pt := toInt(it["gacha_display_parts_type"], 31)
+			rv, _ := strconv.ParseFloat(strField(it, "providing_ratio"), 64)
+			rar := rarityFromDisplayPartsType(pt)
+			idx := 0
+			if pt%10 == 2 {
+				idx = 1
+			}
+			sums[rar][idx] += rv
+		}
+		tot := sums[4][0] + sums[4][1] + sums[3][0] + sums[3][1] + sums[2][0] + sums[2][1]
+		if math.Abs(tot-100.0) > 0.02 {
+			t.Fatalf("profile %s (%s) sum=%.5f != 100.0", ggid, ft, tot)
+		}
+		dp := dpByFT[ft]
+		for _, rar := range []int{4, 3, 2} {
+			if sums[rar][0]+sums[rar][1] == 0 {
+				continue
+			}
+			gotDP, ok := dp[rar]
+			if !ok {
+				t.Fatalf("profile %s (%s) missing display_parts rar=%d", ggid, ft, rar)
+			}
+			if math.Abs(sums[rar][0]-gotDP[0]) > 0.015 || math.Abs(sums[rar][1]-gotDP[1]) > 0.015 {
+				t.Fatalf("profile %s (%s) rar=%d detail=(%.5f,%.5f) != dp=(%.5f,%.5f)",
+					ggid, ft, rar, sums[rar][0], sums[rar][1], gotDP[0], gotDP[1])
+			}
+		}
+		checked++
+	}
+	if checked < 520 {
+		t.Fatalf("expected >=520 unique rate_profile first_table_ids checked, got %d", checked)
+	}
+	t.Logf("Verified %d unique non-captured rate_profile tables match display_parts within 0.015%% (sum==100.0%%)", checked)
 }

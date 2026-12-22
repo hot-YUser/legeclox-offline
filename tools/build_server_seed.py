@@ -569,6 +569,473 @@ def make_support_char(uid, cid, tables, maxed=True, rarity=4):
     }
 
 
+# Official JP 4.5.0-4.23.0 permanent SSR additions verified verbatim from official JP news
+# (post_217/226/237: "新キャラピックアップガチャ", non-limited; all other 43 post-4.3 SSRs are limited/seasonal/collab/Abyss/Origin/Combi/welfare).
+JP_45_TO_51_PERMANENT_SSRS = (
+    "Ch019200105",  # v4.7.0 静御前 (Main, post_217)
+    "Ch019300101",  # v4.7.0 源義経 (Main, post_217)
+    "Ch002303106",  # v4.10.0 トリスタン (Main, post_226)
+    "Ch002702102",  # v4.10.0 ガラハッド (Main, post_226)
+    "Ch019800108",  # v4.13.0 ジャック・ザ・リッパー (Main, post_237)
+    "Ch019900202",  # v4.13.0 シャーロック・ホームズ (Support, post_237)
+)
+
+# 14 rolling server-side permanent pool slots reused across v1.15..v4.4 (NEVER copy v4.3 capture verbatim onto early pools;
+# always apply char.Version < pool_ver era cutoff). All other 80+ captured Second_* tables are frozen snapshots.
+ROLLING_SECOND_SSR_TABLES = frozenset({
+    "Second_Other_Premium_SSR_MAIN", "Second_Other_Premium_SSR_SUPPORT",
+    "Second_Other_Premium_SSR_MAIN2", "Second_Other_Premium_SSR_SUPPORT2",
+    "Second_Other_Premium_SSR_MAIN3", "Second_Other_Premium_SSR_SUPPORT3",
+    "Second_Other_Premium_SSR_MAIN4", "Second_Other_Premium_SSR_SUPPORT4",
+    "Second_Other_Premium_SSR_MAIN5", "Second_Other_Premium_SSR_SUPPORT5",
+    "Second_Other_Premium_SSR_MAIN6", "Second_Other_Premium_SSR_SUPPORT6",
+    "Second_Select_Pick_Default_SSR_MAIN", "Second_Select_Pick_Default_SSR_SUPPORT",
+})
+
+# Official 1.5x Legend Festival banners (6.0% SSR / 20.0% SR / 74.0% R, non-collab limited-inclusive pool)
+FES_15X_GROUPS = frozenset({"Sp90002", "Sp90004", "Sp90011", "Sp90013", "Sp90022"})
+
+# Special banners explicitly documented as containing limited SSRs (use 261 non-collab SSR pool gated by < pool_ver)
+LIMITED_INCLUSIVE_GROUPS = frozenset({
+    "Sp90002", "Sp90004", "Sp90009", "Sp90011", "Sp90013", "Sp90016", "Sp90022",
+    "Sp90032", "Sp90033", "Sp90039_Step3", "Sp90040_Step3", "Sp90042",
+    "Sp90055_Step3", "Sp90056_Step3", "Sp90062",
+})
+
+
+def _norm_gacha_date(s):
+    s = (s or "").strip().replace("/", "-")
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?", s)
+    if not m:
+        return s[:19]
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    hh = int(m.group(4) or 0)
+    mm = int(m.group(5) or 0)
+    ss = int(m.group(6) or 0)
+    return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def derive_gacha_pool_versions(ml_src, tw_mzip, jp_items_csv, char_versions, playable_set):
+    """Single source of truth for exact version tuples (major, minor, patch) of all active gacha groups."""
+    item_vers = {}
+    for r in jp_items_csv:
+        iid = (r.get("ItemId") or "").strip()
+        v = (r.get("Version") or "").strip()
+        if iid and v:
+            try:
+                item_vers[iid] = parse_semver_tuple(v)
+            except ValueError:
+                pass
+    if tw_mzip and os.path.exists(tw_mzip):
+        with zipfile.ZipFile(tw_mzip, "r") as zt:
+            for r in read_csv_dicts(zt, "Item/ItemList.csv"):
+                iid = (r.get("ItemId") or "").strip()
+                v = (r.get("Version") or "").strip()
+                if iid and v and iid not in item_vers:
+                    try:
+                        item_vers[iid] = parse_semver_tuple(v)
+                    except ValueError:
+                        pass
+
+    raw_gid_to_gg = {
+        (gs.get("gacha_id") or "").strip(): (gs.get("gacha_group_id") or "").strip()
+        for gs in ml_src.get("gacha_group_setting", [])
+        if gs.get("gacha_id") and gs.get("gacha_group_id")
+    }
+    base_ft_by_gid = {
+        (b.get("gacha_id") or "").strip(): (b.get("first_table_id") or "").strip()
+        for b in ml_src.get("gacha_base_info", [])
+        if b.get("gacha_id") and b.get("first_table_id")
+    }
+    gg_fts = {}
+    for gid, ggid in raw_gid_to_gg.items():
+        ft = base_ft_by_gid.get(gid, "")
+        if ft:
+            gg_fts.setdefault(ggid, set()).add(ft)
+    fbt_chars_by_ft = {}
+    for row in ml_src.get("first_basic_table", []):
+        ft = row.get("first_table_id", "")
+        mid = row.get("reward_item_id", "")
+        if ft and mid in playable_set:
+            fbt_chars_by_ft.setdefault(ft, []).append(mid)
+
+    raw_btn_item = {}
+    for btn in ml_src.get("gacha_button_setting", []):
+        bid = (btn.get("button_id") or btn.get("button_setting") or "").strip()
+        pr = btn.get("price") or {}
+        mid = (pr.get("master_id") or "").strip()
+        if bid and mid:
+            raw_btn_item[bid] = mid
+    gg_items = {}
+    item_gg_usage = {}
+    skip_common_items = {"Item_Stone_Free", "Item_Stone_Paid", "Item_Gold", "Item_FriendPoint"}
+    for di in ml_src.get("gacha_detail_info", []):
+        gid = (di.get("gacha_id") or "").strip()
+        ggid = raw_gid_to_gg.get(gid, "")
+        if not ggid:
+            continue
+        bset = (di.get("button_setting") or "").strip()
+        cand_items = []
+        if bset in raw_btn_item:
+            cand_items.append(raw_btn_item[bset])
+        for br in (di.get("bonus_reward") or []):
+            mid = (br.get("master_id") or "").strip()
+            if mid:
+                cand_items.append(mid)
+        for mid in cand_items:
+            if not mid or mid in skip_common_items:
+                continue
+            gg_items.setdefault(ggid, set()).add(mid)
+            item_gg_usage.setdefault(mid, set()).add(ggid)
+
+    jp45_ggids = set()
+    for _bnum, ggid, _nm, _tab, _pus, medal_id, _sdt in JP_45_TO_51_OFFICIAL_GACHAS:
+        jp45_ggids.add(ggid)
+        if medal_id:
+            gg_items.setdefault(ggid, set()).add(medal_id)
+            item_gg_usage.setdefault(medal_id, set()).add(ggid)
+
+    recs = []
+    seen_gg = set()
+    for gg in ml_src.get("gacha_group", []):
+        ggid = (gg.get("gacha_group_id") or "").strip()
+        if not ggid or ggid in ASSETLESS_GACHA_GROUPS:
+            continue
+        seen_gg.add(ggid)
+        sd_norm = _norm_gacha_date(gg.get("start_date") or "")
+        cids = []
+        seen_c = set()
+        for ft in sorted(gg_fts.get(ggid, ())):
+            for cid in fbt_chars_by_ft.get(ft, ()):
+                if cid not in seen_c:
+                    seen_c.add(cid)
+                    cids.append(cid)
+        for cid in (gg.get("gacha_top_display_character_id_list") or []):
+            if cid in playable_set and cid not in seen_c:
+                seen_c.add(cid)
+                cids.append(cid)
+        for x in (gg.get("individual_introduction_id_list") or []):
+            cid = (x.get("master_id") or "").strip()
+            if cid in playable_set and cid not in seen_c:
+                seen_c.add(cid)
+                cids.append(cid)
+
+        ggid_l = ggid.lower()
+        is_ticket = "ticket" in ggid_l and "step" not in ggid_l and gg.get("gacha_type") != 3
+        ver_tup = None
+        is_anchor = False
+        if ggid in ("Other_Normal", "Other_Normal1", "Other_Premium1", "Special_Chara1", "Other_Tutorial1"):
+            ver_tup = (1, 0, 0)
+        else:
+            m_ver = re.search(r"_([1-4])_(\d{1,2})_(\d{1,2})(?:_0?[1-9])?$", ggid)
+            if m_ver:
+                ver_tup = (int(m_ver.group(1)), int(m_ver.group(2)), int(m_ver.group(3)))
+                is_anchor = True
+            elif ggid.startswith(("NPick", "FNPick", "HNPick")):
+                c_vers = [parse_semver_tuple(char_versions[c]) for c in cids if c in char_versions]
+                if c_vers:
+                    ver_tup = max(c_vers)
+                    is_anchor = True
+            if ver_tup is None and is_ticket:
+                spec_item_vers = [
+                    item_vers[iid]
+                    for iid in gg_items.get(ggid, ())
+                    if iid in item_vers and item_vers[iid] > (1, 0, 0) and len(item_gg_usage.get(iid, ())) <= 3
+                ]
+                if spec_item_vers:
+                    ver_tup = max(spec_item_vers)
+        recs.append((ggid, sd_norm, ver_tup, is_anchor, False))
+
+    for _bnum, ggid, _nm, _tab, pickups, _medal, start_dt in JP_45_TO_51_OFFICIAL_GACHAS:
+        if ggid in seen_gg:
+            continue
+        c_vers = [parse_semver_tuple(char_versions[c]) for c in pickups if c in char_versions]
+        ver_tup = max(c_vers) if c_vers else (4, 5, 0)
+        recs.append((ggid, _norm_gacha_date(start_dt), ver_tup, True, True))
+
+    date_ver_max = {}
+    for _ggid, dt, vt, is_anchor, is_jp45 in recs:
+        if is_anchor and not is_jp45 and vt and dt >= "2022-09-01" and dt < "2100-01-01":
+            prev = date_ver_max.get(dt)
+            if prev is None or vt > prev:
+                date_ver_max[dt] = vt
+    tl_dates, tl_vers = [], []
+    run_max = (1, 0, 0)
+    for dt in sorted(date_ver_max.keys()):
+        vt = date_ver_max[dt]
+        if vt > run_max:
+            run_max = vt
+        tl_dates.append(dt)
+        tl_vers.append(run_max)
+
+    out = {}
+    for ggid, dt, vt, _is_anchor, _is_jp45 in recs:
+        if vt is None:
+            if dt and dt < "2100-01-01" and tl_dates:
+                pos = bisect.bisect_right(tl_dates, dt) - 1
+                vt = tl_vers[pos] if pos >= 0 else (1, 0, 0)
+            else:
+                vt = (1, 0, 0)
+        out[ggid] = vt
+    return out
+
+
+def _char_name_tokens(cid, tw_names, jp_names):
+    """Return ordered list of candidate display name tokens (longest first) for matching solo-focus pickup."""
+    toks = []
+    for raw in (tw_names.get(cid, ""), jp_names.get(cid, "")):
+        if not raw:
+            continue
+        base = re.split(r"[（(]", raw)[0].strip()
+        for t in (raw, base):
+            if t and len(t) >= 2 and t not in toks:
+                toks.append(t)
+        for part in re.split(r"[・·\s]+", base):
+            part = part.strip()
+            if part and len(part) >= 2 and part not in toks:
+                toks.append(part)
+    toks.sort(key=len, reverse=True)
+    return toks
+
+
+def _find_solo_focus_pickup(pickups, name, desc, disp_chars, tw_names, jp_names, focus_pct_str):
+    """Deterministically identify the single focus pickup character for 1.6%/0.8% and 1.5%/0.45% banners."""
+    # 1. Exact rate line in official description (e.g. "加百列（泳裝）為<color=#ff4040>1.6%</color>" or "蘇爾（第2部）：<color=#ff4040>1.6%</color>")
+    clean_desc = re.sub(r"<[^>]+>", "", desc or "")
+    for seg in re.split(r"@@@|\n|，|,", clean_desc):
+        if f"{focus_pct_str}%" in seg or f"{focus_pct_str}％" in seg:
+            hits = []
+            for cid in pickups:
+                for tok in _char_name_tokens(cid, tw_names, jp_names):
+                    if tok in seg:
+                        hits.append((len(tok), cid))
+                        break
+            if len(hits) == 1:
+                return hits[0][1]
+            if len(hits) > 1:
+                hits.sort(reverse=True)
+                if hits[0][0] > hits[1][0]:
+                    return hits[0][1]
+    # 2. Banner title parenthetical / character name match
+    hits_nm = []
+    for cid in pickups:
+        for tok in _char_name_tokens(cid, tw_names, jp_names):
+            if tok in (name or ""):
+                hits_nm.append((len(tok), cid))
+                break
+    if len(hits_nm) == 1:
+        return hits_nm[0][1]
+    if len(hits_nm) > 1:
+        hits_nm.sort(reverse=True)
+        if hits_nm[0][0] > hits_nm[1][0]:
+            return hits_nm[0][1]
+    # 3. Fallback to top display character #0 or pickups[0]
+    for cid in (disp_chars or ()):
+        if cid in pickups:
+            return cid
+    return pickups[0]
+
+
+def compute_gacha_rate_profiles(
+    ml_src,
+    gacha_pools,
+    ratios_bundle,
+    group_to_first_tables,
+    main_set,
+    supp_set,
+    tw_names,
+    jp_names,
+):
+    """Compute authoritative official per-banner rate profiles shared identically by providing_ratio_display_parts & gameplay.go."""
+    gg_meta = {}
+    for gg in ml_src.get("gacha_group", []):
+        ggid = (gg.get("gacha_group_id") or "").strip()
+        if ggid and ggid not in ASSETLESS_GACHA_GROUPS:
+            gg_meta[ggid] = {
+                "gacha_type": safe_int(gg.get("gacha_type"), 1),
+                "name": (gg.get("name") or "").strip(),
+                "desc": (gg.get("description") or "").strip(),
+                "disp": gg.get("gacha_top_display_character_id_list") or [],
+            }
+    for _bnum, ggid, jp_name, _tab, pickups, _medal, _start in JP_45_TO_51_OFFICIAL_GACHAS:
+        gg_meta.setdefault(ggid, {
+            "gacha_type": 1,
+            "name": jp_name,
+            "desc": "",
+            "disp": list(pickups),
+        })
+
+    profiles = {}
+    solo2_cnt = 0
+    solo3_cnt = 0
+    fes_cnt = 0
+    ssr_only_cnt = 0
+    for ggid, meta in gg_meta.items():
+        if meta["gacha_type"] == 3:
+            continue
+        # Skip banners that already have an exact live-captured providing_ratio_item table
+        fts = group_to_first_tables.get(ggid, ())
+        has_cap = any(
+            (ratios_bundle.get(ft) or ratios_bundle.get(ft[6:] if ft.startswith("First_") else ft) or {}).get("items")
+            for ft in fts
+        )
+        if has_cap:
+            continue
+
+        pool = gacha_pools.get(ggid, {})
+        ssr_list = list(pool.get("ssr") or [])
+        sr_list = list(pool.get("sr") or [])
+        r_list = list(pool.get("r") or [])
+        ssr_set = set(ssr_list)
+        # Only SSR pickups draw from the SSR PU budget (4 early Pick00017..20 also flag SR/R as is_pickup)
+        pickups = [c for c in (pool.get("pickups") or []) if c in ssr_set]
+        pu_set = set(pickups)
+        npu_m = [c for c in ssr_list if c not in pu_set and c in main_set]
+        npu_s = [c for c in ssr_list if c not in pu_set and c in supp_set]
+        sr_m_cnt = sum(1 for c in sr_list if c in main_set)
+        sr_s_cnt = sum(1 for c in sr_list if c in supp_set)
+        r_m_cnt = sum(1 for c in r_list if c in main_set)
+        r_s_cnt = sum(1 for c in r_list if c in supp_set)
+
+        name = meta["name"]
+        desc = meta["desc"]
+        is_ssr_only = bool(ssr_list) and not sr_list and not r_list
+        is_fes = (ggid in FES_15X_GROUPS) or ("1.5倍" in desc)
+
+        pu_weights = {}
+        if is_ssr_only:
+            ssr_only_cnt += 1
+            ssr_total = 100.0
+            sr_m = sr_s = r_m = r_s = 0.0
+            if pickups and not npu_m and not npu_s:
+                each = round(100.0 / len(pickups), 5)
+                for idx_p, cid in enumerate(pickups):
+                    pu_weights[cid] = round(100.0 - each * (len(pickups) - 1), 5) if idx_p == len(pickups) - 1 else each
+                non_pu_m = non_pu_s = 0.0
+            elif pickups:
+                pu_tot = 60.0
+                each = round(pu_tot / len(pickups), 5)
+                for idx_p, cid in enumerate(pickups):
+                    pu_weights[cid] = round(pu_tot - each * (len(pickups) - 1), 5) if idx_p == len(pickups) - 1 else each
+                rem = round(100.0 - sum(pu_weights.values()), 5)
+                if npu_m and npu_s:
+                    non_pu_m = round(rem / 2.0, 5)
+                    non_pu_s = round(rem - non_pu_m, 5)
+                elif npu_m:
+                    non_pu_m, non_pu_s = rem, 0.0
+                else:
+                    non_pu_m, non_pu_s = 0.0, rem
+            else:
+                if npu_m and npu_s:
+                    non_pu_m = round(100.0 * len(npu_m) / (len(npu_m) + len(npu_s)), 5)
+                    non_pu_s = round(100.0 - non_pu_m, 5)
+                elif npu_m:
+                    non_pu_m, non_pu_s = 100.0, 0.0
+                else:
+                    non_pu_m, non_pu_s = 0.0, 100.0
+        else:
+            if is_fes:
+                fes_cnt += 1
+                ssr_total, sr_tot, r_tot = 6.0, 20.0, 74.0
+            else:
+                ssr_total, sr_tot, r_tot = 4.0, 22.0, 74.0
+
+            # Allocate SR & R splits cleanly according to actual available roles
+            if sr_m_cnt and sr_s_cnt:
+                sr_m = sr_s = round(sr_tot / 2.0, 5)
+            elif sr_m_cnt:
+                sr_m, sr_s = sr_tot, 0.0
+            elif sr_s_cnt:
+                sr_m, sr_s = 0.0, sr_tot
+            else:
+                sr_m = sr_s = 0.0
+
+            if r_m_cnt and r_s_cnt:
+                r_m = r_s = round(r_tot / 2.0, 5)
+            elif r_m_cnt:
+                r_m, r_s = r_tot, 0.0
+            elif r_s_cnt:
+                r_m, r_s = 0.0, r_tot
+            else:
+                r_m = r_s = 0.0
+
+            # If a banner somehow lacks SR or R completely, absorb into SSR so total stays 100.0
+            ssr_total = round(100.0 - sr_m - sr_s - r_m - r_s, 5)
+
+            has_16 = len(pickups) == 2 and ("1.6%" in desc or "1.6％" in desc) and ("0.8%" in desc or "0.8％" in desc)
+            has_15 = len(pickups) == 3 and ("1.5%" in desc or "1.5％" in desc) and ("0.45%" in desc or "0.45％" in desc)
+            if has_16 and abs(ssr_total - 4.0) < 1e-6:
+                solo2_cnt += 1
+                focus = _find_solo_focus_pickup(pickups, name, desc, meta["disp"], tw_names, jp_names, "1.6")
+                for cid in pickups:
+                    pu_weights[cid] = 1.6 if cid == focus else 0.8
+                non_pu_m, non_pu_s = 0.8, 0.8
+            elif has_15 and abs(ssr_total - 4.0) < 1e-6:
+                solo3_cnt += 1
+                focus = _find_solo_focus_pickup(pickups, name, desc, meta["disp"], tw_names, jp_names, "1.5")
+                for cid in pickups:
+                    pu_weights[cid] = 1.5 if cid == focus else 0.45
+                non_pu_m, non_pu_s = 0.8, 0.8
+            elif len(pickups) == 1 and abs(ssr_total - 4.0) < 1e-6:
+                pu_weights[pickups[0]] = 1.0
+                non_pu_m, non_pu_s = 1.5, 1.5
+            elif len(pickups) >= 2 and abs(ssr_total - 4.0) < 1e-6:
+                pu_tot = 2.4
+                each = round(pu_tot / len(pickups), 5)
+                for idx_p, cid in enumerate(pickups):
+                    pu_weights[cid] = round(pu_tot - each * (len(pickups) - 1), 5) if idx_p == len(pickups) - 1 else each
+                non_pu_m, non_pu_s = 0.8, 0.8
+            elif pickups:
+                pu_tot = round(min(ssr_total * 0.6, 2.4), 5)
+                each = round(pu_tot / len(pickups), 5)
+                for idx_p, cid in enumerate(pickups):
+                    pu_weights[cid] = round(pu_tot - each * (len(pickups) - 1), 5) if idx_p == len(pickups) - 1 else each
+                rem = round(ssr_total - sum(pu_weights.values()), 5)
+                non_pu_m = round(rem / 2.0, 5)
+                non_pu_s = round(rem - non_pu_m, 5)
+            else:
+                non_pu_m = round(ssr_total / 2.0, 5)
+                non_pu_s = round(ssr_total - non_pu_m, 5)
+
+            # Roll over non-PU SSR quota if one role has 0 non-PU SSRs (e.g. Main-only or Support-only banners)
+            if not npu_m and npu_s:
+                non_pu_s = round(non_pu_s + non_pu_m, 5)
+                non_pu_m = 0.0
+            elif npu_m and not npu_s:
+                non_pu_m = round(non_pu_m + non_pu_s, 5)
+                non_pu_s = 0.0
+            elif not npu_m and not npu_s and pickups:
+                extra = round((non_pu_m + non_pu_s) / len(pickups), 5)
+                for idx_p, cid in enumerate(pickups):
+                    if idx_p == len(pickups) - 1:
+                        pu_weights[cid] = round(ssr_total - sum(pu_weights[c] for c in pickups[:-1]), 5)
+                    else:
+                        pu_weights[cid] = round(pu_weights[cid] + extra, 5)
+                non_pu_m = non_pu_s = 0.0
+
+        tot_check = round(sum(pu_weights.values()) + non_pu_m + non_pu_s + sr_m + sr_s + r_m + r_s, 5)
+        assert abs(tot_check - 100.0) < 1e-3, f"[RateProfile] {ggid} sum={tot_check} != 100.0"
+        profiles[ggid] = {
+            "ssr_total": ssr_total,
+            "sr_m": sr_m,
+            "sr_s": sr_s,
+            "r_m": r_m,
+            "r_s": r_s,
+            "pu_weights": pu_weights,
+            "non_pu_ssr_m": non_pu_m,
+            "non_pu_ssr_s": non_pu_s,
+        }
+
+    print(
+        f"Rate profiles: total={len(profiles)}, solo_2(1.6/0.8)={solo2_cnt}, "
+        f"solo_3(1.5/0.45)={solo3_cnt}, fes_1.5x(6%)={fes_cnt}, ssr_only(100%)={ssr_only_cnt}"
+    )
+    assert solo2_cnt == 32, f"Expected 32 solo-focus 1.6%/0.8% pools, got {solo2_cnt}"
+    assert solo3_cnt == 48, f"Expected 48 solo-focus 1.5%/0.45% pools, got {solo3_cnt}"
+    assert fes_cnt >= 5, f"Expected >=5 1.5x Fes (6%) pools, got {fes_cnt}"
+    return profiles
+
+
 # Official JP 4.5.0-4.23.0 NPick gachas (regular update imported verbatim in Japanese from official
 # JP web news post_214..261, Shop/GoodsTable.csv Gacha Medals, and verified ui/gacha/banner/gch_npick00238..00298.png).
 # Tuple: (banner_num, gacha_group_id, official_jp_name, tab_name, pickup_char_ids, medal_item_id, start_date)
@@ -1082,6 +1549,8 @@ def build_master_load_for_lang(
     fileinfo_paths=None,
     jp_reward_csvs=None,
     jp_gacha_ctx=None,
+    gacha_rate_profiles=None,
+    first_table_to_group=None,
 ):
     data = json.load(open(src_path, "r", encoding="utf-8"))
     mg = data["result"]["master_gacha"]
@@ -1429,12 +1898,35 @@ def build_master_load_for_lang(
             synthesized_dp += 1
             continue
 
-        # Otherwise split official rates by pool main vs support proportion:
-        # SSR-only pools (len(ssr)>0 and no sr/r, e.g. Sp90036/Sp90070/Sp90037_Step3/6/Sp90049_Step3/6) get 100.0% SSR;
-        # standard pools get 3.0% SSR / 18.0% SR / 79.0% R.
+        # Derive providing_ratio_display_parts directly from the unified gacha_rate_profiles (0.00000% drift vs runtime detail/roll)
+        rp_ggid = (first_table_to_group or {}).get(ft) or ggid
+        rp = (gacha_rate_profiles or {}).get(rp_ggid) or (gacha_rate_profiles or {}).get(ggid)
+        if rp:
+            ssr_m = round(sum(w for c, w in (rp.get("pu_weights") or {}).items() if c in main_set) + rp.get("non_pu_ssr_m", 0.0), 5)
+            ssr_s = round(sum(w for c, w in (rp.get("pu_weights") or {}).items() if c in supp_set) + rp.get("non_pu_ssr_s", 0.0), 5)
+            sr_m = round(rp.get("sr_m", 0.0), 5)
+            sr_s = round(rp.get("sr_s", 0.0), 5)
+            r_m = round(rp.get("r_m", 0.0), 5)
+            r_s = round(rp.get("r_s", 0.0), 5)
+            for rar, m_pct, s_pct in ((4, ssr_m, ssr_s), (3, sr_m, sr_s), (2, r_m, r_s)):
+                if m_pct > 0 or s_pct > 0:
+                    dp_list.append({
+                        "gacha_type": gtype,
+                        "first_table_id": ft,
+                        "rarity_type": rar,
+                        "gacha_display_type": 1,
+                        "main_providing_ratio": f"{m_pct:.5f}",
+                        "support_providing_ratio": f"{s_pct:.5f}",
+                        "equipment_providing_ratio": "0.00000",
+                        "item_providing_ratio": "0.00000",
+                    })
+            synthesized_dp += 1
+            continue
+
+        # Fallback if no rate_profile (official 4.0% SSR / 22.0% SR / 74.0% R; 100.0% SSR for SSR-only)
         pool = gacha_pools.get(ggid, {})
         is_ssr_only_pool = bool(pool.get("ssr")) and not pool.get("sr") and not pool.get("r")
-        tier_specs = ((4, 100.0, "ssr"),) if is_ssr_only_pool else ((4, 3.0, "ssr"), (3, 18.0, "sr"), (2, 79.0, "r"))
+        tier_specs = ((4, 100.0, "ssr"),) if is_ssr_only_pool else ((4, 4.0, "ssr"), (3, 22.0, "sr"), (2, 74.0, "r"))
         for rar, tot_pct, pkey in tier_specs:
             plist = pool.get(pkey) or []
             n_m = sum(1 for c in plist if c in main_set)
@@ -1709,6 +2201,7 @@ def build_gacha_index(
     char_versions,
     char_by_id,
     jp_items_csv,
+    pool_ver_by_gg=None,
 ):
     """Auto-derive trilingual + exact-version gacha finder index (gacha_index.json) from official data."""
     # 1. Load official trilingual character names (prefer generated master_*.zip, fallback to archive zips)
@@ -1742,28 +2235,7 @@ def build_gacha_index(
     cn_tw = _load_char_names(os.path.join(gen_mdir, "master_zh_tw.zip"), tw_mzip)
     cn_en = _load_char_names(os.path.join(gen_mdir, "master_en.zip"), en_mzip)
 
-    # 2. Load official item release versions (JP 5.1.0 + TW 4.3.0) for ticket/medal version anchors
-    item_vers = {}
-    for r in jp_items_csv:
-        iid = (r.get("ItemId") or "").strip()
-        v = (r.get("Version") or "").strip()
-        if iid and v:
-            try:
-                item_vers[iid] = parse_semver_tuple(v)
-            except ValueError:
-                pass
-    if tw_mzip and os.path.exists(tw_mzip):
-        with zipfile.ZipFile(tw_mzip, "r") as zt:
-            for r in read_csv_dicts(zt, "Item/ItemList.csv"):
-                iid = (r.get("ItemId") or "").strip()
-                v = (r.get("Version") or "").strip()
-                if iid and v and iid not in item_vers:
-                    try:
-                        item_vers[iid] = parse_semver_tuple(v)
-                    except ValueError:
-                        pass
-
-    # 3. Inspect original raw TW master_load_master_data for true is_free flags & pre-overwrite ticket/medal IDs
+    # 2. Inspect original raw TW master_load_master_data for true is_free flags & shared pool versions
     raw_tw = json.load(open(TW_MASTER_LOAD, "r", encoding="utf-8"))
     raw_mg = raw_tw["result"]["master_gacha"]
     raw_orig_free = {
@@ -1771,52 +2243,15 @@ def build_gacha_index(
         for gg in raw_mg.get("gacha_group", [])
         if gg.get("is_free") and gg.get("gacha_group_id")
     }
-    raw_gid_to_gg = {
-        (gs.get("gacha_id") or "").strip(): (gs.get("gacha_group_id") or "").strip()
-        for gs in raw_mg.get("gacha_group_setting", [])
-        if gs.get("gacha_id") and gs.get("gacha_group_id")
-    }
-    raw_btn_item = {}
-    for btn in raw_mg.get("gacha_button_setting", []):
-        bid = (btn.get("button_id") or btn.get("button_setting") or "").strip()
-        pr = btn.get("price") or {}
-        mid = (pr.get("master_id") or "").strip()
-        if bid and mid:
-            raw_btn_item[bid] = mid
-    gg_items = {}
-    item_gg_usage = {}
-    skip_common_items = {"Item_Stone_Free", "Item_Stone_Paid", "Item_Gold", "Item_FriendPoint"}
-    for di in raw_mg.get("gacha_detail_info", []):
-        gid = (di.get("gacha_id") or "").strip()
-        ggid = raw_gid_to_gg.get(gid, "")
-        if not ggid:
-            continue
-        bset = (di.get("button_setting") or "").strip()
-        cand_items = []
-        if bset in raw_btn_item:
-            cand_items.append(raw_btn_item[bset])
-        for br in (di.get("bonus_reward") or []):
-            mid = (br.get("master_id") or "").strip()
-            if mid:
-                cand_items.append(mid)
-        for mid in cand_items:
-            if not mid or mid in skip_common_items:
-                continue
-            gg_items.setdefault(ggid, set()).add(mid)
-            item_gg_usage.setdefault(mid, set()).add(ggid)
+    playable_char_set = set(char_by_id.keys())
+    if pool_ver_by_gg is None:
+        pool_ver_by_gg = derive_gacha_pool_versions(raw_mg, tw_mzip, jp_items_csv, char_versions, playable_char_set)
 
-    jp45_ggids = {row[1] for row in JP_45_TO_51_OFFICIAL_GACHAS}
-    for _bnum, ggid, _nm, _tab, _pus, medal_id, _sdt in JP_45_TO_51_OFFICIAL_GACHAS:
-        if medal_id:
-            gg_items.setdefault(ggid, set()).add(medal_id)
-            item_gg_usage.setdefault(medal_id, set()).add(ggid)
-
-    # 4. Collect trilingual gacha_group maps from built master_load_*.json
+    # 3. Collect trilingual gacha_group maps from built master_load_*.json
     gg_ja_map = {(g.get("gacha_group_id") or "").strip(): g for g in ml_by_lang["ja"]["result"]["master_gacha"].get("gacha_group", [])}
     gg_tw_map = {(g.get("gacha_group_id") or "").strip(): g for g in ml_by_lang["zh-TW"]["result"]["master_gacha"].get("gacha_group", [])}
     gg_en_map = {(g.get("gacha_group_id") or "").strip(): g for g in ml_by_lang["en"]["result"]["master_gacha"].get("gacha_group", [])}
 
-    # Pre-check zero-cost free pools on built master_load as well
     built_mg = ml_by_lang["zh-TW"]["result"]["master_gacha"]
     built_gid_to_gg = {
         (gs.get("gacha_id") or "").strip(): (gs.get("gacha_group_id") or "").strip()
@@ -1837,33 +2272,20 @@ def build_gacha_index(
         if ggid and bset in built_btn_price:
             gg_btn_prices.setdefault(ggid, []).append(built_btn_price[bset])
 
-    def _norm_date(s):
-        s = (s or "").strip().replace("/", "-")
-        m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?", s)
-        if not m:
-            return s[:19]
-        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        hh = int(m.group(4) or 0)
-        mm = int(m.group(5) or 0)
-        ss = int(m.group(6) or 0)
-        return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
-
     def _fmt_ver(vt):
         return f"{vt[0]}.{vt[1]}.{vt[2]}"
 
-    # First pass: collect eligible 976 pools, categories, char_ids, and direct exact version anchors
-    playable_char_set = set(char_by_id.keys())
-    records = []
+    ver_counts = {}
+    used_chars = set()
+    pools_out = []
     for gg in built_mg.get("gacha_group", []):
         ggid = (gg.get("gacha_group_id") or "").strip()
         if not ggid or ggid == "Other_Tutorial1":
             continue
-        sd_raw = (gg.get("start_date") or "").strip()
-        sd_norm = _norm_date(sd_raw)
+        sd_norm = _norm_gacha_date(gg.get("start_date") or "")
         if sd_norm >= "2100-01-01":
             continue
 
-        # Collect deduplicated featured/associated character IDs
         cids = []
         seen_c = set()
         for src_list in (
@@ -1881,7 +2303,6 @@ def build_gacha_index(
                     seen_c.add(cid)
                     cids.append(cid)
 
-        # Derive 8 official categories
         gtype = safe_int(gg.get("gacha_type"), 1)
         prices = gg_btn_prices.get(ggid, [])
         all_zero_stone = bool(prices) and all(m == "Item_Stone_Free" and a == 0 for m, a in prices)
@@ -1903,98 +2324,29 @@ def build_gacha_index(
         else:
             cat = "sp"
 
-        # Direct version derivation rules 1-4
-        ver_tup = None
-        is_timeline_anchor = False
-        if ggid in ("Other_Normal", "Other_Normal1", "Other_Premium1", "Special_Chara1"):
-            ver_tup = (1, 0, 0)
-        else:
-            m_ver = re.search(r"_([1-4])_(\d{1,2})_(\d{1,2})(?:_0?[1-9])?$", ggid)
-            if m_ver:
-                ver_tup = (int(m_ver.group(1)), int(m_ver.group(2)), int(m_ver.group(3)))
-                is_timeline_anchor = True
-            elif ggid.startswith(("NPick", "FNPick", "HNPick")):
-                c_vers = [parse_semver_tuple(char_versions[c]) for c in cids if c in char_versions]
-                if c_vers:
-                    ver_tup = max(c_vers)
-                    is_timeline_anchor = True
-            if ver_tup is None and cat == "ticket":
-                # Specific ticket item anchor (never pollutes the NPick monotonic timeline)
-                spec_item_vers = [
-                    item_vers[iid]
-                    for iid in gg_items.get(ggid, ())
-                    if iid in item_vers and item_vers[iid] > (1, 0, 0) and len(item_gg_usage.get(iid, ())) <= 3
-                ]
-                if spec_item_vers:
-                    ver_tup = max(spec_item_vers)
+        vt = pool_ver_by_gg.get(ggid, (1, 0, 0))
+        v_str = _fmt_ver(vt)
+        v_num = vt[0] * 10000 + vt[1] * 100 + vt[2]
+        ver_counts[v_str] = (v_num, ver_counts.get(v_str, (v_num, 0))[1] + 1)
+        for c in cids:
+            used_chars.add(c)
 
         n_ja = ((gg_ja_map.get(ggid) or {}).get("name") or "").strip()
         n_tw = ((gg_tw_map.get(ggid) or {}).get("name") or "").strip()
         n_en = ((gg_en_map.get(ggid) or {}).get("name") or "").strip()
         fallback_nm = n_tw or n_ja or n_en or ggid
-        records.append({
+        pools_out.append({
             "id": ggid,
             "order": safe_int(gg.get("order"), 0),
             "start_date": sd_norm[:10],
-            "start_dt": sd_norm,
+            "version": v_str,
+            "ver_num": v_num,
+            "major": vt[0],
             "cat": cat,
             "name_ja": n_ja or fallback_nm,
             "name_tw": n_tw or fallback_nm,
             "name_en": n_en or fallback_nm,
             "char_ids": cids,
-            "ver_tup": ver_tup,
-            "is_timeline_anchor": is_timeline_anchor,
-            "is_jp45": ggid in jp45_ggids,
-        })
-
-    # Rule 5: Build monotonic TW start_dt -> version timeline strictly from official TW NPick / explicit-version anchors
-    date_ver_max = {}
-    for rec in records:
-        if rec["is_timeline_anchor"] and not rec["is_jp45"] and rec["ver_tup"] and rec["start_dt"] >= "2022-09-01":
-            dt = rec["start_dt"]
-            prev = date_ver_max.get(dt)
-            if prev is None or rec["ver_tup"] > prev:
-                date_ver_max[dt] = rec["ver_tup"]
-    tl_dates = []
-    tl_vers = []
-    run_max = (1, 0, 0)
-    for dt in sorted(date_ver_max.keys()):
-        vt = date_ver_max[dt]
-        if vt > run_max:
-            run_max = vt
-        tl_dates.append(dt)
-        tl_vers.append(run_max)
-
-    # Fill remaining pools via monotonic timeline
-    ver_counts = {}
-    used_chars = set()
-    pools_out = []
-    for rec in records:
-        vt = rec["ver_tup"]
-        if vt is None:
-            dt = rec["start_dt"]
-            if dt and tl_dates:
-                pos = bisect.bisect_right(tl_dates, dt) - 1
-                vt = tl_vers[pos] if pos >= 0 else (1, 0, 0)
-            else:
-                vt = (1, 0, 0)
-        v_str = _fmt_ver(vt)
-        v_num = vt[0] * 10000 + vt[1] * 100 + vt[2]
-        ver_counts[v_str] = (v_num, ver_counts.get(v_str, (v_num, 0))[1] + 1)
-        for c in rec["char_ids"]:
-            used_chars.add(c)
-        pools_out.append({
-            "id": rec["id"],
-            "order": rec["order"],
-            "start_date": rec["start_date"],
-            "version": v_str,
-            "ver_num": v_num,
-            "major": vt[0],
-            "cat": rec["cat"],
-            "name_ja": rec["name_ja"],
-            "name_tw": rec["name_tw"],
-            "name_en": rec["name_en"],
-            "char_ids": rec["char_ids"],
         })
 
     # Keep canonical default order descending
@@ -2780,11 +3132,20 @@ def main():
     dump_json("full_max_user_data.json", full_data)
     dump_json("fresh_start_user_data.json", fresh_data)
 
-    # Build real per-banner Gacha Pool catalog from master_load_master_data + 215 live gacha_ratios captures
+    # Build real per-banner Gacha Pool catalog from master_load_master_data + 92 live gacha_ratios captures
+    # with 4-tier historical era restoration (exact capture -> frozen Second_* -> non-collab Fes -> era-gated permanent).
     main_set_pool = set(all_main_ids)
     supp_set_pool = set(all_supp_ids)
     playable_set = main_set_pool | supp_set_pool
     char_rarity = {cid: safe_int(char_by_id[cid].get("Rarity"), 4) for cid in playable_set}
+    char_versions = {}
+    char_ver_tup = {}
+    for cid in all_main_ids + all_supp_ids:
+        v = char_by_id[cid].get("Version", "").strip()
+        vt = parse_semver_tuple(v)  # hard invariant: 0 unparseable versions
+        char_versions[cid] = v
+        char_ver_tup[cid] = vt
+
     # Strictly exclude non-gacha starter/special characters (Rarity=6 / SpecialRarity=1 / IsDropFlag=False):
     # Ch000100101 (Protagonist / Master) & Ch000200102 (Starter Jeanne). Never admit them into any gacha pool!
     non_gacha_chars = {
@@ -2795,18 +3156,22 @@ def main():
     }
     assert non_gacha_chars == {"Ch000100101", "Ch000200102"}, f"Unexpected non_gacha_chars: {sorted(non_gacha_chars)}"
     gacha_eligible_set = playable_set - non_gacha_chars
-    global_ssr = sorted([cid for cid in gacha_eligible_set if char_rarity.get(cid, 0) == 4])
-    global_sr = sorted([cid for cid in gacha_eligible_set if char_rarity.get(cid, 0) == 3])
-    global_r = sorted([cid for cid in gacha_eligible_set if char_rarity.get(cid, 0) <= 2])
-    assert len(global_ssr) == 340, f"Expected 340 gacha-eligible SSRs, got {len(global_ssr)}"
-    global_ssr_main = [cid for cid in global_ssr if cid in main_set_pool]
-    global_ssr_supp = [cid for cid in global_ssr if cid in supp_set_pool]
-    global_sr_main = [cid for cid in global_sr if cid in main_set_pool]
-    global_sr_supp = [cid for cid in global_sr if cid in supp_set_pool]
-    global_r_main = [cid for cid in global_r if cid in main_set_pool]
-    global_r_supp = [cid for cid in global_r if cid in supp_set_pool]
+    all_eligible_ssr = sorted([cid for cid in gacha_eligible_set if char_rarity.get(cid, 0) == 4])
+    assert len(all_eligible_ssr) == 340, f"Expected 340 gacha-eligible SSRs, got {len(all_eligible_ssr)}"
+
+    tw_mzip = os.path.join(ARCHIVE, "master/apk1_cf_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
+    en_mzip = os.path.join(ARCHIVE, "en/master_en_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
+    tw_char_names = {}
+    if os.path.exists(tw_mzip):
+        with zipfile.ZipFile(tw_mzip, "r") as zt:
+            for r in read_csv_dicts(zt, "Character/Character.csv"):
+                cid = (r.get("CharacterID") or "").strip()
+                nm = (r.get("CharacterName") or "").strip()
+                if cid and nm:
+                    tw_char_names[cid] = nm
 
     ml_src = json.load(open(TW_MASTER_LOAD, "r", encoding="utf-8"))["result"]["master_gacha"]
+    pool_ver_by_gg = derive_gacha_pool_versions(ml_src, tw_mzip, items, char_versions, playable_set)
     gacha_id_to_group = {}
     group_to_first_tables = {}
     base_ft_by_gid = {b.get("gacha_id", ""): b.get("first_table_id", "") for b in ml_src.get("gacha_base_info", [])}
@@ -2869,7 +3234,55 @@ def main():
                 continue
     dump_json("gacha_ratios_bundle.json", ratios_bundle)
 
-    # Index first_basic_table, first_select_pick_table (direct chars + secondary pools) & select_pick_character_list
+    # Auto-derive canonical official Permanent Pool (118 <=v4.3 + 6 verified JP 4.7-4.13 = 124 SSR / 22 SR / 19 R)
+    # and official Non-Collab Pool (261 SSR <=v4.4 from Other_Premium1 capture) directly from live captures!
+    np214_items = (ratios_bundle.get("First_NPick00214_01") or {}).get("items") or []
+    perm_ssr_43 = sorted({
+        (it.get("item_format") or {}).get("master_id", "")
+        for it in np214_items
+        if char_rarity.get((it.get("item_format") or {}).get("master_id", ""), 0) == 4 and not it.get("is_pickup")
+    })
+    assert len(perm_ssr_43) == 118, f"Expected 118 <=v4.3 permanent SSRs from First_NPick00214_01, got {len(perm_ssr_43)}"
+    perm_ssr_all = sorted(set(perm_ssr_43) | {c for c in JP_45_TO_51_PERMANENT_SSRS if c in gacha_eligible_set})
+    assert len(perm_ssr_all) == 124, f"Expected 124 canonical permanent SSRs, got {len(perm_ssr_all)}"
+    perm_sr_all = sorted({
+        (it.get("item_format") or {}).get("master_id", "")
+        for it in np214_items
+        if char_rarity.get((it.get("item_format") or {}).get("master_id", ""), 0) == 3
+    })
+    perm_r_all = sorted({
+        (it.get("item_format") or {}).get("master_id", "")
+        for it in np214_items
+        if char_rarity.get((it.get("item_format") or {}).get("master_id", ""), 0) == 2
+    })
+    assert len(perm_sr_all) == 22, f"Expected 22 official permanent SRs, got {len(perm_sr_all)}"
+    assert len(perm_r_all) == 19, f"Expected 19 official permanent Rs, got {len(perm_r_all)}"
+
+    op1_items = (ratios_bundle.get("First_Other_Premium1_01") or {}).get("items") or []
+    noncollab_ssr_all = sorted({
+        (it.get("item_format") or {}).get("master_id", "")
+        for it in op1_items
+        if char_rarity.get((it.get("item_format") or {}).get("master_id", ""), 0) == 4
+    })
+    assert len(noncollab_ssr_all) == 261, f"Expected 261 official non-collab SSRs from First_Other_Premium1_01, got {len(noncollab_ssr_all)}"
+
+    perm_ssr_main = [c for c in perm_ssr_all if c in main_set_pool]
+    perm_ssr_supp = [c for c in perm_ssr_all if c in supp_set_pool]
+    perm_sr_main = [c for c in perm_sr_all if c in main_set_pool]
+    perm_sr_supp = [c for c in perm_sr_all if c in supp_set_pool]
+    perm_r_main = [c for c in perm_r_all if c in main_set_pool]
+    perm_r_supp = [c for c in perm_r_all if c in supp_set_pool]
+    noncollab_ssr_main = [c for c in noncollab_ssr_all if c in main_set_pool]
+    noncollab_ssr_supp = [c for c in noncollab_ssr_all if c in supp_set_pool]
+    assert sum(1 for c in perm_ssr_main if char_ver_tup[c] <= (1, 0, 0)) == 10
+    assert sum(1 for c in perm_ssr_supp if char_ver_tup[c] <= (1, 0, 0)) == 8
+
+    # Global fallback pools use canonical permanent baseline (124 SSR / 22 SR / 19 R; zero welfare SRs or limited leaks)
+    global_ssr = perm_ssr_all
+    global_sr = perm_sr_all
+    global_r = perm_r_all
+
+    # Index first_basic_table, first_select_pick_table (direct chars + raw Second_* secondary table IDs) & select_pick_character_list
     def _parse_secondary_tags(rid):
         u = str(rid or "").upper()
         # Keep character-specific tables like Fafnir_SSR_Global_01_SSR_SUPPORT scoped strictly to their intro chars
@@ -2895,27 +3308,71 @@ def main():
         return [(rar_key, "main"), (rar_key, "supp")]
 
     fbt_by_ft = {}
-    sec_tags_by_ft = {}
-    for row in ml_src.get("first_basic_table", []):
-        ft = row.get("first_table_id", "")
-        mid = row.get("reward_item_id", "")
-        if not ft:
+    sec_entries_by_ft = {}
+    for tbl_key in ("first_basic_table", "first_select_pick_table"):
+        for row in ml_src.get(tbl_key, []):
+            ft = row.get("first_table_id", "")
+            mid = row.get("reward_item_id", "")
+            if not ft:
+                continue
+            if mid in gacha_eligible_set:
+                fbt_by_ft.setdefault(ft, []).append((mid, bool(row.get("is_pickup"))))
+            elif row.get("sheet_type") == 3:
+                for tag in _parse_secondary_tags(mid):
+                    sec_entries_by_ft.setdefault(ft, set()).add((mid, tag[0], tag[1]))
+
+    # Extract all 80+ frozen captured Second_* SSR sub-tables (strictly excluding 14 rolling slots)
+    frozen_sec_tables = {}
+    for ft, entries in sec_entries_by_ft.items():
+        cap = ratios_bundle.get(ft) or ratios_bundle.get(ft[6:] if ft.startswith("First_") else ft)
+        items_c = (cap or {}).get("items") or []
+        if not items_c:
             continue
-        if mid in gacha_eligible_set:
-            fbt_by_ft.setdefault(ft, []).append((mid, bool(row.get("is_pickup"))))
-        elif row.get("sheet_type") == 3:
-            for tag in _parse_secondary_tags(mid):
-                sec_tags_by_ft.setdefault(ft, set()).add(tag)
-    for row in ml_src.get("first_select_pick_table", []):
-        ft = row.get("first_table_id", "")
-        mid = row.get("reward_item_id", "")
-        if not ft:
-            continue
-        if mid in gacha_eligible_set:
-            fbt_by_ft.setdefault(ft, []).append((mid, bool(row.get("is_pickup"))))
-        elif row.get("sheet_type") == 3:
-            for tag in _parse_secondary_tags(mid):
-                sec_tags_by_ft.setdefault(ft, set()).add(tag)
+        dir_chars = {c for c, _ in fbt_by_ft.get(ft, [])}
+        m_secs = sorted({sid for sid, rk, role in entries if rk == "ssr" and role == "main" and sid not in ROLLING_SECOND_SSR_TABLES})
+        s_secs = sorted({sid for sid, rk, role in entries if rk == "ssr" and role == "supp" and sid not in ROLLING_SECOND_SSR_TABLES})
+        if len(m_secs) == 1:
+            sec_id = m_secs[0]
+            if "Select_Pick" in sec_id:
+                vals = {
+                    (it.get("item_format") or {}).get("master_id", "")
+                    for it in items_c
+                    if char_rarity.get((it.get("item_format") or {}).get("master_id", ""), 0) == 4
+                    and (it.get("item_format") or {}).get("master_id", "") in main_set_pool
+                }
+            else:
+                vals = {
+                    (it.get("item_format") or {}).get("master_id", "")
+                    for it in items_c
+                    if char_rarity.get((it.get("item_format") or {}).get("master_id", ""), 0) == 4
+                    and (it.get("item_format") or {}).get("master_id", "") in main_set_pool
+                    and not it.get("is_pickup")
+                    and (it.get("item_format") or {}).get("master_id", "") not in dir_chars
+                }
+            if vals:
+                frozen_sec_tables.setdefault(sec_id, set()).update(vals)
+        if len(s_secs) == 1:
+            sec_id = s_secs[0]
+            if "Select_Pick" in sec_id:
+                vals = {
+                    (it.get("item_format") or {}).get("master_id", "")
+                    for it in items_c
+                    if char_rarity.get((it.get("item_format") or {}).get("master_id", ""), 0) == 4
+                    and (it.get("item_format") or {}).get("master_id", "") in supp_set_pool
+                }
+            else:
+                vals = {
+                    (it.get("item_format") or {}).get("master_id", "")
+                    for it in items_c
+                    if char_rarity.get((it.get("item_format") or {}).get("master_id", ""), 0) == 4
+                    and (it.get("item_format") or {}).get("master_id", "") in supp_set_pool
+                    and not it.get("is_pickup")
+                    and (it.get("item_format") or {}).get("master_id", "") not in dir_chars
+                }
+            if vals:
+                frozen_sec_tables.setdefault(sec_id, set()).update(vals)
+    frozen_sec_tables = {k: sorted(v) for k, v in frozen_sec_tables.items()}
+    assert len(frozen_sec_tables) >= 80, f"Expected >=80 frozen Second_* SSR tables, got {len(frozen_sec_tables)}"
 
     sel_by_gg = {}
     for row in ml_src.get("select_pick_character_list", []):
@@ -2924,31 +3381,39 @@ def main():
         if ggid and mid in gacha_eligible_set:
             sel_by_gg.setdefault(ggid, []).append(mid)
 
-    sec_pool_lookup = {
-        ("ssr", "main"): global_ssr_main,
-        ("ssr", "supp"): global_ssr_supp,
-        ("sr", "main"): global_sr_main,
-        ("sr", "supp"): global_sr_supp,
-        ("r", "main"): global_r_main,
-        ("r", "supp"): global_r_supp,
-    }
+    def _era_filter(cids, pver, inclusive=False):
+        if inclusive or pver <= (1, 0, 0):
+            lim = max(pver, (1, 0, 0))
+            res = [c for c in cids if char_ver_tup.get(c, (1, 0, 0)) <= lim]
+        else:
+            res = [c for c in cids if char_ver_tup.get(c, (1, 0, 0)) < pver]
+        if not res:
+            res = [c for c in cids if char_ver_tup.get(c, (1, 0, 0)) <= (1, 0, 0)]
+        return res
 
     gacha_pools = {}
+    tier_stats = {"t1_capture": 0, "t2_frozen": 0, "t3_noncollab": 0, "t4_perm_era": 0}
     for _bnum, ggid, _jp_name, _tab, pickups, _medal, _start in JP_45_TO_51_OFFICIAL_GACHAS:
         gid = f"{ggid}_01"
         gacha_id_to_group[gid] = ggid
+        group_to_first_tables.setdefault(ggid, set()).add(f"First_{gid}")
         pu_valid = [c for c in pickups if c in gacha_eligible_set]
+        pver = pool_ver_by_gg.get(ggid, (4, 5, 0))
+        era_perm = _era_filter(perm_ssr_all, pver, inclusive=False)
         gacha_pools[ggid] = {
             "pickups": pu_valid,
-            "ssr": sorted(set(global_ssr) | set(pu_valid)),
-            "sr": global_sr,
-            "r": global_r,
+            "ssr": sorted(set(era_perm) | set(pu_valid)),
+            "sr": list(perm_sr_all),
+            "r": list(perm_r_all),
         }
+        tier_stats["t4_perm_era"] += 1
+
     for gg in ml_src.get("gacha_group", []):
         ggid = gg.get("gacha_group_id", "")
         if not ggid:
             continue
         is_sp = (gg.get("gacha_type") == 3)
+        pver = pool_ver_by_gg.get(ggid, (1, 0, 0))
         pickups, ssr, sr, r_list = [], [], [], []
         seen_p, seen_s, seen_sr, seen_r = set(), set(), set(), set()
 
@@ -2963,11 +3428,10 @@ def main():
             elif rar <= 2:
                 if cid not in seen_r: seen_r.add(cid); r_list.append(cid)
 
-        # 1. Exact ratio capture + direct first_basic_table entries + Second_* secondary pools
-        gg_sec_tags = set()
+        # 1. Tier 1 exact ratio capture + direct first_basic_table entries + raw Second_* entries
+        gg_sec_entries = set()
         had_exact_ratio_capture = False
         for ft in group_to_first_tables.get(ggid, ()):
-            # ratio files often drop "First_" prefix on first_table_id
             for key_cand in (ft, ft[6:] if ft.startswith("First_") else ft):
                 rc = ratios_by_ft.get(key_cand)
                 if rc:
@@ -2985,32 +3449,67 @@ def main():
                 if not is_sp and is_pu and c not in seen_p:
                     seen_p.add(c); pickups.append(c)
                 _add_to_bucket(c)
-            gg_sec_tags |= sec_tags_by_ft.get(ft, set())
+            gg_sec_entries |= sec_entries_by_ft.get(ft, set())
 
-        # SelectPick selectable candidates always belong to the SSR pool (never pre-marked as pickups)
         if is_sp:
             for mid in sel_by_gg.get(ggid, []):
                 _add_to_bucket(mid)
 
-        # Early SelectPick banners (gacha_type == 3) without raw first_select_pick_table get full permanent main+support pools.
-        # For captured SelectPick banners (e.g. seasonal limited SelectPick00121..124 / 139 / 142 / 090),
-        # preserve the authentic limited SSR roster instead of diluting it with all 342 global permanent SSRs.
         sp_ssr_m = sum(1 for c in ssr if c in main_set_pool)
         sp_ssr_s = sum(1 for c in ssr if c in supp_set_pool)
         preserve_captured_sp_ssr = is_sp and had_exact_ratio_capture and sp_ssr_m >= 3 and sp_ssr_s >= 3
-        if is_sp and not gg_sec_tags and not preserve_captured_sp_ssr:
-            gg_sec_tags = set(sec_pool_lookup.keys())
+        if is_sp and not gg_sec_entries and not preserve_captured_sp_ssr:
+            gg_sec_entries = {
+                ("Second_Select_Pick_Default_SSR_MAIN", "ssr", "main"),
+                ("Second_Select_Pick_Default_SSR_SUPPORT", "ssr", "supp"),
+                ("Second_Select_Pick_Default_SR_MAIN", "sr", "main"),
+                ("Second_Select_Pick_Default_SR_SUPPORT", "sr", "supp"),
+                ("Second_Select_Pick_Default_R_MAIN", "r", "main"),
+                ("Second_Select_Pick_Default_R_SUPPORT", "r", "supp"),
+            }
 
-        for tag in sorted(gg_sec_tags):
-            if preserve_captured_sp_ssr and tag[0] == "ssr":
-                continue
-            if had_exact_ratio_capture and ((tag[0] == "sr" and sr) or (tag[0] == "r" and r_list)):
-                continue
-            rar_ov = 4 if tag[0] == "ssr" else (3 if tag[0] == "sr" else 2)
-            for c in sec_pool_lookup.get(tag, ()):
-                _add_to_bucket(c, rar_ov)
+        used_tier = "t1_capture" if had_exact_ratio_capture else ""
+        is_limited_pool = (
+            ggid in LIMITED_INCLUSIVE_GROUPS
+            or any(
+                any(k in sid for k in ("Fes_Gacha", "BFCM", "post_onePointFiveAnniv", "Unowned_SSR_Grobal_02", "Unowned_SSR_Grobal_03", "Unowned_SSR_Grobal_04", "Unowned_SSR_Grobal_05", "Unowned_SSR_Grobal_06"))
+                for sid, rk, _ in gg_sec_entries if rk == "ssr"
+            )
+        )
 
-        # 2. Featured introduction characters + select pick candidates
+        # Populate secondary tables with 4-tier era fidelity (skip diluting Tier 1 exact captures!)
+        for sec_id, rk, role in sorted(gg_sec_entries):
+            if rk == "ssr":
+                if had_exact_ratio_capture and (not is_sp or preserve_captured_sp_ssr):
+                    continue
+                if sec_id in frozen_sec_tables:
+                    cands = _era_filter(frozen_sec_tables[sec_id], pver, inclusive=True)
+                    if not used_tier:
+                        used_tier = "t2_frozen"
+                elif is_limited_pool:
+                    base_list = noncollab_ssr_main if role == "main" else noncollab_ssr_supp
+                    cands = _era_filter(base_list, pver, inclusive=False)
+                    if not used_tier:
+                        used_tier = "t3_noncollab"
+                else:
+                    base_list = perm_ssr_main if role == "main" else perm_ssr_supp
+                    cands = _era_filter(base_list, pver, inclusive=False)
+                    if not used_tier:
+                        used_tier = "t4_perm_era"
+                for c in cands:
+                    _add_to_bucket(c, 4)
+            elif rk == "sr":
+                if had_exact_ratio_capture and sr:
+                    continue
+                for c in (perm_sr_main if role == "main" else perm_sr_supp):
+                    _add_to_bucket(c, 3)
+            elif rk == "r":
+                if had_exact_ratio_capture and r_list:
+                    continue
+                for c in (perm_r_main if role == "main" else perm_r_supp):
+                    _add_to_bucket(c, 2)
+
+        # 2. Featured introduction characters + display characters
         for intro in gg.get("individual_introduction_id_list") or []:
             mid = intro.get("master_id", "")
             if mid in gacha_eligible_set:
@@ -3026,6 +3525,20 @@ def main():
             for mid in sel_by_gg.get(ggid, []):
                 _add_to_bucket(mid)
 
+        # 3. Guarantee ProvidingRatioOverviewPartsBehaviour non-empty non-PU Main & Support SSR invariant whenever pickups exist
+        if not is_sp and pickups and (sr or r_list):
+            if not any(c not in seen_p and c in main_set_pool for c in ssr):
+                for c in _era_filter(perm_ssr_main, pver, inclusive=False):
+                    _add_to_bucket(c, 4)
+            if not any(c not in seen_p and c in supp_set_pool for c in ssr):
+                for c in _era_filter(perm_ssr_supp, pver, inclusive=False):
+                    _add_to_bucket(c, 4)
+
+        if used_tier:
+            tier_stats[used_tier] += 1
+        elif ssr:
+            tier_stats["t4_perm_era"] += 1
+
         entry = {}
         if pickups: entry["pickups"] = pickups
         if ssr: entry["ssr"] = ssr
@@ -3034,10 +3547,22 @@ def main():
         if entry:
             gacha_pools[ggid] = entry
 
+    gacha_rate_profiles = compute_gacha_rate_profiles(
+        ml_src=ml_src,
+        gacha_pools=gacha_pools,
+        ratios_bundle=ratios_bundle,
+        group_to_first_tables=group_to_first_tables,
+        main_set=main_set_pool,
+        supp_set=supp_set_pool,
+        tw_names=tw_char_names,
+        jp_names=char_names_jp,
+    )
+
     print(
         f"Seed enrichment: daily_rewards={len(daily_reward_received_full)}, "
         f"training_nodes={len(training_nodes_full)}, legend_nodes={len(legend_enh_full)}, "
-        f"tenmei={len(tenmei_enh_full)}, gacha_pools={len(gacha_pools)} (ratio_tables={len(ratios_by_ft)})"
+        f"tenmei={len(tenmei_enh_full)}, gacha_pools={len(gacha_pools)} "
+        f"(ratio_tables={len(ratios_by_ft)}, frozen_sec={len(frozen_sec_tables)}, tiers={tier_stats})"
     )
 
     # Build BoardGame_2026_10 24-space catalog from BoardGameDetailData.csv & BoardGameEventData.csv
@@ -3202,11 +3727,7 @@ def main():
         if sid > 0 and ft in (1, 2, 3) and qid:
             cl_by_sched.setdefault(sid, {})[str(ft)] = qid
 
-    char_versions = {}
-    for cid in all_main_ids + all_supp_ids:
-        v = char_by_id[cid].get("Version", "").strip()
-        parse_semver_tuple(v)  # hard invariant: 0 unparseable versions
-        char_versions[cid] = v
+    # char_versions already built & validated above before gacha_pools construction
 
     equip_versions = {}
     for r in eq_list_csv:
@@ -3357,8 +3878,6 @@ def main():
 
     # Load localized event names from TW & EN master ZIPs so the in-game switcher shows official trilingual titles
     tw_ev_names, en_ev_names = {}, {}
-    tw_mzip = os.path.join(ARCHIVE, "master/apk1_cf_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
-    en_mzip = os.path.join(ARCHIVE, "en/master_en_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
     if os.path.exists(tw_mzip):
         with zipfile.ZipFile(tw_mzip) as zt:
             for r in read_csv_dicts(zt, "Event/Event.csv"):
@@ -3437,6 +3956,8 @@ def main():
             fileinfo_paths=fileinfo_by_lang.get(lang),
             jp_reward_csvs=jp_reward_csvs,
             jp_gacha_ctx=jp_gacha_ctx,
+            gacha_rate_profiles=gacha_rate_profiles,
+            first_table_to_group=first_table_to_group,
         )
         ml_by_lang[lang] = ml
         dump_json(f"master_load_{lang.lower().replace('-', '_')}.json", ml)
@@ -3853,6 +4374,7 @@ def main():
         },
         "global_pools": {"ssr": global_ssr, "sr": global_sr, "r": global_r},
         "gacha_pools": gacha_pools,
+        "gacha_rate_profiles": gacha_rate_profiles,
         "gacha_id_to_group": gacha_id_to_group,
         "gacha_id_to_first_table": gacha_id_to_first_table,
         "first_table_to_group": first_table_to_group,
@@ -3921,8 +4443,26 @@ def main():
         for _ft, _rb in ratios_bundle.items():
             for _it in (_rb.get("items") or []):
                 assert ((_it.get("item_format") or {}).get("master_id", "")) != _bad_cid, f"Non-gacha {_bad_cid} in ratios_bundle[{_ft}]"
-    assert len(gacha_pools["Sp90003"]["ssr"]) == 340, f"Sp90003 expected 340 SSRs (Unowned_SSR_*), got {len(gacha_pools['Sp90003']['ssr'])}"
+    # Historical era restoration & official rate invariants
+    assert len(global_ssr) == 124 and len(global_sr) == 22 and len(global_r) == 19
+    assert 15 <= len(gacha_pools["NPick00001"]["ssr"]) <= 21, f"NPick00001 v1.0.0 expected launch permanent SSRs, got {len(gacha_pools['NPick00001']['ssr'])}"
+    assert len(gacha_pools["NPick00001"]["sr"]) == 22 and len(gacha_pools["NPick00001"]["r"]) == 19
+    assert len(gacha_pools["NPick00001"]["ssr"]) < len(gacha_pools["NPick00100"]["ssr"]) < len(gacha_pools["NPick00297"]["ssr"])
+    assert 20 <= len(gacha_pools["Sp90003"]["ssr"]) < 90, f"Sp90003 v1.22.0 expected era-gated permanent SSRs, got {len(gacha_pools['Sp90003']['ssr'])}"
     assert len(gacha_pools["Sp90070"]["ssr"]) == 2 and not gacha_pools["Sp90070"].get("sr"), "Sp90070 must stay 2 Fafnirs SSR-only"
+    assert gacha_rate_profiles["Sp90002"]["ssr_total"] == 6.0 and gacha_rate_profiles["Sp90002"]["sr_m"] == 10.0
+    assert gacha_rate_profiles["NPick00203"]["pu_weights"].get("Ch002204101") == 1.6 or 1.6 in gacha_rate_profiles["NPick00203"]["pu_weights"].values()
+    assert sorted(gacha_rate_profiles["NPick00203"]["pu_weights"].values()) == [0.8, 1.6]
+    assert sorted(gacha_rate_profiles["NPick00109"]["pu_weights"].values()) == [0.45, 0.45, 1.5]
+    assert len(gacha_pools["SelectPick00138"]["ssr"]) < 60, f"SelectPick00138 must reuse frozen seasonal table, got {len(gacha_pools['SelectPick00138']['ssr'])}"
+    perm_sr_set = set(perm_sr_all)
+    for _ggid, _gp in gacha_pools.items():
+        if _ggid in gacha_rate_profiles and _gp.get("pickups") and (_gp.get("sr") or _gp.get("r")):
+            _pus = set(_gp["pickups"])
+            assert any(c not in _pus and c in main_set_pool for c in _gp.get("ssr", ())), f"{_ggid} missing non-PU Main SSR"
+            assert any(c not in _pus and c in supp_set_pool for c in _gp.get("ssr", ())), f"{_ggid} missing non-PU Support SSR"
+        if _ggid in gacha_rate_profiles and _gp.get("sr"):
+            assert set(_gp["sr"]).issubset(perm_sr_set), f"{_ggid} leaked non-permanent/welfare SR"
     assert len(gacha_guarantees) >= 80, f"Unexpected gacha_guarantees count: {len(gacha_guarantees)}"
     assert gacha_guarantees["Special_Chara1"]["slot_mode"] == "last"
     assert gacha_guarantees["Sp99999"]["slot_mode"] == "last"
@@ -3951,6 +4491,7 @@ def main():
         char_versions=char_versions,
         char_by_id=char_by_id,
         jp_items_csv=items,
+        pool_ver_by_gg=pool_ver_by_gg,
     )
     dump_json("gacha_index.json", gacha_index)
 
