@@ -434,12 +434,12 @@ func (gs *GameState) computeSelectPickRateTableLocked(groupID, firstTableID stri
 	seenRM, seenRS := map[string]bool{}, map[string]bool{}
 
 	addChar := func(cid string, rar int) {
-		if cid == "" {
+		if cid == "" || gs.isNonGachaCharLocked(cid) {
 			return
 		}
 		isSupp := gs.isSupportCharLocked(cid)
 		switch {
-		case rar >= 4:
+		case rar == 4:
 			if isSupp {
 				if !seenSSRS[cid] {
 					seenSSRS[cid] = true
@@ -491,7 +491,7 @@ func (gs *GameState) computeSelectPickRateTableLocked(groupID, firstTableID stri
 						}
 						fmtM, _ := m["item_format"].(map[string]any)
 						cid, _ := fmtM["master_id"].(string)
-						if cid == "" {
+						if cid == "" || gs.isNonGachaCharLocked(cid) {
 							continue
 						}
 						pt := toInt(m["gacha_display_parts_type"], 31)
@@ -722,14 +722,30 @@ func (gs *GameState) computeSelectPickRateTableLocked(groupID, firstTableID stri
 func (gs *GameState) resolveBannerPoolsLocked(groupID, gachaID string) (pickups, ssr, sr, rPool []string) {
 	groupID, _ = gs.resolveGachaGroupAndTableLocked(groupID, gachaID)
 	isSP := gs.isSelectPickBannerLocked(groupID)
+	filterEligible := func(src []string) []string {
+		if len(src) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(src))
+		for _, c := range src {
+			if c != "" && !gs.isNonGachaCharLocked(c) {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	explicitSSROnly := false
 	if gp, ok := gs.Catalog["gacha_pools"].(map[string]any); ok {
 		if entry, ok := gp[groupID].(map[string]any); ok {
 			if !isSP {
-				pickups = strSliceFromAny(entry["pickups"])
+				pickups = filterEligible(strSliceFromAny(entry["pickups"]))
 			}
-			ssr = strSliceFromAny(entry["ssr"])
-			sr = strSliceFromAny(entry["sr"])
-			rPool = strSliceFromAny(entry["r"])
+			ssr = filterEligible(strSliceFromAny(entry["ssr"]))
+			sr = filterEligible(strSliceFromAny(entry["sr"]))
+			rPool = filterEligible(strSliceFromAny(entry["r"]))
+			if len(ssr) > 0 && len(sr) == 0 && len(rPool) == 0 {
+				explicitSSROnly = true
+			}
 		}
 	}
 	// Check user's selected PickUp characters for this banner (flat TemporaryUserSelectCharacterList[] + legacy fallback)
@@ -742,7 +758,7 @@ func (gs *GameState) resolveBannerPoolsLocked(groupID, gachaID string) (pickups,
 		seenSSR[c] = true
 	}
 	addSelected := func(cid string) {
-		if cid == "" {
+		if cid == "" || gs.isNonGachaCharLocked(cid) {
 			return
 		}
 		if !seenPu[cid] {
@@ -772,30 +788,36 @@ func (gs *GameState) resolveBannerPoolsLocked(groupID, gachaID string) (pickups,
 			}
 		}
 	}
-	// Global rarity fallbacks
+	// Global rarity fallbacks (preserve SSR-only banners without injecting SR/R!)
 	if glob, ok := gs.Catalog["global_pools"].(map[string]any); ok {
 		if len(ssr) == 0 {
-			ssr = strSliceFromAny(glob["ssr"])
+			ssr = filterEligible(strSliceFromAny(glob["ssr"]))
 		}
-		if len(sr) == 0 {
-			sr = strSliceFromAny(glob["sr"])
-		}
-		if len(rPool) == 0 {
-			rPool = strSliceFromAny(glob["r"])
+		if !explicitSSROnly {
+			if len(sr) == 0 {
+				sr = filterEligible(strSliceFromAny(glob["sr"]))
+			}
+			if len(rPool) == 0 {
+				rPool = filterEligible(strSliceFromAny(glob["r"]))
+			}
 		}
 	}
 	if len(ssr) == 0 {
 		if mm, ok := gs.Catalog["main_chars"].(map[string]any); ok {
 			for k := range mm {
-				ssr = append(ssr, k)
+				if !gs.isNonGachaCharLocked(k) {
+					ssr = append(ssr, k)
+				}
 			}
 		}
 	}
-	if len(sr) == 0 {
-		sr = ssr
-	}
-	if len(rPool) == 0 {
-		rPool = sr
+	if !explicitSSROnly {
+		if len(sr) == 0 {
+			sr = ssr
+		}
+		if len(rPool) == 0 {
+			rPool = sr
+		}
 	}
 	return
 }
@@ -815,6 +837,23 @@ func rarityFromDisplayPartsType(pt int) int {
 	default:
 		return 2
 	}
+}
+
+func (gs *GameState) isNonGachaCharLocked(cid string) bool {
+	if cid == "Ch000100101" || cid == "Ch000200102" {
+		return true
+	}
+	if mm, ok := gs.Catalog["main_chars"].(map[string]any); ok {
+		if cm, ok := mm[cid].(map[string]any); ok && toInt(cm["rarity"], 4) > 4 {
+			return true
+		}
+	}
+	if sm, ok := gs.Catalog["support_chars"].(map[string]any); ok {
+		if cm, ok := sm[cid].(map[string]any); ok && toInt(cm["rarity"], 4) > 4 {
+			return true
+		}
+	}
+	return false
 }
 
 func (gs *GameState) isSupportCharLocked(cid string) bool {
@@ -849,6 +888,22 @@ func displayPartsTypeForChar(rarity int, isSupport bool) int {
 // whenever any item has is_pickup=true, both non-pickup SSR Main (31) and non-pickup SSR Support (32) MUST be non-empty,
 // otherwise Unity calls Single.Parse(null) and permanently freezes ResourceCache.Update().
 func sanitizeProvidingRatioItems(items []any) []any {
+	if len(items) == 0 {
+		return items
+	}
+	// Strip non-gacha Rarity=6 starters (Ch000100101 / Ch000200102) defensively
+	filtered := make([]any, 0, len(items))
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok {
+			if fmtM, ok2 := m["item_format"].(map[string]any); ok2 {
+				if cid, _ := fmtM["master_id"].(string); cid == "Ch000100101" || cid == "Ch000200102" {
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, it)
+	}
+	items = filtered
 	if len(items) == 0 {
 		return items
 	}
@@ -922,7 +977,7 @@ func (gs *GameState) computeBannerRateTableLocked(groupID, gachaOrTableID string
 						}
 						fmtM, _ := m["item_format"].(map[string]any)
 						cid, _ := fmtM["master_id"].(string)
-						if cid == "" {
+						if cid == "" || gs.isNonGachaCharLocked(cid) {
 							continue
 						}
 						pct := 0.0
@@ -944,14 +999,19 @@ func (gs *GameState) computeBannerRateTableLocked(groupID, gachaOrTableID string
 		}
 	}
 
-	// 2. Unified formula for historical & JP 4.5-4.23 banners: 3.0% SSR (55% of SSR to pickups), 18.0% SR, 79.0% R
+	// 2. Unified formula for historical & JP 4.5-4.23 banners:
+	//    SSR-only pools -> 100.0% SSR; standard pools -> 3.0% SSR (55% to pickups), 18.0% SR, 79.0% R
 	pickups, ssr, sr, rPool := gs.resolveBannerPoolsLocked(groupID, gachaOrTableID)
 	puSet := make(map[string]bool, len(pickups))
 	for _, c := range pickups {
 		puSet[c] = true
 	}
 	var out []rateEntry
-	// SSR tier (3.0%)
+	ssrTotalPct := 3.0
+	if len(sr) == 0 && len(rPool) == 0 {
+		ssrTotalPct = 100.0
+	}
+	// SSR tier
 	if len(ssr) > 0 {
 		var puSSR, nonPuSSR []string
 		for _, c := range ssr {
@@ -962,8 +1022,8 @@ func (gs *GameState) computeBannerRateTableLocked(groupID, gachaOrTableID string
 			}
 		}
 		if len(puSSR) > 0 && len(nonPuSSR) > 0 {
-			puPct := 1.65 / float64(len(puSSR))     // 55% of 3.0%
-			remPct := 1.35 / float64(len(nonPuSSR)) // 45% of 3.0%
+			puPct := (ssrTotalPct * 0.55) / float64(len(puSSR))
+			remPct := (ssrTotalPct * 0.45) / float64(len(nonPuSSR))
 			for _, c := range puSSR {
 				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: true, Pct: puPct})
 			}
@@ -971,7 +1031,7 @@ func (gs *GameState) computeBannerRateTableLocked(groupID, gachaOrTableID string
 				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: false, Pct: remPct})
 			}
 		} else {
-			each := 3.0 / float64(len(ssr))
+			each := ssrTotalPct / float64(len(ssr))
 			for _, c := range ssr {
 				out = append(out, rateEntry{CharID: c, Rarity: 4, IsPickup: puSet[c], Pct: each})
 			}
@@ -1021,6 +1081,87 @@ func sampleRateTable(entries []rateEntry, minRarity int) (string, bool) {
 		}
 	}
 	return last.CharID, last.IsPickup
+}
+
+func sampleRateTableFiltered(entries []rateEntry, pred func(rateEntry) bool) (string, bool, bool) {
+	var matched []rateEntry
+	total := 0.0
+	for _, e := range entries {
+		if pred(e) {
+			matched = append(matched, e)
+			if e.Pct > 0 {
+				total += e.Pct
+			}
+		}
+	}
+	if len(matched) == 0 {
+		return "", false, false
+	}
+	if total <= 0 {
+		pick := matched[rand.Intn(len(matched))]
+		return pick.CharID, pick.IsPickup, true
+	}
+	r := rand.Float64() * total
+	acc := 0.0
+	last := matched[0]
+	for _, e := range matched {
+		if e.Pct <= 0 {
+			continue
+		}
+		last = e
+		acc += e.Pct
+		if r <= acc {
+			return e.CharID, e.IsPickup, true
+		}
+	}
+	return last.CharID, last.IsPickup, true
+}
+
+func (gs *GameState) previousGroupRollCountLocked(groupID string) int {
+	if groupID == "" {
+		return 0
+	}
+	res := gs.resultMapLocked()
+	uaGroups, _ := res["UserAssetGachaGroupList"].([]any)
+	gbMap, _ := gs.Catalog["gacha_buttons"].(map[string]any)
+	total := 0
+	for _, it := range uaGroups {
+		m, ok := it.(map[string]any)
+		if !ok || strField(m, "gachaGroupId") != groupID {
+			continue
+		}
+		gList, _ := m["gachaList"].([]any)
+		for _, gi := range gList {
+			gm, ok := gi.(map[string]any)
+			if !ok {
+				continue
+			}
+			bList, _ := gm["buttonList"].([]any)
+			for _, bi := range bList {
+				bm, ok := bi.(map[string]any)
+				if !ok {
+					continue
+				}
+				tc := toInt(bm["totalCount"], 0)
+				if tc <= 0 {
+					continue
+				}
+				bid := strField(bm, "buttonId")
+				rn := 10
+				if gbMap != nil {
+					if cfg, ok := gbMap[bid].(map[string]any); ok {
+						if r := toInt(cfg["roll_number"], 0); r > 0 {
+							rn = r
+						}
+					}
+				} else if strings.Contains(bid, "1回") || strings.HasSuffix(bid, "_1") {
+					rn = 1
+				}
+				total += tc * rn
+			}
+		}
+	}
+	return total
 }
 
 func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
@@ -1097,6 +1238,37 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Look up official per-banner guarantee rule from game_catalog.json -> gacha_guarantees
+	resolvedGroup, _ := gs.resolveGachaGroupAndTableLocked(groupID, tableKey)
+	var guarSlotMode, guarRole string
+	var guarMinRar int
+	var guarUnowned, guarPickupOnly bool
+	if ggMap, ok := gs.Catalog["gacha_guarantees"].(map[string]any); ok {
+		if gm, ok2 := ggMap[resolvedGroup].(map[string]any); ok2 {
+			guarSlotMode = strField(gm, "slot_mode")
+			guarRole = strField(gm, "role")
+			guarMinRar = toInt(gm["min_rarity"], 4)
+			guarUnowned, _ = gm["unowned_first"].(bool)
+			guarPickupOnly, _ = gm["pickup_only"].(bool)
+		}
+	}
+	poolPickupSet := map[string]bool{}
+	if guarPickupOnly {
+		if gpMap, ok := gs.Catalog["gacha_pools"].(map[string]any); ok {
+			if pe, ok2 := gpMap[resolvedGroup].(map[string]any); ok2 {
+				for _, pc := range strSliceFromAny(pe["pickups"]) {
+					if !gs.isNonGachaCharLocked(pc) {
+						poolPickupSet[pc] = true
+					}
+				}
+			}
+		}
+	}
+	prevGroupRolls := 0
+	if guarSlotMode == "pity_100" {
+		prevGroupRolls = gs.previousGroupRollCountLocked(groupID)
+	}
+
 	nowSec := time.Now().Unix()
 	emissions := make([]map[string]any, 0, count)
 	newCharIDs := make([]string, 0, count)
@@ -1110,11 +1282,70 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 			// which is also in JoinedReword.csv (Item_rune_master_01 x 5).
 			cid, isPu = "Ch002700103", true
 		} else {
-			minRar := 0
-			if count >= 10 && i == count-1 {
-				minRar = 3 // 10th pull guaranteed SR+
+			triggerGuar := false
+			switch guarSlotMode {
+			case "all":
+				triggerGuar = true
+			case "last":
+				triggerGuar = (i == count-1)
+			case "pity_100":
+				triggerGuar = ((prevGroupRolls + i + 1) % 100) == 0
 			}
-			cid, isPu = sampleRateTable(rateTable, minRar)
+			if triggerGuar {
+				basePred := func(e rateEntry) bool {
+					if e.Rarity < guarMinRar || gs.isNonGachaCharLocked(e.CharID) {
+						return false
+					}
+					if guarRole == "main" && gs.isSupportCharLocked(e.CharID) {
+						return false
+					}
+					if guarRole == "support" && !gs.isSupportCharLocked(e.CharID) {
+						return false
+					}
+					return true
+				}
+				picked := false
+				if guarPickupOnly {
+					if c, pu, ok := sampleRateTableFiltered(rateTable, func(e rateEntry) bool {
+						return basePred(e) && (e.IsPickup || poolPickupSet[e.CharID])
+					}); ok {
+						cid, isPu, picked = c, (pu || poolPickupSet[c]), true
+					}
+				}
+				if !picked && guarUnowned {
+					if c, pu, ok := sampleRateTableFiltered(rateTable, func(e rateEntry) bool {
+						return basePred(e) && !ownedMain[e.CharID] && !ownedSupp[e.CharID]
+					}); ok {
+						cid, isPu, picked = c, pu, true
+					}
+				}
+				if !picked {
+					if c, pu, ok := sampleRateTableFiltered(rateTable, basePred); ok {
+						cid, isPu, picked = c, pu, true
+					}
+				}
+				if !picked {
+					// Fallback across global SSR pool matching role if banner rate table somehow lacked role SSRs
+					var fallback []rateEntry
+					if glob, ok := gs.Catalog["global_pools"].(map[string]any); ok {
+						for _, gc := range strSliceFromAny(glob["ssr"]) {
+							fallback = append(fallback, rateEntry{CharID: gc, Rarity: 4, Pct: 1.0})
+						}
+					}
+					if c, pu, ok := sampleRateTableFiltered(fallback, basePred); ok {
+						cid, isPu, picked = c, pu, true
+					}
+				}
+				if !picked {
+					cid, isPu = sampleRateTable(rateTable, guarMinRar)
+				}
+			} else {
+				minRar := 0
+				if count >= 10 && i == count-1 {
+					minRar = 3 // 10th pull guaranteed SR+
+				}
+				cid, isPu = sampleRateTable(rateTable, minRar)
+			}
 		}
 		if isPu {
 			hasPickup = true

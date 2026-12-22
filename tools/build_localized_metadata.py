@@ -64,6 +64,7 @@ def load_apk_method_usages(label: str, apk_path: Path):
     sld_off, _ = fields[4], fields[5]
     str_off = fields[6]
     meth_off = fields[12]
+    nt_off, nt_sz = fields[32], fields[33]
     td_off, td_sz = fields[40], fields[41]
     img_off, img_sz = fields[42], fields[43]
 
@@ -76,23 +77,31 @@ def load_apk_method_usages(label: str, apk_path: Path):
 
     total_types = td_sz // 88
     td_info = {}
+    parent_of = {}
     for ti in range(total_types):
         base = td_off + ti * 88
         n_idx, ns_idx = struct.unpack_from("<2i", md, base)
-        decl_t = struct.unpack_from("<i", md, base + 12)[0]
         m_start = struct.unpack_from("<i", md, base + 36)[0]
+        nt_start = struct.unpack_from("<i", md, base + 48)[0]
         m_cnt = struct.unpack_from("<H", md, base + 64)[0]
-        td_info[ti] = (get_cstr(ns_idx), get_cstr(n_idx), decl_t, m_start, m_cnt)
+        nt_cnt = struct.unpack_from("<H", md, base + 72)[0]
+        td_info[ti] = (get_cstr(ns_idx), get_cstr(n_idx), m_start, m_cnt)
+        if nt_start >= 0 and nt_cnt > 0:
+            for j in range(nt_cnt):
+                child_ti = struct.unpack_from("<i", md, nt_off + (nt_start + j) * 4)[0]
+                if 0 <= child_ti < total_types:
+                    parent_of[child_ti] = ti
 
     def full_type_name(ti: int) -> str:
         parts, cur, seen = [], ti, set()
         while cur in td_info and cur not in seen:
             seen.add(cur)
-            ns, nm, decl, _, _ = td_info[cur]
+            ns, nm, _, _ = td_info[cur]
             parts.append(nm)
-            if decl < 0:
+            par = parent_of.get(cur, -1)
+            if par < 0:
                 return (ns + "." if ns else "") + "+".join(reversed(parts))
-            cur = decl
+            cur = par
         return "+".join(reversed(parts))
 
     imgs = []
@@ -176,7 +185,7 @@ def load_apk_method_usages(label: str, apk_path: Path):
                 rid_to_va[i + 1] = fn_va
 
         for ti in range(ts, ts + tc):
-            _, _, _, m_start, m_cnt = td_info[ti]
+            _, _, m_start, m_cnt = td_info[ti]
             if m_start < 0 or m_cnt <= 0:
                 continue
             tname = full_type_name(ti)
@@ -439,7 +448,7 @@ _VERIFIED_LEN_DIFF_PAIRS: dict[str, list[tuple[str, str, str]]] = {
             "抽選內容",
         ),
         (
-            "Assembly-CSharp.dll|<>c__DisplayClass19_0::<OnClickEscapeButton>b__0/1",
+            "Assembly-CSharp.dll|BattleScene.BattlePhase.BattleProgressPhase.BattleProgressPhaseFormation+<>c__DisplayClass19_0::<OnClickEscapeButton>b__0/1",
             "本当に撤退しますか？",
             "確定撤離關卡嗎？",
         ),
@@ -511,7 +520,7 @@ _VERIFIED_LEN_DIFF_PAIRS: dict[str, list[tuple[str, str, str]]] = {
             "Part {0}",
         ),
         (
-            "Assembly-CSharp.dll|<>c__DisplayClass37_0::<Bind>b__0/0",
+            "Assembly-CSharp.dll|Alter.UI.OtherWorldQuestBannerDetailParts+<>c__DisplayClass37_0::<Bind>b__0/0",
             "プレイヤーランク{0}到達で解放",
             "Unlocked upon reaching Player Rank {0}",
         ),
@@ -564,15 +573,28 @@ _VERIFIED_LEN_DIFF_PAIRS: dict[str, list[tuple[str, str, str]]] = {
 }
 
 
+_DC_ORD_RE = re.compile(r"<>c__DisplayClass\d+_(\d+)")
+_LAM_ORD_RE = re.compile(r"(>b__)\d+_(\d+)")
+_SM_ORD_RE = re.compile(r"(>d__)\d+")
+
+
+def _norm_compiler_sig(sig: str) -> str:
+    """Normalize only the outer method ordinal in C# compiler-generated closures/lambdas/state machines,
+    preserving outer type, method name, local closure index (_N), local lambda index (_K), and arity."""
+    s = _DC_ORD_RE.sub(r"<>c__DisplayClass*_\1", sig)
+    s = _LAM_ORD_RE.sub(r"\1*_\2", s)
+    s = _SM_ORD_RE.sub(r"\1*", s)
+    return s
+
+
 def build_translation_map(jp_lits, jp_body, jp_tbls, oth_lits, oth_body, oth_tbls, lang_code: str):
     votes = defaultdict(lambda: defaultdict(int))
     evidence = defaultdict(list)
 
     # 1. Switch lookup tables (highest confidence: exact case 0..N-1 order)
-    for sig, j_tbl_list in jp_tbls.items():
-        o_tbl_list = oth_tbls.get(sig)
+    def _vote_switch_pair(sig: str, j_tbl_list, o_tbl_list, tag: str = "switch"):
         if not o_tbl_list or len(j_tbl_list) != len(o_tbl_list):
-            continue
+            return
         for jt, ot in zip(j_tbl_list, o_tbl_list):
             if len(jt) != len(ot):
                 continue
@@ -582,7 +604,30 @@ def build_translation_map(jp_lits, jp_body, jp_tbls, oth_lits, oth_body, oth_tbl
                 if ok:
                     votes[js][os_] += 10
                     if len(evidence[js]) < 3:
-                        evidence[js].append(f"switch:{sig}")
+                        evidence[js].append(f"{tag}:{sig}")
+
+    for sig, j_tbl_list in jp_tbls.items():
+        o_tbl_list = oth_tbls.get(sig)
+        if o_tbl_list:
+            _vote_switch_pair(sig, j_tbl_list, o_tbl_list, "switch")
+
+    # 1b. Switch tables in compiler-generated methods whose outer ordinal shifted (strictly unique 1:1)
+    jp_unm_tbl = defaultdict(list)
+    oth_unm_tbl = defaultdict(list)
+    for sig in jp_tbls:
+        if sig not in oth_tbls:
+            ns = _norm_compiler_sig(sig)
+            if ns != sig:
+                jp_unm_tbl[ns].append(sig)
+    for sig in oth_tbls:
+        if sig not in jp_tbls:
+            ns = _norm_compiler_sig(sig)
+            if ns != sig:
+                oth_unm_tbl[ns].append(sig)
+    for ns, j_sigs in jp_unm_tbl.items():
+        o_sigs = oth_unm_tbl.get(ns)
+        if len(j_sigs) == 1 and o_sigs and len(o_sigs) == 1:
+            _vote_switch_pair(j_sigs[0], jp_tbls[j_sigs[0]], oth_tbls[o_sigs[0]], "switch_norm")
 
     def _try_aligned_vote(sig: str, jl_sub: list[int], ol_sub: list[int], tag: str, weight: int = 2) -> bool:
         """Align equal-length literal lists with normalized non-CJK anchors and safe synonym-split handling."""
@@ -668,6 +713,44 @@ def build_translation_map(jp_lits, jp_body, jp_tbls, oth_lits, oth_body, oth_tbl
                     votes[js][os_] += 1
                     if len(evidence[js]) < 3:
                         evidence[js].append(f"single:{sig}")
+
+    # 2d. Compiler-generated closure/lambda/state-machine methods whose outer ordinal shifted
+    # between v4.3.0 and v5.1.0 (e.g. AddFriendPopupBehaviour::<UpdateSearchUserList>b__38_0 <-> b__41_0,
+    # FriendSubPageBehaviour+<>c__DisplayClass28_0::<OnUpdateState>b__0 <-> DisplayClass29_0).
+    # Strictly requires 1:1 unique normalized signature on both sides + full _try_aligned_vote verification.
+    jp_unm_body = defaultdict(list)
+    oth_unm_body = defaultdict(list)
+    for sig in jp_body:
+        if sig not in oth_body:
+            ns = _norm_compiler_sig(sig)
+            if ns != sig:
+                jp_unm_body[ns].append(sig)
+    for sig in oth_body:
+        if sig not in jp_body:
+            ns = _norm_compiler_sig(sig)
+            if ns != sig:
+                oth_unm_body[ns].append(sig)
+    for ns, j_sigs in jp_unm_body.items():
+        o_sigs = oth_unm_body.get(ns)
+        if len(j_sigs) != 1 or not o_sigs or len(o_sigs) != 1:
+            continue
+        jsig, osig = j_sigs[0], o_sigs[0]
+        jl, ol = jp_body[jsig], oth_body[osig]
+        if len(jl) == len(ol):
+            _try_aligned_vote(jsig, jl, ol, "norm_body", weight=2)
+        else:
+            j_cjk_pos = [ji for ji in jl if CJK_RE.search(jp_lits[ji])]
+            j_set = {jp_lits[ji] for ji in jl}
+            o_non_shared = [oth_lits[oi] for oi in ol if oth_lits[oi] not in j_set]
+            j_unique_cjk = list(dict.fromkeys(jp_lits[ji] for ji in j_cjk_pos))
+            o_unique_diff = list(dict.fromkeys(o_non_shared))
+            if len(j_unique_cjk) == 1 and len(o_unique_diff) == 1:
+                js, os_ = j_unique_cjk[0], o_unique_diff[0]
+                ok, _ = is_safe_pair(js, os_, lang_code)
+                if ok:
+                    votes[js][os_] += 1
+                    if len(evidence[js]) < 3:
+                        evidence[js].append(f"norm_single:{jsig}")
 
     # Resolve votes conservatively
     mapping = {}
@@ -825,6 +908,7 @@ def extract_field_custom_attr_strings(md: bytes) -> dict[tuple[str, str], tuple[
     fields = struct.unpack_from("<64i", md, 0)
     str_off = fields[6]
     fld_off = fields[24]
+    nt_off, nt_sz = fields[32], fields[33]
     td_off, td_sz = fields[40], fields[41]
     ad_off = fields[50]
     adr_off, adr_sz = fields[52], fields[53]
@@ -835,23 +919,31 @@ def extract_field_custom_attr_strings(md: bytes) -> dict[tuple[str, str], tuple[
 
     total_types = td_sz // 88
     td_info = {}
+    parent_of = {}
     for ti in range(total_types):
         base = td_off + ti * 88
         n_idx, ns_idx = struct.unpack_from("<2i", md, base)
-        decl_t = struct.unpack_from("<i", md, base + 12)[0]
         f_start = struct.unpack_from("<i", md, base + 32)[0]
+        nt_start = struct.unpack_from("<i", md, base + 48)[0]
         f_cnt = struct.unpack_from("<H", md, base + 68)[0]
-        td_info[ti] = (get_cstr(ns_idx), get_cstr(n_idx), decl_t, f_start, f_cnt)
+        nt_cnt = struct.unpack_from("<H", md, base + 72)[0]
+        td_info[ti] = (get_cstr(ns_idx), get_cstr(n_idx), f_start, f_cnt)
+        if nt_start >= 0 and nt_cnt > 0:
+            for j in range(nt_cnt):
+                child_ti = struct.unpack_from("<i", md, nt_off + (nt_start + j) * 4)[0]
+                if 0 <= child_ti < total_types:
+                    parent_of[child_ti] = ti
 
     def full_type_name(ti: int) -> str:
         parts, cur, seen = [], ti, set()
         while cur in td_info and cur not in seen:
             seen.add(cur)
-            ns, nm, decl, _, _ = td_info[cur]
+            ns, nm, _, _ = td_info[cur]
             parts.append(nm)
-            if decl < 0:
+            par = parent_of.get(cur, -1)
+            if par < 0:
                 return (ns + "." if ns else "") + "+".join(reversed(parts))
-            cur = decl
+            cur = par
         return "+".join(reversed(parts))
 
     tok_to_blob = {}
@@ -864,7 +956,7 @@ def extract_field_custom_attr_strings(md: bytes) -> dict[tuple[str, str], tuple[
 
     out = {}
     for ti in range(total_types):
-        _, _, _, f_start, f_cnt = td_info[ti]
+        _, _, f_start, f_cnt = td_info[ti]
         if f_start < 0 or f_cnt <= 0:
             continue
         tname = None
@@ -1026,14 +1118,53 @@ def main():
                 chk_lit_set = set(chk_lits)
                 assert not any("</color=" in s for s in chk_lits), f"{lang} metadata contains malformed </color= tag!"
                 if lang == "zh-TW":
-                    for req_s in ("Pickup", "主戰(除pick up外)", "支援(除pick up外)", "每日獎勵", "公會Lv{0}後開放"):
+                    for req_s in (
+                        "Pickup",
+                        "主戰(除pick up外)",
+                        "支援(除pick up外)",
+                        "每日獎勵",
+                        "公會Lv{0}後開放",
+                        "找不到條件一致的玩家",
+                        "已拒絕所有的好友申請",
+                        "已拒絕好友申請",
+                        "好友欄位已滿",
+                        "對方的好友欄位已滿",
+                        "收到了好友贈送的友情硬幣",
+                        "已贈送友情硬幣",
+                        "已對全員贈送友情硬幣",
+                    ):
                         assert req_s in chk_lit_set, f"zh-TW metadata missing expected literal: {req_s!r}"
-                    for forbid_s in ("メイン（ピックアップ以外）", "サポート（ピックアップ以外）", "デイリー報酬"):
+                    for forbid_s in (
+                        "メイン（ピックアップ以外）",
+                        "サポート（ピックアップ以外）",
+                        "デイリー報酬",
+                        "一致するプレイヤーは見つかりませんでした",
+                        "すべてのフレンド申請を拒否しました",
+                        "フレンド申請を拒否しました",
+                        "フレンド枠がいっぱいです",
+                        "相手のフレンド枠がいっぱいです",
+                        "フレンドからフレンドコインが届きました",
+                        "フレンドコインを送信しました",
+                        "一括でフレンドコインを送信しました",
+                    ):
                         assert forbid_s not in chk_lit_set, f"zh-TW metadata still contains Japanese literal: {forbid_s!r}"
                     assert mp.get("サポート") == "後援", f"Expected global 'サポート' -> '後援', got {mp.get('サポート')!r}"
                 elif lang == "en":
                     assert "Ch. " in chk_lit_set and "第" not in chk_lit_set, "EN MainQuest chapter literal check failed!"
-                    for req_s in ("Pickup", "Main (except pickups)", "Support (except pickups)", "Daily Reward"):
+                    for req_s in (
+                        "Pickup",
+                        "Main (except pickups)",
+                        "Support (except pickups)",
+                        "Daily Reward",
+                        "No matching player found.",
+                        "All friend requests rejected.",
+                        "Friend request rejected.",
+                        "Your friend list is full.",
+                        "The other user's friend list is full.",
+                        "You received Friend Coin(s)!",
+                        "Friend Coin sent.",
+                        "Multiple Friend Coins sent.",
+                    ):
                         assert req_s in chk_lit_set, f"EN metadata missing expected literal: {req_s!r}"
                 dst_file.write_bytes(patched)
             summary[plat][lang] = {"size": dst_file.stat().st_size, "replaced": rep, "attrs_replaced": attr_rep}

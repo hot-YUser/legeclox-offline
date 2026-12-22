@@ -1171,3 +1171,289 @@ func TestUnlimitedSelectPickResetAndTopFreeGachas(t *testing.T) {
 		t.Fatalf("unexpected stone balances after free gachas: paid=%d free=%d", paidAfter, freeAfter)
 	}
 }
+
+func TestGachaNoProtagonistGuaranteesAndJPButtonUnit(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	// 1. ZERO Ch000100101 (Protagonist) or Ch000200102 (Starter Jeanne) in ANY gacha pool or rate table!
+	gs.mu.RLock()
+	glob := gs.Catalog["global_pools"].(map[string]any)
+	for _, bk := range []string{"ssr", "sr", "r"} {
+		for _, cid := range strSliceFromAny(glob[bk]) {
+			if cid == "Ch000100101" || cid == "Ch000200102" {
+				t.Fatalf("non-gacha starter %s leaked into global_pools.%s", cid, bk)
+			}
+		}
+	}
+	if len(strSliceFromAny(glob["ssr"])) != 340 {
+		t.Fatalf("expected 340 gacha-eligible SSRs in global_pools.ssr, got %d", len(strSliceFromAny(glob["ssr"])))
+	}
+	allPools := gs.Catalog["gacha_pools"].(map[string]any)
+	for ggid, raw := range allPools {
+		pm := raw.(map[string]any)
+		for _, bk := range []string{"pickups", "ssr", "sr", "r"} {
+			for _, cid := range strSliceFromAny(pm[bk]) {
+				if cid == "Ch000100101" || cid == "Ch000200102" {
+					t.Fatalf("non-gacha starter %s leaked into gacha_pools[%s].%s", cid, ggid, bk)
+				}
+			}
+		}
+	}
+	charRarity := func(cid string) int {
+		if mm, ok := gs.Catalog["main_chars"].(map[string]any); ok {
+			if cm, ok := mm[cid].(map[string]any); ok {
+				return toInt(cm["rarity"], 0)
+			}
+		}
+		if sm, ok := gs.Catalog["support_chars"].(map[string]any); ok {
+			if cm, ok := sm[cid].(map[string]any); ok {
+				return toInt(cm["rarity"], 0)
+			}
+		}
+		return 0
+	}
+	isSupp := func(cid string) bool {
+		return gs.isSupportCharLocked(cid)
+	}
+	gs.mu.RUnlock()
+
+	// Check live providing_ratio endpoint for Sp90050, Sp90003, Sp90070, Special_Chara1
+	for _, ft := range []string{"First_Sp90050_01", "Unowned_SSR_01", "Fafnir_guaranteed_Global_01", "First_Special_Chara1_01"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/master/load_gacha_providing_ratio_master_data?firstTableId="+ft, nil))
+		if rec.Code != 200 {
+			t.Fatalf("providing_ratio %s HTTP %d", ft, rec.Code)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal %s: %v", ft, err)
+		}
+		items := resp["result"].(map[string]any)["master_gacha"].(map[string]any)["providing_ratio_item"].([]any)
+		if len(items) == 0 {
+			t.Fatalf("providing_ratio %s returned 0 items", ft)
+		}
+		for _, it := range items {
+			cid := it.(map[string]any)["item_format"].(map[string]any)["master_id"].(string)
+			if cid == "Ch000100101" || cid == "Ch000200102" {
+				t.Fatalf("providing_ratio %s leaked non-gacha starter %s", ft, cid)
+			}
+		}
+	}
+
+	// 2. Verify Japanese master_load_ja uses official counter "回" (ZERO "次") across ALL 512 buttons
+	gs.mu.Lock()
+	gs.Cfg.Language = "ja"
+	gs.mu.Unlock()
+	mlJA := doJSONReq(t, h, "POST", "/v1/master/load_master_data", map[string]any{})
+	btnsJA := mlJA["result"].(map[string]any)["master_gacha"].(map[string]any)["gacha_button_setting"].([]any)
+	if len(btnsJA) < 500 {
+		t.Fatalf("expected >=500 JA gacha buttons, got %d", len(btnsJA))
+	}
+	for _, b := range btnsJA {
+		bm := b.(map[string]any)
+		if bt := strField(bm, "button_text"); bt != "回" {
+			t.Fatalf("JA button %s button_text=%q, want '回'", bm["button_id"], bt)
+		}
+	}
+	gs.mu.Lock()
+	gs.Cfg.Language = "zh-TW"
+	gs.mu.Unlock()
+
+	// Switch to full_max first (unlimited stones/tickets) to test all guarantee categories cleanly
+	rollBanner := func(ggid, gid, bid string) []map[string]any {
+		t.Helper()
+		resp := doJSONReq(t, h, "POST", "/v1/gacha/roll", map[string]any{
+			"gachaGroupId": ggid,
+			"gachaId":      gid,
+			"buttonId":     bid,
+		})
+		if resp["error"] != nil {
+			t.Fatalf("roll %s/%s failed: %v", ggid, bid, resp["error"])
+		}
+		raw := resp["result"].(map[string]any)["GachaEmisions"].(map[string]any)["GachaEmissions"].([]any)
+		out := make([]map[string]any, 0, len(raw))
+		for _, it := range raw {
+			m := it.(map[string]any)
+			cid := strField(m, "ItemId")
+			if cid == "Ch000100101" || cid == "Ch000200102" {
+				t.Fatalf("roll %s emitted non-gacha starter %s", ggid, cid)
+			}
+			out = append(out, m)
+		}
+		return out
+	}
+
+	// Look up a valid button_id & gacha_id for any gacha_group_id from master_load_zh_tw
+	mlTW := doJSONReq(t, h, "POST", "/v1/master/load_master_data", map[string]any{})["result"].(map[string]any)["master_gacha"].(map[string]any)
+	gidByGG := map[string]string{}
+	for _, it := range mlTW["gacha_group_setting"].([]any) {
+		m := it.(map[string]any)
+		if _, ok := gidByGG[strField(m, "gacha_group_id")]; !ok {
+			gidByGG[strField(m, "gacha_group_id")] = strField(m, "gacha_id")
+		}
+	}
+	bidByGID := map[string]string{}
+	for _, it := range mlTW["gacha_detail_info"].([]any) {
+		m := it.(map[string]any)
+		if _, ok := bidByGID[strField(m, "gacha_id")]; !ok {
+			bidByGID[strField(m, "gacha_id")] = strField(m, "button_setting")
+		}
+	}
+	rollGroup := func(ggid string) []map[string]any {
+		t.Helper()
+		gid := gidByGG[ggid]
+		bid := bidByGID[gid]
+		if gid == "" || bid == "" {
+			t.Fatalf("missing gacha_id/button_setting for %s (gid=%q bid=%q)", ggid, gid, bid)
+		}
+		return rollBanner(ggid, gid, bid)
+	}
+
+	// Verify Sp90050 all-owned fallback in full_max mode first (3x 10-roll -> still 100% SSR on 10th slot)
+	for k := 0; k < 3; k++ {
+		ems := rollGroup("Sp90050")
+		if len(ems) != 10 {
+			t.Fatalf("Sp90050 full_max expected 10 emissions, got %d", len(ems))
+		}
+		lastCID := strField(ems[9], "ItemId")
+		if charRarity(lastCID) != 4 {
+			t.Fatalf("Sp90050 full_max iter %d 10th slot emitted non-SSR %s (rarity=%d)", k, lastCID, charRarity(lastCID))
+		}
+	}
+
+	// Switch to a fresh slot (200 KB save vs 7.5 MB full_max) for fast, high-repetition testing of all 6 guarantee categories.
+	doJSONReq(t, h, "POST", "/console/api/slots/create", map[string]any{
+		"name":   "GachaGuaranteeTest",
+		"mode":   "fresh",
+		"switch": true,
+	})
+	// Grant ample Free Stones and all required gacha ticket items so fresh-mode pricing passes cleanly
+	gs.mu.Lock()
+	gs.setItemAmountLocked("Item_Stone_Free", 9999999)
+	gs.resultMapLocked()["freeStoneBalance"] = 9999999
+	for _, b := range mlTW["gacha_button_setting"].([]any) {
+		if pr, ok := b.(map[string]any)["price"].(map[string]any); ok {
+			if mid := strField(pr, "master_id"); mid != "" && mid != "Item_Stone_Free" && mid != "Item_Stone_Paid" {
+				gs.setItemAmountLocked(mid, 9999)
+			}
+		}
+	}
+	gs.mu.Unlock()
+
+	// Cat 4: Unowned-first guaranteed SSR in FRESH mode (Sp90050 & Sp90003) — run BEFORE acquiring many SSRs
+	for _, ggid := range []string{"Sp90050", "Sp90003"} {
+		for k := 0; k < 5; k++ {
+			ems := rollGroup(ggid)
+			last := ems[9]
+			lastCID := strField(last, "ItemId")
+			isNew, _ := last["IsNew"].(bool)
+			if charRarity(lastCID) != 4 || !isNew {
+				t.Fatalf("%s fresh iter %d 10th slot expected UNOWNED SSR, got cid=%s rarity=%d isNew=%v", ggid, k, lastCID, charRarity(lastCID), isNew)
+			}
+		}
+	}
+
+	// Cat 1: All-SSR 1-pull banners
+	for _, tc := range []struct {
+		ggid string
+		role string
+	}{
+		{"Other_Ticket_Gacha_SSR_01", ""},
+		{"Other_Ticket_Gacha_SSR_02", "main"},
+		{"Other_Ticket_Gacha_SSR_03", "support"},
+		{"Sp90036", ""},
+		{"Sp90070", "support"},
+		{"Sp90037_Step3", ""},
+		{"Sp90049_Step3", ""},
+		{"ticket_SSR_10", ""},
+	} {
+		for k := 0; k < 10; k++ {
+			ems := rollGroup(tc.ggid)
+			if len(ems) != 1 {
+				t.Fatalf("%s expected 1 emission, got %d", tc.ggid, len(ems))
+			}
+			cid := strField(ems[0], "ItemId")
+			if charRarity(cid) != 4 {
+				t.Fatalf("%s iter %d emitted non-SSR %s (rarity=%d)", tc.ggid, k, cid, charRarity(cid))
+			}
+			if tc.role == "main" && isSupp(cid) {
+				t.Fatalf("%s iter %d expected Main SSR, got Support %s", tc.ggid, k, cid)
+			}
+			if tc.role == "support" && !isSupp(cid) {
+				t.Fatalf("%s iter %d expected Support SSR, got Main %s", tc.ggid, k, cid)
+			}
+			if tc.ggid == "Sp90070" && cid != "Ch016100207" && cid != "Ch016101206" {
+				t.Fatalf("Sp90070 iter %d expected Fafnir, got %s", k, cid)
+			}
+		}
+	}
+
+	// Cat 2 & Cat 3: 10th-slot guaranteed SSR (any / Main-only / Support-only)
+	for _, tc := range []struct {
+		ggid string
+		role string
+	}{
+		{"Special_Chara1", ""},
+		{"Sp99999", ""},
+		{"Sp90005", ""},
+		{"Sp90009", ""},
+		{"Sp00004", "main"},
+		{"Sp90051", "main"},
+		{"Other_Ticket_Gacha_SSR10_01", "main"},
+		{"Sp00005", "support"},
+		{"Sp90060", "support"},
+		{"Other_Ticket_Gacha_SSR10_02", "support"},
+	} {
+		for k := 0; k < 5; k++ {
+			ems := rollGroup(tc.ggid)
+			if len(ems) != 10 {
+				t.Fatalf("%s expected 10 emissions, got %d", tc.ggid, len(ems))
+			}
+			lastCID := strField(ems[9], "ItemId")
+			if charRarity(lastCID) != 4 {
+				t.Fatalf("%s iter %d 10th slot emitted non-SSR %s (rarity=%d)", tc.ggid, k, lastCID, charRarity(lastCID))
+			}
+			if tc.role == "main" && isSupp(lastCID) {
+				t.Fatalf("%s iter %d 10th slot expected Main SSR, got Support %s", tc.ggid, k, lastCID)
+			}
+			if tc.role == "support" && !isSupp(lastCID) {
+				t.Fatalf("%s iter %d 10th slot expected Support SSR, got Main %s", tc.ggid, k, lastCID)
+			}
+		}
+	}
+
+	// Cat 5: Step-Up Step5 guaranteed Pickup SSR
+	for _, ggid := range []string{"Sp90027_Step5", "Sp90071_step5"} {
+		gs.mu.RLock()
+		puList := strSliceFromAny(allPools[ggid].(map[string]any)["pickups"])
+		gs.mu.RUnlock()
+		puSet := map[string]bool{}
+		for _, c := range puList {
+			puSet[c] = true
+		}
+		if len(puSet) == 0 {
+			t.Fatalf("%s has empty pickups", ggid)
+		}
+		for k := 0; k < 10; k++ {
+			ems := rollGroup(ggid)
+			lastCID := strField(ems[9], "ItemId")
+			if !puSet[lastCID] {
+				t.Fatalf("%s iter %d 10th slot emitted %s, want one of pickups %v", ggid, k, lastCID, puList)
+			}
+		}
+	}
+
+	// Cat 6: 100th-pull pity SSR (Sp00016 & Sp00019)
+	for _, ggid := range []string{"Sp00016", "Sp00019"} {
+		for r := 1; r <= 10; r++ {
+			ems := rollGroup(ggid)
+			if r == 10 {
+				lastCID := strField(ems[9], "ItemId")
+				if charRarity(lastCID) != 4 {
+					t.Fatalf("%s 100th pull emitted non-SSR %s (rarity=%d)", ggid, lastCID, charRarity(lastCID))
+				}
+			}
+		}
+	}
+}

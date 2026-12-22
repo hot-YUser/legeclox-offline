@@ -175,6 +175,11 @@ def main():
                 item["Hash"] = ov["Hash"]
                 if "Cksum" in ov and ov["Cksum"]:
                     item["Cksum"] = ov["Cksum"]
+                ov_afh = ov.get("AssetFileHash", "")
+                if ov_afh and ov_afh != item.get("AssetFileHash"):
+                    item["AssetFileHash"] = ov_afh
+                elif ov["Hash"] != item.get("AssetFileHash"):
+                    item["AssetFileHash"] = ov["Hash"]
                 swapped += 1
         appended = 0
         for nm in sorted(append_excl_dict.keys()):

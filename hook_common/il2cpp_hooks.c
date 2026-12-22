@@ -522,6 +522,27 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
             if (plat_file_exists(out)) return 1;
         }
     }
+
+    // 4. Fallback for TW/EN-exclusive gacha banners when running in ja (or en missing a TW-only banner).
+    //    Mirrors offline_core/assets.go Step 4 so AssetBundle.LoadFromFileAsync never opens a missing
+    //    banner path and deadlocks ResourceCache.Update() on the gacha screen.
+    if (strncmp(r, "ui/gacha/banner/", 16) == 0) {
+        if (g_hcfg.assets_root[0] != '\0') {
+            snprintf(out, out_sz, "%s/%s/tw_overlay/%s", g_hcfg.assets_root, g_hcfg.platform, r);
+            if (plat_file_exists(out)) return 1;
+        }
+        if (g_hcfg.data_dir[0] != '\0') {
+            snprintf(out, out_sz, "%s/generated/%s_overlay/tw_overlay/%s",
+                     g_hcfg.data_dir, is_winr ? "winr" : "dgs", r);
+            if (plat_file_exists(out)) return 1;
+        }
+        if (!is_winr && g_hcfg.archive_dir[0] != '\0') {
+            snprintf(out, out_sz, "%s/tw_overlay/%s", g_hcfg.archive_dir, r);
+            if (plat_file_exists(out)) return 1;
+            snprintf(out, out_sz, "%s/android_tw_union/data/%s", g_hcfg.archive_dir, r);
+            if (plat_file_exists(out)) return 1;
+        }
+    }
     return 0;
 }
 
@@ -538,9 +559,15 @@ static void ensure_local_res_dir(void) {
     }
 }
 
+static int g_missing_res_warn_cnt = 0;
+
 static void* resolve_overlay_path(const char* r, void* fallback_str) {
     char cand[1536];
     if (resolve_overlay_buf(r, cand, sizeof(cand))) return p_string_new(cand);
+    if (r && strchr(r, '/') != NULL && g_missing_res_warn_cnt < 20) {
+        g_missing_res_warn_cnt++;
+        plat_log("[v6hook] WARN unresolved resource path (lang=%s plat=%s): %s", g_hcfg.lang, g_hcfg.platform, r);
+    }
     if (fallback_str) return fallback_str;
     ensure_local_res_dir();
     while (*r == '/') r++;
