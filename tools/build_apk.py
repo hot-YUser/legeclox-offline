@@ -302,6 +302,7 @@ def inject_assets_and_libs(base_dir: Path):
         "fresh_start_user_data.json",
         "game_catalog.json",
         "era_catalog.json",
+        "gacha_index.json",
         "announcements_ja.json",
         "announcements_zh_tw.json",
         "announcements_en.json",

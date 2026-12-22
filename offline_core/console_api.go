@@ -19,6 +19,10 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		gs.handleSlotsConsoleAPI(w, r)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/console/api/gacha/") {
+		gs.handleConsoleGachaAPI(w, r)
+		return
+	}
 
 	switch r.URL.Path {
 	case "/console/api/status":

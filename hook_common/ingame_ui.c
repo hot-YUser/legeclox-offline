@@ -86,6 +86,7 @@ static void* g_mi_tmp_set_fmin = NULL;
 static void* g_mi_tmp_set_fmax = NULL;
 static void* g_mi_tmp_set_ovf = NULL;
 static void* g_mi_btn_set_text_all = NULL;
+static void* g_mi_btn_change_normal = NULL;
 static void* g_mi_btn_play_se = NULL;
 static void* g_mi_btn_get_short = NULL;
 static int g_gx_panel_open = 0;
@@ -298,6 +299,9 @@ static void* clone_button(void* template_btn, void* parent_tr, float x, float y,
     if (p_comp_get_go && p_go_set_active) {
         void* go = p_comp_get_go(btn, NULL);
         if (go) p_go_set_active(go, 1, NULL);
+    }
+    if (g_mi_btn_change_normal) {
+        invoke_0(g_mi_btn_change_normal, btn);
     }
     set_btn_label(btn, label);
     return btn;
@@ -784,17 +788,32 @@ enum {
     ACT_EV_PICK_ROW     = 13,
     ACT_EV_PREV_PAGE    = 14,
     ACT_EV_NEXT_PAGE    = 15,
-    ACT_EV_CLOSE_PANEL  = 16
+    ACT_EV_CLOSE_PANEL  = 16,
+    ACT_GCH_TOGGLE_PANEL      = 21,
+    ACT_GCH_CLOSE_PANEL       = 22,
+    ACT_GCH_SEARCH            = 23,
+    ACT_GCH_CLEAR_Q           = 24,
+    ACT_GCH_CYCLE_SORT        = 25,
+    ACT_GCH_RESET             = 26,
+    ACT_GCH_SET_CAT           = 27,
+    ACT_GCH_SET_VER_QUICK     = 28,
+    ACT_GCH_TOGGLE_VER_PICKER = 29,
+    ACT_GCH_PICK_VER          = 30,
+    ACT_GCH_PICK_ROW          = 31,
+    ACT_GCH_TOGGLE_PIN        = 32,
+    ACT_GCH_PREV_PAGE         = 33,
+    ACT_GCH_NEXT_PAGE         = 34,
+    ACT_GCH_APPLY_LEFT        = 35
 };
 
 typedef struct {
     void* btn;
-    int   owner_tag; // 1=GuildEx, 2=EventTop
+    int   owner_tag; // 1=GuildEx, 2=EventTop, 3=GachaPage
     int   action;
     int   arg;
 } InjectedBtn;
 
-#define MAX_INJECTED_BTNS 64
+#define MAX_INJECTED_BTNS 160
 static InjectedBtn g_btn_reg[MAX_INJECTED_BTNS];
 static int g_btn_reg_cnt = 0;
 
@@ -2482,6 +2501,1175 @@ static void* hook_EventDataStore_GetOpenEventId(void* self, uint8_t is_banner, v
     return p_string_new(g_active_event_id[0] ? g_active_event_id : "Eve_Story_115");
 }
 
+// ---- 8b. In-Game Gacha Finder, Exact-Version Filter, Jump & Pin (976 Pools / 133 Versions) ----
+
+typedef struct {
+    char id[48];
+    char ver[16];
+    char cat[16];
+    int  pinned;
+    char name[160];
+    char chars[96];
+} GchResultItem;
+
+typedef struct {
+    char v[16];
+    int  c;
+} GchVerEntry;
+
+typedef struct {
+    char    id[48];
+    int32_t orig_order;
+} GchOrigOrder;
+
+#define MAX_GCH_ACTIVE 1024
+#define MAX_GCH_VERS   200
+#define GCH_ID_STRIDE  48
+
+static int g_gch_loaded = 0;
+static int g_gch_total_all = 976;
+static int g_gch_total = 0;
+static int g_gch_page = 1;
+static int g_gch_pages = 1;
+static int g_gch_ver_page = 0;
+static int g_gch_ver_picker_mode = 0;
+static int g_gch_is_filtered = 0;
+static int g_gch_pinned_cnt = 0;
+static int g_gch_panel_open = 0;
+static int g_gch_order_dirty = 0;
+static int g_in_gch_uc = 0;
+
+static char g_gch_cat[16] = "";
+static char g_gch_ver[16] = "";
+static char g_gch_sort[16] = "default";
+static char g_gch_q[128] = "";
+
+static char g_gch_saved_cat[16] = "";
+static char g_gch_saved_ver[16] = "";
+static char g_gch_saved_sort[16] = "default";
+static char g_gch_saved_q[128] = "";
+static char g_gch_jump_target[48] = "";
+
+static GchResultItem g_gch_items[10];
+static int g_gch_items_cnt = 0;
+
+static GchVerEntry g_gch_vers[MAX_GCH_VERS];
+static int g_gch_vers_cnt = 0;
+
+static char g_gch_active_ids[MAX_GCH_ACTIVE][GCH_ID_STRIDE];
+static int  g_gch_active_cnt = 0;
+static char g_gch_active_sorted[MAX_GCH_ACTIVE][GCH_ID_STRIDE];
+static int  g_gch_active_sorted_cnt = 0;
+
+static GchOrigOrder g_gch_orig_orders[MAX_GCH_ACTIVE];
+static int g_gch_orig_orders_cnt = 0;
+
+// GachaPageBehaviour UI handles
+static void* g_cur_gacha_beh = NULL;
+static void* g_gch_tpl = NULL;
+static void* g_gch_root_tr = NULL;
+static void* g_gch_panel_go = NULL;
+static void* g_gch_panel_rt = NULL;
+static int   g_gch_modal_built = 0;
+static void* g_gch_btn_toggle = NULL;
+static void* g_gch_search_go = NULL;
+static void* g_gch_search_input = NULL;
+static void* g_gch_btn_search = NULL;
+static void* g_gch_btn_clear = NULL;
+static void* g_gch_btn_sort = NULL;
+static void* g_gch_btn_reset = NULL;
+static void* g_gch_btn_close = NULL;
+static void* g_gch_btn_cats[8] = { NULL };
+static void* g_gch_btn_vquick[5] = { NULL };
+static void* g_gch_btn_vpick_toggle = NULL;
+static void* g_gch_btn_rows[10] = { NULL };
+static void* g_gch_btn_pins[10] = { NULL };
+static void* g_gch_btn_vcells[20] = { NULL };
+static void* g_gch_btn_prev = NULL;
+static void* g_gch_btn_page_info = NULL;
+static void* g_gch_btn_next = NULL;
+static void* g_gch_btn_apply = NULL;
+
+// IL2CPP reflection handles for Gacha hooks
+static void*  g_cls_gch_onloaded = NULL;
+static void*  g_cls_gch_close = NULL;
+static size_t g_off_gch_close_this = 0;
+
+static size_t g_off_gpb_listview = 0;
+static size_t g_off_gpb_detail_view = 0;
+static size_t g_off_gpb_banner_models = 0;
+static size_t g_off_gpb_gid = 0;
+static size_t g_off_gpb_tab_name = 0;
+static size_t g_off_gpb_cur_idx = 0;
+static size_t g_off_pcb_backkey_obs = 0;
+static size_t g_off_bko_on_backkey = 0;
+static size_t g_off_gdv_detail_btn = 0;
+static size_t g_off_gdv_pickup_btn = 0;
+static size_t g_off_gdv_hist_btn = 0;
+static size_t g_off_glv_scroller = 0;
+static size_t g_off_glvim_gid = 0;
+
+static void*  g_mi_gch_setup = NULL;
+static void*  g_mi_gch_setup_group = NULL;
+static void*  g_mi_gch_update_cat = NULL;
+static void*  g_mi_gch_save_new = NULL;
+static void*  g_mi_gch_update_hdr = NULL;
+static void*  g_mi_glv_update_sel = NULL;
+static void*  g_mi_scroller_jumpto = NULL;
+static void*  g_mi_ueb_remove_all = NULL;
+static void*  g_mi_res_load2 = NULL;
+static void*  g_mi_tr_find = NULL;
+static void*  g_cls_tmp_input = NULL;
+static void*  g_mi_tmp_inp_get_text = NULL;
+static void*  g_mi_tmp_inp_set_text = NULL;
+static size_t g_off_tmp_inp_text = 0;
+static size_t g_off_tmp_inp_on_end = 0;
+static size_t g_off_tmp_inp_on_sub = 0;
+static size_t g_off_tmp_inp_on_chg = 0;
+static size_t g_off_tmp_inp_ph = 0;
+static size_t g_off_tmp_inp_limit = 0;
+
+// GachaUseCase.IsReleasedGachaGroup exact subcall handles
+typedef void*   (*fn_gds_get_info)(void* ds, void* gid, void* method);
+typedef int32_t (*fn_iuc_get_cnt_fmt)(void* item_fmt, void* method);
+typedef uint8_t (*fn_guc_chk_free)(void* ginfo, void* method);
+typedef uint8_t (*fn_tuc_within_per)(int32_t period_day, void* method);
+typedef void*   (*fn_guc_get_appear)(void* gid, int32_t step, void* method);
+typedef uint8_t (*fn_tuc_is_playing)(void* method);
+
+static fn_dsu_getter      p_dsu_get_gacha_ds = NULL;
+static fn_gds_get_info    p_gds_get_info = NULL;
+static fn_iuc_get_cnt_fmt p_iuc_get_cnt_fmt = NULL;
+static fn_guc_chk_free    p_guc_chk_free = NULL;
+static fn_tuc_within_per  p_tuc_within_per = NULL;
+static fn_guc_get_appear  p_guc_get_appear = NULL;
+static fn_tuc_is_playing  p_gch_tut_is_playing = NULL;
+static void*  g_mi_time_get_now = NULL;
+
+static size_t g_off_ggib_order = 0;
+static size_t g_off_ggib_tab_name = 0;
+static size_t g_off_ggib_rel_cond = 0;
+static size_t g_off_ggib_start_dt = 0;
+static size_t g_off_ggib_end_dt = 0;
+static size_t g_off_ggib_period = 0;
+static size_t g_off_ggib_is_free = 0;
+static size_t g_off_grc_type = 0;
+static size_t g_off_grc_item = 0;
+static size_t g_off_ifmt_value = 0;
+
+static void url_encode_utf8(const char* src, char* out, size_t cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    if (!out || cap == 0) return;
+    size_t j = 0;
+    if (!src) { out[0] = '\0'; return; }
+    for (const unsigned char* p = (const unsigned char*)src; *p && j + 4 < cap; p++) {
+        unsigned char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out[j++] = (char)c;
+        } else if (c == ' ') {
+            out[j++] = '+';
+        } else {
+            out[j++] = '%';
+            out[j++] = hex[(c >> 4) & 0xF];
+            out[j++] = hex[c & 0xF];
+        }
+    }
+    out[j] = '\0';
+}
+
+static void json_escape_str(const char* src, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t j = 0;
+    if (!src) { out[0] = '\0'; return; }
+    for (const unsigned char* p = (const unsigned char*)src; *p && j + 3 < cap; p++) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') {
+            out[j++] = '\\';
+            out[j++] = (char)c;
+        } else if (c < 0x20) {
+            out[j++] = ' ';
+        } else {
+            out[j++] = (char)c;
+        }
+    }
+    out[j] = '\0';
+}
+
+static void gacha_rebuild_active_sorted(void) {
+    g_gch_active_sorted_cnt = g_gch_active_cnt;
+    if (g_gch_active_sorted_cnt > 0) {
+        memcpy(g_gch_active_sorted, g_gch_active_ids, (size_t)g_gch_active_sorted_cnt * GCH_ID_STRIDE);
+        if (g_gch_active_sorted_cnt > 1) {
+            qsort(g_gch_active_sorted, (size_t)g_gch_active_sorted_cnt, GCH_ID_STRIDE, cmp_str_char);
+        }
+    }
+}
+
+static int gacha_find_or_record_orig_order(const char* gid, int32_t cur_order) {
+    for (int i = 0; i < g_gch_orig_orders_cnt; i++) {
+        if (strcmp(g_gch_orig_orders[i].id, gid) == 0) return i;
+    }
+    if (g_gch_orig_orders_cnt >= MAX_GCH_ACTIVE) return -1;
+    int idx = g_gch_orig_orders_cnt++;
+    snprintf(g_gch_orig_orders[idx].id, sizeof(g_gch_orig_orders[idx].id), "%.47s", gid);
+    g_gch_orig_orders[idx].orig_order = cur_order;
+    return idx;
+}
+
+static void gacha_apply_order_to_datastore(void) {
+    if (!p_dsu_get_gacha_ds || !p_gds_get_info || !g_off_ggib_order || !p_string_new) return;
+    void* ds = p_dsu_get_gacha_ds(NULL);
+    if (!ds) return;
+
+    int custom_order = g_gch_is_filtered || (g_gch_pinned_cnt > 0) ||
+                       (g_gch_saved_sort[0] != '\0' && strcmp(g_gch_saved_sort, "default") != 0);
+    if (!custom_order) {
+        // Restore every previously touched GachaGroupInfoBase.Order back to official default
+        for (int i = 0; i < g_gch_orig_orders_cnt; i++) {
+            void* info = p_gds_get_info(ds, p_string_new(g_gch_orig_orders[i].id), NULL);
+            if (info) {
+                *(int32_t*)((uint8_t*)info + g_off_ggib_order) = g_gch_orig_orders[i].orig_order;
+            }
+        }
+        return;
+    }
+
+    for (int i = 0; i < g_gch_active_cnt; i++) {
+        void* info = p_gds_get_info(ds, p_string_new(g_gch_active_ids[i]), NULL);
+        if (!info) continue;
+        int32_t* pord = (int32_t*)((uint8_t*)info + g_off_ggib_order);
+        gacha_find_or_record_orig_order(g_gch_active_ids[i], *pord);
+        *pord = 1000000 - i;
+    }
+}
+
+static void parse_gacha_state_json(const char* buf, int update_ui_filters, int parse_active, int parse_versions) {
+    if (!buf) return;
+    while (*buf == ' ' || *buf == '\t' || *buf == '\r' || *buf == '\n') buf++;
+    if (buf[0] != '{') return;
+
+    g_gch_total_all  = json_get_int(buf, "total_all", g_gch_total_all);
+    g_gch_total      = json_get_int(buf, "total", g_gch_total);
+    g_gch_page       = json_get_int(buf, "page", g_gch_page);
+    g_gch_pages      = json_get_int(buf, "pages", g_gch_pages);
+    if (g_gch_page < 1) g_gch_page = 1;
+    if (g_gch_pages < 1) g_gch_pages = 1;
+    g_gch_is_filtered = json_get_bool(buf, "is_filtered", g_gch_is_filtered);
+    g_gch_pinned_cnt  = json_get_int(buf, "pinned_count", g_gch_pinned_cnt);
+
+    json_get_str(buf, "saved_cat",  g_gch_saved_cat,  sizeof(g_gch_saved_cat));
+    json_get_str(buf, "saved_ver",  g_gch_saved_ver,  sizeof(g_gch_saved_ver));
+    json_get_str(buf, "saved_sort", g_gch_saved_sort, sizeof(g_gch_saved_sort));
+    json_get_str(buf, "saved_q",    g_gch_saved_q,    sizeof(g_gch_saved_q));
+    if (g_gch_saved_sort[0] == '\0') snprintf(g_gch_saved_sort, sizeof(g_gch_saved_sort), "default");
+
+    if (update_ui_filters) {
+        snprintf(g_gch_cat,  sizeof(g_gch_cat),  "%s", g_gch_saved_cat);
+        snprintf(g_gch_ver,  sizeof(g_gch_ver),  "%s", g_gch_saved_ver);
+        snprintf(g_gch_sort, sizeof(g_gch_sort), "%s", g_gch_saved_sort);
+        snprintf(g_gch_q,    sizeof(g_gch_q),    "%s", g_gch_saved_q);
+    }
+
+    char jt[48] = "";
+    if (json_get_str(buf, "jump_target", jt, sizeof(jt)) && jt[0] != '\0') {
+        snprintf(g_gch_jump_target, sizeof(g_gch_jump_target), "%s", jt);
+    }
+
+    // Parse current page items (up to 10)
+    const char* pi = json_find_key(buf, "items");
+    if (pi && *pi == '[') {
+        g_gch_items_cnt = 0;
+        pi++;
+        while (*pi && *pi != ']' && g_gch_items_cnt < 10) {
+            const char* ob = strchr(pi, '{');
+            if (!ob) break;
+            const char* cb = strchr(ob, '}');
+            if (!cb) break;
+            size_t len = (size_t)(cb - ob + 1);
+            char item[768];
+            if (len >= sizeof(item)) len = sizeof(item) - 1;
+            memcpy(item, ob, len);
+            item[len] = '\0';
+            GchResultItem* it = &g_gch_items[g_gch_items_cnt];
+            memset(it, 0, sizeof(*it));
+            json_get_str(item, "id",    it->id,    sizeof(it->id));
+            json_get_str(item, "ver",   it->ver,   sizeof(it->ver));
+            json_get_str(item, "cat",   it->cat,   sizeof(it->cat));
+            it->pinned = json_get_bool(item, "pinned", 0);
+            json_get_str(item, "name",  it->name,  sizeof(it->name));
+            json_get_str(item, "chars", it->chars, sizeof(it->chars));
+            if (it->id[0] != '\0') g_gch_items_cnt++;
+            pi = cb + 1;
+            while (*pi == ',' || *pi == ' ' || *pi == '\r' || *pi == '\n') pi++;
+            if (*pi == ']') break;
+        }
+    }
+
+    if (parse_active) {
+        int na = json_read_str_array(buf, "active_ids", (char*)g_gch_active_ids, MAX_GCH_ACTIVE, GCH_ID_STRIDE);
+        if (na >= 0) {
+            g_gch_active_cnt = na;
+            gacha_rebuild_active_sorted();
+        }
+    }
+
+    if (parse_versions) {
+        const char* pv = json_find_key(buf, "versions");
+        if (pv && *pv == '[') {
+            g_gch_vers_cnt = 0;
+            pv++;
+            while (*pv && *pv != ']' && g_gch_vers_cnt < MAX_GCH_VERS) {
+                const char* ob = strchr(pv, '{');
+                if (!ob) break;
+                const char* cb = strchr(ob, '}');
+                if (!cb) break;
+                size_t len = (size_t)(cb - ob + 1);
+                char vent[96];
+                if (len >= sizeof(vent)) len = sizeof(vent) - 1;
+                memcpy(vent, ob, len);
+                vent[len] = '\0';
+                GchVerEntry* ve = &g_gch_vers[g_gch_vers_cnt];
+                memset(ve, 0, sizeof(*ve));
+                json_get_str(vent, "v", ve->v, sizeof(ve->v));
+                ve->c = json_get_int(vent, "c", 0);
+                if (ve->v[0] != '\0') g_gch_vers_cnt++;
+                pv = cb + 1;
+                while (*pv == ',' || *pv == ' ' || *pv == '\r' || *pv == '\n') pv++;
+                if (*pv == ']') break;
+            }
+        }
+    }
+    g_gch_loaded = 1;
+}
+
+static void gacha_sync_state(int sync_saved, int lite, int consume_jump) {
+    char q_enc[384];
+    url_encode_utf8(g_gch_q, q_enc, sizeof(q_enc));
+    char path[768];
+    if (sync_saved) {
+        snprintf(path, sizeof(path), "/offline/gacha/state?sync=1&page=%d&limit=10%s%s",
+                 g_gch_page, lite ? "&lite=1" : "", consume_jump ? "&consume_jump=1" : "");
+    } else {
+        snprintf(path, sizeof(path), "/offline/gacha/state?cat=%s&ver=%s&sort=%s&q=%s&page=%d&limit=10%s",
+                 g_gch_cat, g_gch_ver, g_gch_sort, q_enc, g_gch_page, lite ? "&lite=1" : "");
+    }
+    size_t bsz = lite ? 32768 : 131072;
+    char* buf = (char*)malloc(bsz);
+    if (!buf) return;
+    int n = plat_http_local("GET", path, NULL, buf, (int)bsz);
+    if (n > 0) {
+        parse_gacha_state_json(buf, sync_saved, !lite, !lite);
+    }
+    free(buf);
+}
+
+static void gacha_post_apply(int do_reset) {
+    char q_esc[256];
+    json_escape_str(g_gch_q, q_esc, sizeof(q_esc));
+    char req[512];
+    if (do_reset) {
+        snprintf(req, sizeof(req), "{\"reset\":true}");
+    } else {
+        snprintf(req, sizeof(req), "{\"cat\":\"%s\",\"ver\":\"%s\",\"sort\":\"%s\",\"q\":\"%s\"}",
+                 g_gch_cat, g_gch_ver, g_gch_sort, q_esc);
+    }
+    char* buf = (char*)malloc(131072);
+    if (!buf) return;
+    int n = plat_http_local("POST", "/offline/gacha/apply", req, buf, 131072);
+    if (n > 0) {
+        const char* s = buf;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (s[0] == '{') {
+            json_get_str(s, "cat",  g_gch_saved_cat,  sizeof(g_gch_saved_cat));
+            json_get_str(s, "ver",  g_gch_saved_ver,  sizeof(g_gch_saved_ver));
+            json_get_str(s, "sort", g_gch_saved_sort, sizeof(g_gch_saved_sort));
+            json_get_str(s, "q",    g_gch_saved_q,    sizeof(g_gch_saved_q));
+            if (do_reset) {
+                g_gch_cat[0] = '\0';
+                g_gch_ver[0] = '\0';
+                snprintf(g_gch_sort, sizeof(g_gch_sort), "default");
+                g_gch_q[0] = '\0';
+            }
+            g_gch_is_filtered = json_get_bool(s, "is_filtered", 0);
+            int na = json_read_str_array(s, "active_ids", (char*)g_gch_active_ids, MAX_GCH_ACTIVE, GCH_ID_STRIDE);
+            if (na >= 0) {
+                g_gch_active_cnt = na;
+                gacha_rebuild_active_sorted();
+            }
+        }
+    }
+    free(buf);
+}
+
+static void gacha_post_pin(const char* gid) {
+    if (!gid || !gid[0]) return;
+    char req[128];
+    snprintf(req, sizeof(req), "{\"id\":\"%s\"}", gid);
+    char* buf = (char*)malloc(131072);
+    if (!buf) return;
+    int n = plat_http_local("POST", "/offline/gacha/pin", req, buf, 131072);
+    if (n > 0) {
+        const char* s = buf;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (s[0] == '{') {
+            int na = json_read_str_array(s, "active_ids", (char*)g_gch_active_ids, MAX_GCH_ACTIVE, GCH_ID_STRIDE);
+            if (na >= 0) {
+                g_gch_active_cnt = na;
+                gacha_rebuild_active_sorted();
+            }
+            char tmp_pins[64][GCH_ID_STRIDE];
+            int np = json_read_str_array(s, "pinned_ids", (char*)tmp_pins, 64, GCH_ID_STRIDE);
+            if (np >= 0) g_gch_pinned_cnt = np;
+        }
+    }
+    free(buf);
+}
+
+static const char* gacha_cat_code(int idx) {
+    static const char* codes[8] = { "", "free", "npick", "select", "pick", "step", "ticket", "sp" };
+    return (idx >= 0 && idx < 8) ? codes[idx] : "";
+}
+
+static const char* gacha_cat_label_for(const char* code) {
+    static const char* en[8] = { "All", "Free", "New", "Select", "Rerun", "STEP", "Ticket", "Special" };
+    static const char* tw[8] = {
+        "\xE5\x85\xA8\xE9\x83\xA8", "\xE5\x85\x8D\xE8\xB2\xBB", "\xE6\x96\xB0\xE8\xA7\x92",
+        "\xE8\x87\xAA\xE9\x81\xB8", "\xE5\xBE\xA9\xE5\x88\xBB", "STEP",
+        "\xE7\xA5\xA8\xE5\x88\xB8", "\xE7\x89\xB9\xE6\xAE\x8A"
+    };
+    static const char* ja[8] = {
+        "\xE5\x85\xA8\xE3\x81\xA6", "\xE7\x84\xA1\xE6\x96\x99", "\xE6\x96\xB0\xE3\x82\xAD\xE3\x83\xA3\xE3\x83\xA9",
+        "\xE9\x81\xB8\xE3\x81\xB9\xE3\x82\x8B", "\xE5\xBE\xA9\xE5\x88\xBB", "STEP",
+        "\xE3\x83\x81\xE3\x82\xB1\xE3\x83\x83\xE3\x83\x88", "\xE7\x89\xB9\xE5\x88\xA5"
+    };
+    const char** tbl = is_en_lang() ? en : (is_tw_lang() ? tw : ja);
+    for (int i = 0; i < 8; i++) {
+        if (strcmp(gacha_cat_code(i), code ? code : "") == 0) return tbl[i];
+    }
+    return tbl[0];
+}
+
+static const char* gacha_vquick_code(int idx) {
+    static const char* codes[5] = { "", "1.x", "2.x", "3.x", "4.x" };
+    return (idx >= 0 && idx < 5) ? codes[idx] : "";
+}
+
+static void gacha_sync_input_from_var(void) {
+    if (!g_gch_search_input || !g_mi_tmp_inp_set_text || !p_string_new) return;
+    invoke_1(g_mi_tmp_inp_set_text, g_gch_search_input, p_string_new(g_gch_q));
+}
+
+static void gacha_read_input_to_var(void) {
+    if (!g_gch_search_input) return;
+    void* s = NULL;
+    if (g_mi_tmp_inp_get_text) {
+        s = invoke_0(g_mi_tmp_inp_get_text, g_gch_search_input);
+    } else if (g_off_tmp_inp_text) {
+        s = *(void**)((uint8_t*)g_gch_search_input + g_off_tmp_inp_text);
+    }
+    if (s) {
+        hook_common_str_to_utf8(s, g_gch_q, sizeof(g_gch_q));
+    } else {
+        g_gch_q[0] = '\0';
+    }
+}
+
+static void gacha_refresh_toggle_label(void) {
+    if (!g_gch_btn_toggle) return;
+    char buf[160];
+    int show_cnt = g_gch_active_cnt > 0 ? g_gch_active_cnt : g_gch_total_all;
+    if (g_gch_is_filtered) {
+        char tag[64] = "";
+        if (g_gch_saved_cat[0] && g_gch_saved_ver[0]) {
+            snprintf(tag, sizeof(tag), "%.24s\xC2\xB7v%.15s", gacha_cat_label_for(g_gch_saved_cat), g_gch_saved_ver);
+        } else if (g_gch_saved_ver[0]) {
+            snprintf(tag, sizeof(tag), "v%.15s", g_gch_saved_ver);
+        } else if (g_gch_saved_cat[0]) {
+            snprintf(tag, sizeof(tag), "%.32s", gacha_cat_label_for(g_gch_saved_cat));
+        } else if (g_gch_saved_q[0]) {
+            snprintf(tag, sizeof(tag), "%.14s", g_gch_saved_q);
+        } else {
+            snprintf(tag, sizeof(tag), "\xE2\x98\x85");
+        }
+        snprintf(buf, sizeof(buf), "%s (%d) \xE2\x96\xBC", tag, show_cnt);
+    } else {
+        if (is_en_lang()) snprintf(buf, sizeof(buf), "Gacha Finder (%d) \xE2\x96\xBC", show_cnt);
+        else if (is_tw_lang()) snprintf(buf, sizeof(buf), "\xE5\x8D\xA1\xE6\xB1\xA0\xE7\xAF\xA9\xE9\x81\xB8 (%d) \xE2\x96\xBC", show_cnt);
+        else snprintf(buf, sizeof(buf), "\xE3\x82\xAC\xE3\x83\x81\xE3\x83\xA3\xE6\xA4\x9C\xE7\xB4\xA2 (%d) \xE2\x96\xBC", show_cnt);
+    }
+    set_btn_label(g_gch_btn_toggle, buf);
+}
+
+static void ensure_gacha_vcells_built(void) {
+    if (g_gch_btn_vcells[0] || !g_gch_tpl || !g_gch_root_tr) return;
+    // Body B: 4x5 exact version picker cells (20 versions/page across 133 versions),
+    // built lazily on first open so AlterButtonSimple + DisplayObjectGroup initialize while active.
+    for (int i = 0; i < 20; i++) {
+        int col = i % 4;
+        int row = i / 4;
+        float vx = -393.0f + (float)col * 262.0f;
+        float vy = 92.0f - (float)row * 64.0f;
+        g_gch_btn_vcells[i] = clone_button(g_gch_tpl, g_gch_root_tr, vx, vy, 244.0f, 50.0f, 0.92f, "");
+        reg_btn(g_gch_btn_vcells[i], 3, ACT_GCH_PICK_VER, i);
+    }
+    plat_log("[v6ui] Built Gacha exact-version grid (vcell0=%p vers=%d)", g_gch_btn_vcells[0], g_gch_vers_cnt);
+}
+
+static void gacha_refresh_ui_labels(void) {
+    char buf[320];
+    gacha_refresh_toggle_label();
+    if (!g_gch_modal_built) return;
+
+    // Sort button
+    if (g_gch_btn_sort) {
+        const char* s_lbl;
+        if (strcmp(g_gch_sort, "newest") == 0) {
+            s_lbl = is_en_lang() ? "Sort: Newest" : (is_tw_lang() ? "\xE6\x8E\x92\xE5\xBA\x8F:\xE6\x9C\x80\xE6\x96\xB0" : "\xE9\xA0\x86:\xE6\x96\xB0\xE3\x81\x97\xE3\x81\x84");
+        } else if (strcmp(g_gch_sort, "oldest") == 0) {
+            s_lbl = is_en_lang() ? "Sort: Oldest" : (is_tw_lang() ? "\xE6\x8E\x92\xE5\xBA\x8F:\xE6\x9C\x80\xE8\x88\x8A" : "\xE9\xA0\x86:\xE5\x8F\xA4\xE3\x81\x84");
+        } else if (strcmp(g_gch_sort, "pinned") == 0) {
+            s_lbl = is_en_lang() ? "Sort: \xE2\x98\x85 Pin" : (is_tw_lang() ? "\xE6\x8E\x92\xE5\xBA\x8F:\xE2\x98\x85\xE7\xBD\xAE\xE9\xA0\x82" : "\xE9\xA0\x86:\xE2\x98\x85\xE5\x9B\xBA\xE5\xAE\x9A");
+        } else {
+            s_lbl = is_en_lang() ? "Sort: Default" : (is_tw_lang() ? "\xE6\x8E\x92\xE5\xBA\x8F:\xE9\xA0\x90\xE8\xA8\xAD" : "\xE9\xA0\x86:\xE3\x83\x87\xE3\x83\x95\xE3\x82\xA9");
+        }
+        set_btn_label(g_gch_btn_sort, s_lbl);
+    }
+
+    // Category chips
+    for (int i = 0; i < 8; i++) {
+        if (!g_gch_btn_cats[i]) continue;
+        int sel = (strcmp(g_gch_cat, gacha_cat_code(i)) == 0);
+        snprintf(buf, sizeof(buf), "%s%s", sel ? "\xE2\x98\x85 " : "", gacha_cat_label_for(gacha_cat_code(i)));
+        set_btn_label(g_gch_btn_cats[i], buf);
+    }
+
+    // Version quick chips (All, v1.x..v4.x) + Exact Version Picker button
+    for (int i = 0; i < 5; i++) {
+        if (!g_gch_btn_vquick[i]) continue;
+        const char* vc = gacha_vquick_code(i);
+        int sel = (strcmp(g_gch_ver, vc) == 0);
+        if (i == 0) {
+            const char* allv = is_en_lang() ? "All Ver" : (is_tw_lang() ? "\xE5\x85\xA8\xE7\x89\x88\xE6\x9C\xAC" : "\xE5\x85\xA8Ver");
+            snprintf(buf, sizeof(buf), "%s%s", sel ? "\xE2\x98\x85 " : "", allv);
+        } else {
+            snprintf(buf, sizeof(buf), "%sv%s", sel ? "\xE2\x98\x85 " : "", vc);
+        }
+        set_btn_label(g_gch_btn_vquick[i], buf);
+    }
+    if (g_gch_btn_vpick_toggle) {
+        int is_exact = (g_gch_ver[0] != '\0' && strcmp(g_gch_ver, "1.x") != 0 && strcmp(g_gch_ver, "2.x") != 0 &&
+                        strcmp(g_gch_ver, "3.x") != 0 && strcmp(g_gch_ver, "4.x") != 0);
+        if (g_gch_ver_picker_mode) {
+            set_btn_label(g_gch_btn_vpick_toggle, is_en_lang() ? "\xE2\x98\x85 Pick Ver \xE2\x96\xB2" :
+                (is_tw_lang() ? "\xE2\x98\x85 \xE7\xB2\xBE\xE7\xA2\xBA\xE7\x89\x88\xE6\x9C\xAC \xE2\x96\xB2" : "\xE2\x98\x85 \xE8\xA9\xB3\xE7\xB4\xB0Ver \xE2\x96\xB2"));
+        } else if (is_exact) {
+            snprintf(buf, sizeof(buf), "\xE2\x98\x85 v%s \xE2\x96\xBC", g_gch_ver);
+            set_btn_label(g_gch_btn_vpick_toggle, buf);
+        } else {
+            set_btn_label(g_gch_btn_vpick_toggle, is_en_lang() ? "Exact Ver \xE2\x96\xBC" :
+                (is_tw_lang() ? "\xE7\xB2\xBE\xE7\xA2\xBA\xE7\x89\x88\xE6\x9C\xAC \xE2\x96\xBC" : "\xE8\xA9\xB3\xE7\xB4\xB0Ver \xE2\x96\xBC"));
+        }
+    }
+
+    if (g_gch_ver_picker_mode) {
+        if (g_gch_panel_open) ensure_gacha_vcells_built();
+        // Show 4x5 exact version grid (20 per page across all ~133 versions)
+        int vpages = (g_gch_vers_cnt > 0) ? ((g_gch_vers_cnt + 19) / 20) : 1;
+        if (g_gch_ver_page < 0) g_gch_ver_page = 0;
+        if (g_gch_ver_page >= vpages) g_gch_ver_page = vpages - 1;
+
+        for (int i = 0; i < 10; i++) {
+            set_comp_active(g_gch_btn_rows[i], 0, 0);
+            set_comp_active(g_gch_btn_pins[i], 0, 0);
+        }
+        for (int i = 0; i < 20; i++) {
+            if (!g_gch_btn_vcells[i]) continue;
+            int idx = g_gch_ver_page * 20 + i;
+            if (g_gch_panel_open && idx < g_gch_vers_cnt) {
+                set_comp_active(g_gch_btn_vcells[i], 1, 1);
+                if (g_mi_btn_change_normal) invoke_0(g_mi_btn_change_normal, g_gch_btn_vcells[i]);
+                int sel = (strcmp(g_gch_ver, g_gch_vers[idx].v) == 0);
+                snprintf(buf, sizeof(buf), "%sv%s (%d)", sel ? "\xE2\x98\x85 " : "", g_gch_vers[idx].v, g_gch_vers[idx].c);
+                set_btn_label(g_gch_btn_vcells[i], buf);
+            } else {
+                set_comp_active(g_gch_btn_vcells[i], 0, 0);
+            }
+        }
+        if (g_gch_btn_page_info) {
+            snprintf(buf, sizeof(buf), "Ver %d / %d (%d)", g_gch_ver_page + 1, vpages, g_gch_vers_cnt);
+            set_btn_label(g_gch_btn_page_info, buf);
+        }
+        if (g_gch_btn_apply) {
+            set_btn_label(g_gch_btn_apply, is_en_lang() ? "Back to Pools" :
+                (is_tw_lang() ? "\xE8\xBF\x94\xE5\x9B\x9E\xE5\x8D\xA1\xE6\xB1\xA0\xE6\xB8\x85\xE5\x96\xAE" : "\xE3\x82\xAC\xE3\x83\x81\xE3\x83\xA3\xE4\xB8\x80\xE8\xA6\xA7\xE3\x81\xB8"));
+        }
+    } else {
+        // Show 2x5 pool result rows + pin buttons
+        for (int i = 0; i < 20; i++) set_comp_active(g_gch_btn_vcells[i], 0, 0);
+        for (int i = 0; i < 10; i++) {
+            if (g_gch_panel_open && i < g_gch_items_cnt) {
+                const GchResultItem* it = &g_gch_items[i];
+                set_comp_active(g_gch_btn_rows[i], 1, 1);
+                set_comp_active(g_gch_btn_pins[i], 1, 1);
+                if (g_mi_btn_change_normal) {
+                    invoke_0(g_mi_btn_change_normal, g_gch_btn_rows[i]);
+                    invoke_0(g_mi_btn_change_normal, g_gch_btn_pins[i]);
+                }
+                if (it->chars[0]) {
+                    snprintf(buf, sizeof(buf), "[v%s] %s \xC2\xB7 %s", it->ver, it->name, it->chars);
+                } else {
+                    snprintf(buf, sizeof(buf), "[v%s] %s", it->ver, it->name);
+                }
+                set_btn_label(g_gch_btn_rows[i], buf);
+                set_btn_label(g_gch_btn_pins[i], it->pinned ? "\xE2\x98\x85" : "\xE2\x98\x86");
+            } else {
+                set_comp_active(g_gch_btn_rows[i], 0, 0);
+                set_comp_active(g_gch_btn_pins[i], 0, 0);
+            }
+        }
+        if (g_gch_btn_page_info) {
+            snprintf(buf, sizeof(buf), "%d / %d (%d)", g_gch_page, g_gch_pages, g_gch_total);
+            set_btn_label(g_gch_btn_page_info, buf);
+        }
+        if (g_gch_btn_apply) {
+            if (g_gch_total == 0) {
+                set_btn_label(g_gch_btn_apply, is_en_lang() ? "0 Matches" :
+                    (is_tw_lang() ? "\xE7\x84\xA1\xE7\xAC\xA6\xE5\x90\x88\xE5\x8D\xA1\xE6\xB1\xA0 (0)" : "\xE8\xA9\xB2\xE5\xBD\x93\xE3\x81\xAA\xE3\x81\x97 (0)"));
+            } else {
+                if (is_en_lang()) snprintf(buf, sizeof(buf), "Apply List (%d)", g_gch_total);
+                else if (is_tw_lang()) snprintf(buf, sizeof(buf), "\xE5\xA5\x97\xE7\x94\xA8\xE8\x87\xB3\xE5\xB7\xA6\xE5\x81\xB4 (%d)", g_gch_total);
+                else snprintf(buf, sizeof(buf), "\xE5\xB7\xA6\xE3\x83\xAA\xE3\x82\xB9\xE3\x83\x88\xE3\x81\xAB\xE5\x8F\x8D\xE6\x98\xA0 (%d)", g_gch_total);
+                set_btn_label(g_gch_btn_apply, buf);
+            }
+        }
+    }
+}
+
+static void gacha_try_clone_search_input(void* parent_tr) {
+    g_gch_search_go = NULL;
+    g_gch_search_input = NULL;
+    if (!parent_tr || !g_mi_res_load2 || !g_cls_gameobject || !g_mi_tr_find || !g_mi_obj_inst1 || !g_cls_tmp_input ||
+        !g_mi_go_get_tr || !g_mi_go_getcomp || !p_string_new || !p_class_get_type || !p_type_get_object) {
+        return;
+    }
+    void* go_type = p_type_get_object(p_class_get_type(g_cls_gameobject));
+    if (!go_type) return;
+    void* prefab = invoke_2(g_mi_res_load2, NULL, p_string_new("UI/Components/Popups/Friend/FriendSearchPopup"), go_type);
+    if (!prefab) {
+        plat_log("[v6ui] WARN FriendSearchPopup prefab not loaded via Resources.Load(string,Type); search box hidden");
+        return;
+    }
+    void* ptr = invoke_0(g_mi_go_get_tr, prefab);
+    if (!ptr) return;
+    void* inp_tr_tpl = invoke_1(g_mi_tr_find, ptr, p_string_new("CommonMainPlate/SearchPlate/NameInputField (TMP)"));
+    if (!inp_tr_tpl || !p_comp_get_go) return;
+    void* inp_go_tpl = p_comp_get_go(inp_tr_tpl, NULL);
+    if (!inp_go_tpl) return;
+    void* cloned_go = invoke_1(g_mi_obj_inst1, NULL, inp_go_tpl);
+    if (!cloned_go) return;
+
+    void* tr = invoke_0(g_mi_go_get_tr, cloned_go);
+    if (tr) {
+        if (g_mi_tr_set_parent) {
+            uint8_t wp = 0;
+            invoke_2(g_mi_tr_set_parent, tr, parent_tr, &wp);
+        }
+        if (p_tr_set_lpos) {
+            Vec3 p0 = { -304.0f, 252.0f, 0.0f };
+            p_tr_set_lpos(tr, &p0, NULL);
+        }
+        set_rect(tr, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, -304.0f, 252.0f, 464.0f, 42.0f);
+        if (p_tr_set_scale) {
+            Vec3 sc = { 1.0f, 1.0f, 1.0f };
+            p_tr_set_scale(tr, &sc, NULL);
+        }
+    }
+    void* inp_type = p_type_get_object(p_class_get_type(g_cls_tmp_input));
+    void* inp_comp = inp_type ? invoke_1(g_mi_go_getcomp, cloned_go, inp_type) : NULL;
+    if (!inp_comp) {
+        if (g_mi_obj_destroy) invoke_1(g_mi_obj_destroy, NULL, cloned_go);
+        return;
+    }
+
+    // Clear any inherited UnityEvents so typing/submitting never invokes FriendSearchPopup callbacks
+    if (g_mi_ueb_remove_all) {
+        if (g_off_tmp_inp_on_end) {
+            void* ev = *(void**)((uint8_t*)inp_comp + g_off_tmp_inp_on_end);
+            if (ev) invoke_0(g_mi_ueb_remove_all, ev);
+        }
+        if (g_off_tmp_inp_on_sub) {
+            void* ev = *(void**)((uint8_t*)inp_comp + g_off_tmp_inp_on_sub);
+            if (ev) invoke_0(g_mi_ueb_remove_all, ev);
+        }
+        if (g_off_tmp_inp_on_chg) {
+            void* ev = *(void**)((uint8_t*)inp_comp + g_off_tmp_inp_on_chg);
+            if (ev) invoke_0(g_mi_ueb_remove_all, ev);
+        }
+    }
+    if (g_off_tmp_inp_limit) {
+        *(int32_t*)((uint8_t*)inp_comp + g_off_tmp_inp_limit) = 64;
+    }
+    if (g_off_tmp_inp_ph && g_mi_tmp_set_text) {
+        void* ph = *(void**)((uint8_t*)inp_comp + g_off_tmp_inp_ph);
+        if (ph) {
+            const char* ph_txt = is_en_lang()
+                ? "Search pool, char, or version (e.g. 4.3.0)..."
+                : (is_tw_lang()
+                    ? "\xE6\x90\x9C\xE5\xB0\x8B\xE5\x8D\xA1\xE6\xB1\xA0 / \xE8\xA7\x92\xE8\x89\xB2 / \xE7\x89\x88\xE6\x9C\xAC\xE8\x99\x9F (\xE5\xA6\x82 4.3.0)..."
+                    : "\xE3\x82\xAC\xE3\x83\x81\xE3\x83\xA3\xE5\x90\x8D\xE3\x83\xBB\xE3\x82\xAD\xE3\x83\xA3\xE3\x83\xA9\xE3\x83\xBBVer (4.3.0)...");
+            invoke_1(g_mi_tmp_set_text, ph, p_string_new(ph_txt));
+        }
+    }
+    g_gch_search_go = cloned_go;
+    g_gch_search_input = inp_comp;
+    if (p_go_set_active) p_go_set_active(cloned_go, 0, NULL);
+    plat_log("[v6ui] Cloned official TMP_InputField from FriendSearchPopup (go=%p inp=%p)", cloned_go, inp_comp);
+}
+
+static void ensure_gacha_modal_built(void) {
+    if (g_gch_modal_built || !g_gch_tpl || !g_gch_root_tr) return;
+    g_gch_panel_rt = NULL;
+    g_gch_panel_go = create_panel_go("OfflineGachaFilterPanel", g_gch_root_tr, 1120.0f, 590.0f, 0.05f, 0.07f, 0.13f, 0.95f, &g_gch_panel_rt);
+
+    // Row 1 (y=+252): Cloned TMP_InputField + Search + Clear + Sort + Reset + Close
+    gacha_try_clone_search_input(g_gch_root_tr);
+    g_gch_btn_search = clone_button(g_gch_tpl, g_gch_root_tr,  -20.0f, 252.0f,  92.0f, 40.0f, 0.92f,
+        is_en_lang() ? "Search" : (is_tw_lang() ? "\xE6\x90\x9C\xE5\xB0\x8B" : "\xE6\xA4\x9C\xE7\xB4\xA2"));
+    g_gch_btn_clear  = clone_button(g_gch_tpl, g_gch_root_tr,   76.0f, 252.0f,  86.0f, 40.0f, 0.92f,
+        is_en_lang() ? "Clear"  : (is_tw_lang() ? "\xE6\xB8\x85\xE9\x99\xA4" : "\xE3\x82\xAF\xE3\x83\xAA\xE3\x82\xA2"));
+    g_gch_btn_sort   = clone_button(g_gch_tpl, g_gch_root_tr,  214.0f, 252.0f, 174.0f, 40.0f, 0.92f, "Sort");
+    g_gch_btn_reset  = clone_button(g_gch_tpl, g_gch_root_tr,  376.0f, 252.0f, 128.0f, 40.0f, 0.92f,
+        is_en_lang() ? "Reset"  : (is_tw_lang() ? "\xE9\x87\x8D\xE8\xA8\xAD" : "\xE3\x83\xAA\xE3\x82\xBB\xE3\x83\x83\xE3\x83\x88"));
+    g_gch_btn_close  = clone_button(g_gch_tpl, g_gch_root_tr,  496.0f, 252.0f,  72.0f, 40.0f, 0.92f, "X");
+    reg_btn(g_gch_btn_search, 3, ACT_GCH_SEARCH, 0);
+    reg_btn(g_gch_btn_clear,  3, ACT_GCH_CLEAR_Q, 0);
+    reg_btn(g_gch_btn_sort,   3, ACT_GCH_CYCLE_SORT, 0);
+    reg_btn(g_gch_btn_reset,  3, ACT_GCH_RESET, 0);
+    reg_btn(g_gch_btn_close,  3, ACT_GCH_CLOSE_PANEL, 0);
+
+    // Row 2 (y=+200): 8 category chips
+    for (int i = 0; i < 8; i++) {
+        float cx = -468.0f + (float)i * 133.5f;
+        g_gch_btn_cats[i] = clone_button(g_gch_tpl, g_gch_root_tr, cx, 200.0f, 126.0f, 38.0f, 0.90f, "");
+        reg_btn(g_gch_btn_cats[i], 3, ACT_GCH_SET_CAT, i);
+    }
+
+    // Row 3 (y=+152): 5 major-era chips (All, v1.x..v4.x) + Exact Version Picker button
+    for (int i = 0; i < 5; i++) {
+        float vx = -454.0f + (float)i * 164.0f;
+        g_gch_btn_vquick[i] = clone_button(g_gch_tpl, g_gch_root_tr, vx, 152.0f, 152.0f, 38.0f, 0.90f, "");
+        reg_btn(g_gch_btn_vquick[i], 3, ACT_GCH_SET_VER_QUICK, i);
+    }
+    g_gch_btn_vpick_toggle = clone_button(g_gch_tpl, g_gch_root_tr, 404.0f, 152.0f, 250.0f, 38.0f, 0.90f, "Exact Ver");
+    reg_btn(g_gch_btn_vpick_toggle, 3, ACT_GCH_TOGGLE_VER_PICKER, 0);
+
+    // Body A: 2x5 pool result rows + pin buttons (y=+92..-164)
+    for (int i = 0; i < 10; i++) {
+        int col = (i < 5) ? 0 : 1;
+        float row_y = 92.0f - (float)(i % 5) * 64.0f;
+        float main_x = (col == 0) ? -294.0f : 238.0f;
+        float pin_x  = (col == 0) ?  -42.0f : 490.0f;
+        g_gch_btn_rows[i] = clone_button(g_gch_tpl, g_gch_root_tr, main_x, row_y, 444.0f, 52.0f, 0.94f, "");
+        g_gch_btn_pins[i] = clone_button(g_gch_tpl, g_gch_root_tr, pin_x,  row_y,  48.0f, 52.0f, 0.94f, "\xE2\x98\x86");
+        reg_btn(g_gch_btn_rows[i], 3, ACT_GCH_PICK_ROW, i);
+        reg_btn(g_gch_btn_pins[i], 3, ACT_GCH_TOGGLE_PIN, i);
+    }
+
+    // Body B (vcells[0..19]) is built lazily on first open via ensure_gacha_vcells_built()
+
+    // Footer (y=-250): Prev / PageInfo / Next / Apply-to-Left-List
+    g_gch_btn_prev      = clone_button(g_gch_tpl, g_gch_root_tr, -380.0f, -250.0f, 150.0f, 44.0f, 0.94f, "< Prev");
+    g_gch_btn_page_info = clone_button(g_gch_tpl, g_gch_root_tr, -165.0f, -250.0f, 220.0f, 44.0f, 0.94f, "1 / 98");
+    g_gch_btn_next      = clone_button(g_gch_tpl, g_gch_root_tr,   50.0f, -250.0f, 150.0f, 44.0f, 0.94f, "Next >");
+    g_gch_btn_apply     = clone_button(g_gch_tpl, g_gch_root_tr,  340.0f, -250.0f, 340.0f, 44.0f, 0.94f, "Apply");
+    reg_btn(g_gch_btn_prev,  3, ACT_GCH_PREV_PAGE, 0);
+    reg_btn(g_gch_btn_next,  3, ACT_GCH_NEXT_PAGE, 0);
+    reg_btn(g_gch_btn_apply, 3, ACT_GCH_APPLY_LEFT, 0);
+
+    g_gch_modal_built = 1;
+    plat_log("[v6ui] Built Gacha Finder modal (panel=%p search=%p rows=%p)",
+             g_gch_panel_go, g_gch_search_input, g_gch_btn_rows[0]);
+}
+
+static void set_gacha_modal_visible(int open) {
+    g_gch_panel_open = open ? 1 : 0;
+    if (open) ensure_gacha_modal_built();
+    if (g_gch_panel_go && p_go_set_active) {
+        p_go_set_active(g_gch_panel_go, (uint8_t)g_gch_panel_open, NULL);
+        if (open && g_gch_panel_rt && g_mi_tr_set_last) {
+            invoke_0(g_mi_tr_set_last, g_gch_panel_rt);
+        }
+    }
+    if (g_gch_search_go && p_go_set_active) {
+        p_go_set_active(g_gch_search_go, (uint8_t)g_gch_panel_open, NULL);
+        if (open && g_mi_go_get_tr && g_mi_tr_set_last) {
+            void* tr = invoke_0(g_mi_go_get_tr, g_gch_search_go);
+            if (tr) invoke_0(g_mi_tr_set_last, tr);
+        }
+    }
+    set_comp_active(g_gch_btn_search,       g_gch_panel_open, open);
+    set_comp_active(g_gch_btn_clear,        g_gch_panel_open, open);
+    set_comp_active(g_gch_btn_sort,         g_gch_panel_open, open);
+    set_comp_active(g_gch_btn_reset,        g_gch_panel_open, open);
+    set_comp_active(g_gch_btn_close,        g_gch_panel_open, open);
+    for (int i = 0; i < 8; i++) set_comp_active(g_gch_btn_cats[i], g_gch_panel_open, open);
+    for (int i = 0; i < 5; i++) set_comp_active(g_gch_btn_vquick[i], g_gch_panel_open, open);
+    set_comp_active(g_gch_btn_vpick_toggle, g_gch_panel_open, open);
+    set_comp_active(g_gch_btn_prev,         g_gch_panel_open, open);
+    set_comp_active(g_gch_btn_page_info,    g_gch_panel_open, open);
+    set_comp_active(g_gch_btn_next,         g_gch_panel_open, open);
+    set_comp_active(g_gch_btn_apply,        g_gch_panel_open, open);
+    if (!open) {
+        for (int i = 0; i < 10; i++) {
+            set_comp_active(g_gch_btn_rows[i], 0, 0);
+            set_comp_active(g_gch_btn_pins[i], 0, 0);
+        }
+        for (int i = 0; i < 20; i++) set_comp_active(g_gch_btn_vcells[i], 0, 0);
+        g_gch_ver_picker_mode = 0;
+    } else {
+        gacha_sync_input_from_var();
+    }
+    gacha_refresh_ui_labels();
+}
+
+static void gacha_jump_to_group_id(void* beh, const char* target_gid) {
+    if (!beh || !target_gid || !target_gid[0] || !g_off_gpb_banner_models || !g_off_glvim_gid) return;
+    void* list = *(void**)((uint8_t*)beh + g_off_gpb_banner_models);
+    if (!list || !p_object_get_class) return;
+    void* lcls = p_object_get_class(list);
+    void* f_items = lcls ? p_class_get_field_from_name(lcls, "_items") : NULL;
+    void* f_size  = lcls ? p_class_get_field_from_name(lcls, "_size") : NULL;
+    if (!f_items || !f_size) return;
+    void* arr = *(void**)((uint8_t*)list + p_field_get_offset(f_items));
+    int32_t cnt = *(int32_t*)((uint8_t*)list + p_field_get_offset(f_size));
+    if (!arr || cnt <= 0 || cnt > 2048) return;
+
+    void** elems = (void**)((uint8_t*)arr + 32);
+    int32_t found_idx = -1;
+    char tmp[64];
+    for (int32_t i = 0; i < cnt; i++) {
+        if (!elems[i]) continue;
+        void* gs = *(void**)((uint8_t*)elems[i] + g_off_glvim_gid);
+        if (!gs) continue;
+        hook_common_str_to_utf8(gs, tmp, sizeof(tmp));
+        if (strcmp(tmp, target_gid) == 0) {
+            found_idx = i;
+            break;
+        }
+    }
+    if (found_idx < 0) {
+        plat_log("[v6ui] Gacha jump target %s not found in %d banner models", target_gid, cnt);
+        return;
+    }
+
+    if (g_off_gpb_cur_idx) *(int32_t*)((uint8_t*)beh + g_off_gpb_cur_idx) = found_idx;
+    if (g_off_gpb_gid && p_string_new) *(void**)((uint8_t*)beh + g_off_gpb_gid) = p_string_new(target_gid);
+    if (g_off_gpb_tab_name && p_dsu_get_gacha_ds && p_gds_get_info && g_off_ggib_tab_name && p_string_new) {
+        void* ds = p_dsu_get_gacha_ds(NULL);
+        void* info = ds ? p_gds_get_info(ds, p_string_new(target_gid), NULL) : NULL;
+        if (info) {
+            *(void**)((uint8_t*)beh + g_off_gpb_tab_name) = *(void**)((uint8_t*)info + g_off_ggib_tab_name);
+        }
+    }
+
+    if (g_off_gpb_listview) {
+        void* lv = *(void**)((uint8_t*)beh + g_off_gpb_listview);
+        if (lv) {
+            if (g_off_glv_scroller && g_mi_scroller_jumpto) {
+                void* sc = *(void**)((uint8_t*)lv + g_off_glv_scroller);
+                if (sc) invoke_1(g_mi_scroller_jumpto, sc, &found_idx);
+            }
+            if (g_mi_glv_update_sel) invoke_1(g_mi_glv_update_sel, lv, &found_idx);
+        }
+    }
+    if (g_mi_gch_setup_group) invoke_0(g_mi_gch_setup_group, beh);
+    if (g_mi_gch_update_cat)  invoke_0(g_mi_gch_update_cat, beh);
+    if (g_gch_btn_toggle && g_mi_tr_set_last) {
+        void* tr = get_comp_transform(g_gch_btn_toggle);
+        if (tr) invoke_0(g_mi_tr_set_last, tr);
+    }
+    plat_log("[v6ui] Jumped in-place to gacha %s (index=%d/%d)", target_gid, found_idx, cnt);
+}
+
+static void gacha_rebuild_left_and_jump(const char* optional_jump_gid) {
+    if (!g_cur_gacha_beh) return;
+    if (g_gch_panel_open) set_gacha_modal_visible(0);
+
+    // Clear PageComponentBehaviour._backKeyObserver.m_onBackKey before re-running Setup() to prevent listener stacking
+    if (g_off_pcb_backkey_obs && g_off_bko_on_backkey && g_mi_ueb_remove_all) {
+        void* bko = *(void**)((uint8_t*)g_cur_gacha_beh + g_off_pcb_backkey_obs);
+        if (bko) {
+            void* ev = *(void**)((uint8_t*)bko + g_off_bko_on_backkey);
+            if (ev) invoke_0(g_mi_ueb_remove_all, ev);
+        }
+    }
+
+    // Clear _gachaBannerViewItemModelList before re-running Setup() because GachaPageBehaviour.Setup()
+    // only clears _releasedGachaGroupDictionary/_releasedGachaGroupList and appends to _gachaBannerViewItemModelList!
+    if (g_off_gpb_banner_models && p_object_get_class) {
+        void* blist = *(void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_banner_models);
+        if (blist) {
+            void* bcls = p_object_get_class(blist);
+            void* m_clr = bcls ? p_class_get_method_from_name(bcls, "Clear", 0) : NULL;
+            if (m_clr) {
+                invoke_0(m_clr, blist);
+            } else {
+                void* fs = bcls ? p_class_get_field_from_name(bcls, "_size") : NULL;
+                if (fs) *(int32_t*)((uint8_t*)blist + p_field_get_offset(fs)) = 0;
+            }
+        }
+    }
+
+    // Reset current banner selection so Setup() always binds cleanly to index 0 of the newly filtered list
+    if (g_off_gpb_gid && p_string_new)      *(void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_gid)      = p_string_new("");
+    if (g_off_gpb_tab_name && p_string_new) *(void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_tab_name) = p_string_new("");
+    if (g_off_gpb_cur_idx)                  *(int32_t*)((uint8_t*)g_cur_gacha_beh + g_off_gpb_cur_idx) = 0;
+
+    gacha_apply_order_to_datastore();
+    if (g_mi_gch_setup) {
+        invoke_0(g_mi_gch_setup, g_cur_gacha_beh);
+    }
+    if (optional_jump_gid && optional_jump_gid[0] != '\0') {
+        gacha_jump_to_group_id(g_cur_gacha_beh, optional_jump_gid);
+    } else if (g_mi_gch_update_cat) {
+        invoke_0(g_mi_gch_update_cat, g_cur_gacha_beh);
+    }
+    int32_t new_cnt = 0;
+    if (g_off_gpb_banner_models) {
+        new_cnt = list_get_size(*(void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_banner_models));
+    }
+    plat_log("[v6ui] Rebuilt gacha left list (models=%d filtered=%d ver=%s q=%s)",
+             new_cnt, g_gch_is_filtered, g_gch_saved_ver, g_gch_saved_q);
+    gacha_refresh_toggle_label();
+    if (g_gch_btn_toggle && g_mi_tr_set_last) {
+        void* tr = get_comp_transform(g_gch_btn_toggle);
+        if (tr) invoke_0(g_mi_tr_set_last, tr);
+    }
+}
+
+static void build_gacha_ingame_ui(void* beh) {
+    if (!beh) return;
+    // Never inject over tutorial gacha screen
+    if (p_gch_tut_is_playing && p_gch_tut_is_playing(NULL)) return;
+    void* dv = g_off_gpb_detail_view ? *(void**)((uint8_t*)beh + g_off_gpb_detail_view) : NULL;
+    void* tpl = NULL;
+    if (dv) {
+        if (g_off_gdv_detail_btn) tpl = *(void**)((uint8_t*)dv + g_off_gdv_detail_btn);
+        if (!tpl && g_off_gdv_pickup_btn) tpl = *(void**)((uint8_t*)dv + g_off_gdv_pickup_btn);
+        if (!tpl && g_off_gdv_hist_btn)   tpl = *(void**)((uint8_t*)dv + g_off_gdv_hist_btn);
+    }
+    if (!tpl) {
+        plat_log("[v6ui] WARN GachaPageBehaviour template button not ready (dv=%p)", dv);
+        return;
+    }
+    void* root_tr = get_comp_transform(beh);
+    if (!root_tr) return;
+
+    clear_btns_for_owner(3);
+    g_gch_tpl = NULL;
+    g_gch_root_tr = root_tr;
+    g_gch_panel_go = NULL;
+    g_gch_panel_rt = NULL;
+    g_gch_search_go = NULL;
+    g_gch_search_input = NULL;
+    g_gch_modal_built = 0;
+    g_gch_panel_open = 0;
+    g_gch_ver_picker_mode = 0;
+    g_gch_btn_toggle = NULL;
+    for (int i = 0; i < 8; i++) g_gch_btn_cats[i] = NULL;
+    for (int i = 0; i < 5; i++) g_gch_btn_vquick[i] = NULL;
+    for (int i = 0; i < 10; i++) { g_gch_btn_rows[i] = NULL; g_gch_btn_pins[i] = NULL; }
+    for (int i = 0; i < 20; i++) g_gch_btn_vcells[i] = NULL;
+
+    // Place compact Gacha Finder pill in the open sky gap right of title & above banner list.
+    // Use the persistent cloned toggle button itself as g_gch_tpl so banner switches destroying
+    // _gachaPageDetailGroupViewInstance never invalidate the modal cloning template!
+    g_gch_btn_toggle = clone_button(tpl, root_tr, -245.0f, 322.0f, 240.0f, 40.0f, 0.94f, "Gacha Finder");
+    g_gch_tpl = g_gch_btn_toggle ? g_gch_btn_toggle : tpl;
+    reg_btn(g_gch_btn_toggle, 3, ACT_GCH_TOGGLE_PANEL, 0);
+    gacha_refresh_toggle_label();
+    plat_log("[v6ui] Injected Gacha Finder header button (btn=%p active=%d filtered=%d)",
+             g_gch_btn_toggle, g_gch_active_cnt, g_gch_is_filtered);
+}
+
+static void* hook_GachaPageBehaviour_OnLoaded(void* self, void* method) {
+    (void)self; (void)method;
+    g_gch_page = 1;
+    gacha_sync_state(1, 0, 1);
+    if (!p_gch_tut_is_playing || !p_gch_tut_is_playing(NULL)) {
+        gacha_apply_order_to_datastore();
+    }
+    if (!g_cls_gch_onloaded || !p_object_new) return NULL;
+    return p_object_new(g_cls_gch_onloaded);
+}
+
+static void hook_GachaPageBehaviour_UpdateCategoryList(void* self, void* method) {
+    (void)method;
+    if (!self) return;
+    // 1. Original 2-line body: SaveNewIconDisplayed(_gachaGroupId); UpdateHeader(false);
+    if (g_mi_gch_save_new && g_off_gpb_gid) {
+        void* gid = *(void**)((uint8_t*)self + g_off_gpb_gid);
+        invoke_1(g_mi_gch_save_new, NULL, gid);
+    }
+    if (g_mi_gch_update_hdr) {
+        uint8_t is_refresh = 0;
+        invoke_1(g_mi_gch_update_hdr, self, &is_refresh);
+    }
+    if (g_in_gch_uc) return;
+    g_in_gch_uc = 1;
+
+    // 2. Inject Gacha Finder UI once Setup() -> CreateGachaDetail() has created _gachaPageDetailGroupView
+    if (g_cur_gacha_beh != self || !g_gch_btn_toggle) {
+        g_cur_gacha_beh = self;
+        build_gacha_ingame_ui(self);
+    } else {
+        gacha_refresh_toggle_label();
+        if (g_gch_btn_toggle && g_mi_tr_set_last) {
+            void* tr = get_comp_transform(g_gch_btn_toggle);
+            if (tr) invoke_0(g_mi_tr_set_last, tr);
+        }
+    }
+
+    // 3. Execute any queued Console jump target now that _gachaBannerViewItemModelList is populated
+    if (g_gch_jump_target[0] != '\0' && (!p_gch_tut_is_playing || !p_gch_tut_is_playing(NULL))) {
+        char jt[48];
+        snprintf(jt, sizeof(jt), "%s", g_gch_jump_target);
+        g_gch_jump_target[0] = '\0';
+        gacha_jump_to_group_id(self, jt);
+    }
+    g_in_gch_uc = 0;
+}
+
+static void* hook_GachaPageBehaviour_Close(void* self, void* method) {
+    (void)method;
+    if (g_cur_gacha_beh == self) {
+        if (g_gch_panel_open) set_gacha_modal_visible(0);
+        g_cur_gacha_beh = NULL;
+        g_gch_tpl = NULL;
+        g_gch_root_tr = NULL;
+        g_gch_panel_go = NULL;
+        g_gch_panel_rt = NULL;
+        g_gch_search_go = NULL;
+        g_gch_search_input = NULL;
+        g_gch_btn_toggle = NULL;
+        for (int i = 0; i < 20; i++) g_gch_btn_vcells[i] = NULL;
+        g_gch_modal_built = 0;
+        g_gch_panel_open = 0;
+        clear_btns_for_owner(3);
+    }
+    if (!g_cls_gch_close || !p_object_new) return NULL;
+    void* coro = p_object_new(g_cls_gch_close);
+    if (coro && g_off_gch_close_this) {
+        *(void**)((uint8_t*)coro + g_off_gch_close_this) = self;
+    }
+    return coro;
+}
+
+static uint8_t hook_GachaUseCase_IsReleasedGachaGroup(void* gacha_group_id, void* method) {
+    (void)method;
+    if (!gacha_group_id || !p_dsu_get_gacha_ds || !p_gds_get_info) return 0;
+    void* ds = p_dsu_get_gacha_ds(NULL);
+    if (!ds) return 0;
+    void* info = p_gds_get_info(ds, gacha_group_id, NULL);
+    if (!info) return 0;
+
+    // 1. Optional item release condition (ReleaseConditionType == 1)
+    if (g_off_ggib_rel_cond && g_off_grc_type && g_off_grc_item && g_off_ifmt_value && p_iuc_get_cnt_fmt) {
+        void* rc = *(void**)((uint8_t*)info + g_off_ggib_rel_cond);
+        if (rc && *(int32_t*)((uint8_t*)rc + g_off_grc_type) == 1) {
+            void* item_fmt = *(void**)((uint8_t*)rc + g_off_grc_item);
+            if (item_fmt) {
+                int32_t have = p_iuc_get_cnt_fmt(item_fmt, NULL);
+                int32_t need = *(int32_t*)((uint8_t*)item_fmt + g_off_ifmt_value);
+                if (have < need) return 0;
+            }
+        }
+    }
+
+    // 2. Active date window: StartDate <= now < EndDate (ticks = lower 62 bits of System.DateTime.dateData)
+    if (g_mi_time_get_now && p_obj_unbox && g_off_ggib_start_dt && g_off_ggib_end_dt) {
+        void* boxed_now = invoke_0(g_mi_time_get_now, NULL);
+        if (boxed_now) {
+            uint64_t now_ticks   = (*(uint64_t*)p_obj_unbox(boxed_now)) & 0x3FFFFFFFFFFFFFFFULL;
+            uint64_t start_ticks = (*(uint64_t*)((uint8_t*)info + g_off_ggib_start_dt)) & 0x3FFFFFFFFFFFFFFFULL;
+            uint64_t end_ticks   = (*(uint64_t*)((uint8_t*)info + g_off_ggib_end_dt)) & 0x3FFFFFFFFFFFFFFFULL;
+            if (start_ticks > now_ticks) return 0;
+            if (end_ticks <= now_ticks) return 0;
+        }
+    }
+
+    // 3. Free gacha roll right check
+    if (g_off_ggib_is_free && p_guc_chk_free) {
+        if (*(uint8_t*)((uint8_t*)info + g_off_ggib_is_free)) {
+            if (!p_guc_chk_free(info, NULL)) return 0;
+        }
+    }
+
+    // 4. Tutorial end period check
+    if (g_off_ggib_period && p_tuc_within_per) {
+        int32_t per = *(int32_t*)((uint8_t*)info + g_off_ggib_period);
+        if (!p_tuc_within_per(per, NULL)) return 0;
+    }
+
+    // 5. Appear gacha group check
+    if (p_guc_get_appear) {
+        if (!p_guc_get_appear(gacha_group_id, 0, NULL)) return 0;
+    }
+
+    // 6. Offline Gacha Finder whitelist (bypass completely during tutorial)
+    if (g_gch_is_filtered && g_gch_active_sorted_cnt > 0 && (!p_gch_tut_is_playing || !p_gch_tut_is_playing(NULL))) {
+        char gid[GCH_ID_STRIDE];
+        hook_common_str_to_utf8(gacha_group_id, gid, sizeof(gid));
+        if (!is_in_sorted_list(gid, (const char*)g_gch_active_sorted, g_gch_active_sorted_cnt, GCH_ID_STRIDE)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void hook_TMP_InputField_SendOnSubmit(void* self, void* method) {
+    (void)method;
+    if (!self) return;
+    if (self == g_gch_search_input && g_gch_panel_open) {
+        gacha_read_input_to_var();
+        g_gch_page = 1;
+        g_gch_ver_picker_mode = 0;
+        gacha_sync_state(0, 1, 0);
+        gacha_refresh_ui_labels();
+        return;
+    }
+    if (!g_off_tmp_inp_on_sub || !g_off_tmp_inp_text || !p_object_get_class) return;
+    void* on_sub = *(void**)((uint8_t*)self + g_off_tmp_inp_on_sub);
+    if (!on_sub) return;
+    void* ev_cls = p_object_get_class(on_sub);
+    void* m_inv = ev_cls ? p_class_get_method_from_name(ev_cls, "Invoke", 1) : NULL;
+    if (!m_inv) return;
+    void* txt = *(void**)((uint8_t*)self + g_off_tmp_inp_text);
+    invoke_1(m_inv, on_sub, txt);
+}
+
+static void hook_TMP_InputField_SendOnEndEdit(void* self, void* method) {
+    (void)method;
+    if (!self) return;
+    if (self == g_gch_search_input && g_gch_panel_open) {
+        gacha_read_input_to_var();
+        g_gch_page = 1;
+        g_gch_ver_picker_mode = 0;
+        gacha_sync_state(0, 1, 0);
+        gacha_refresh_ui_labels();
+        return;
+    }
+    if (!g_off_tmp_inp_on_end || !g_off_tmp_inp_text || !p_object_get_class) return;
+    void* on_end = *(void**)((uint8_t*)self + g_off_tmp_inp_on_end);
+    if (!on_end) return;
+    void* ev_cls = p_object_get_class(on_end);
+    void* m_inv = ev_cls ? p_class_get_method_from_name(ev_cls, "Invoke", 1) : NULL;
+    if (!m_inv) return;
+    void* txt = *(void**)((uint8_t*)self + g_off_tmp_inp_text);
+    invoke_1(m_inv, on_end, txt);
+}
+
 // ---- 9. Unified Click Action Dispatcher ----
 
 static void dispatch_injected_click(int action, int arg) {
@@ -2599,6 +3787,142 @@ static void dispatch_injected_click(int action, int arg) {
         }
         break;
     }
+    case ACT_GCH_TOGGLE_PANEL:
+        if (!g_gch_panel_open) {
+            g_gch_page = 1;
+            g_gch_ver_picker_mode = 0;
+            gacha_sync_state(1, 0, 0);
+            set_gacha_modal_visible(1);
+        } else {
+            set_gacha_modal_visible(0);
+        }
+        break;
+    case ACT_GCH_CLOSE_PANEL:
+        if (g_gch_order_dirty) {
+            g_gch_order_dirty = 0;
+            gacha_rebuild_left_and_jump(NULL);
+        } else {
+            set_gacha_modal_visible(0);
+        }
+        break;
+    case ACT_GCH_SEARCH:
+        gacha_read_input_to_var();
+        g_gch_page = 1;
+        g_gch_ver_picker_mode = 0;
+        gacha_sync_state(0, 1, 0);
+        gacha_refresh_ui_labels();
+        break;
+    case ACT_GCH_CLEAR_Q:
+        g_gch_q[0] = '\0';
+        gacha_sync_input_from_var();
+        g_gch_page = 1;
+        g_gch_ver_picker_mode = 0;
+        gacha_sync_state(0, 1, 0);
+        gacha_refresh_ui_labels();
+        break;
+    case ACT_GCH_CYCLE_SORT:
+        if (strcmp(g_gch_sort, "default") == 0)      snprintf(g_gch_sort, sizeof(g_gch_sort), "newest");
+        else if (strcmp(g_gch_sort, "newest") == 0)  snprintf(g_gch_sort, sizeof(g_gch_sort), "oldest");
+        else if (strcmp(g_gch_sort, "oldest") == 0)  snprintf(g_gch_sort, sizeof(g_gch_sort), "pinned");
+        else                                         snprintf(g_gch_sort, sizeof(g_gch_sort), "default");
+        g_gch_page = 1;
+        g_gch_ver_picker_mode = 0;
+        gacha_sync_state(0, 1, 0);
+        gacha_refresh_ui_labels();
+        break;
+    case ACT_GCH_RESET:
+        gacha_post_apply(1);
+        gacha_sync_input_from_var();
+        g_gch_page = 1;
+        g_gch_ver_picker_mode = 0;
+        gacha_sync_state(1, 1, 0);
+        gacha_rebuild_left_and_jump(NULL);
+        break;
+    case ACT_GCH_SET_CAT:
+        snprintf(g_gch_cat, sizeof(g_gch_cat), "%s", gacha_cat_code(arg));
+        g_gch_page = 1;
+        g_gch_ver_picker_mode = 0;
+        gacha_sync_state(0, 1, 0);
+        gacha_refresh_ui_labels();
+        break;
+    case ACT_GCH_SET_VER_QUICK:
+        snprintf(g_gch_ver, sizeof(g_gch_ver), "%s", gacha_vquick_code(arg));
+        g_gch_page = 1;
+        g_gch_ver_picker_mode = 0;
+        gacha_sync_state(0, 1, 0);
+        gacha_refresh_ui_labels();
+        break;
+    case ACT_GCH_TOGGLE_VER_PICKER:
+        g_gch_ver_picker_mode = !g_gch_ver_picker_mode;
+        if (g_gch_ver_picker_mode && g_gch_vers_cnt == 0) {
+            gacha_sync_state(0, 0, 0);
+        }
+        gacha_refresh_ui_labels();
+        break;
+    case ACT_GCH_PICK_VER: {
+        int idx = g_gch_ver_page * 20 + arg;
+        if (idx >= 0 && idx < g_gch_vers_cnt) {
+            snprintf(g_gch_ver, sizeof(g_gch_ver), "%s", g_gch_vers[idx].v);
+            g_gch_ver_picker_mode = 0;
+            g_gch_page = 1;
+            gacha_sync_state(0, 1, 0);
+            gacha_refresh_ui_labels();
+        }
+        break;
+    }
+    case ACT_GCH_PREV_PAGE:
+        if (g_gch_ver_picker_mode) {
+            if (g_gch_ver_page > 0) g_gch_ver_page--;
+            gacha_refresh_ui_labels();
+        } else {
+            if (g_gch_page > 1) {
+                g_gch_page--;
+                gacha_sync_state(0, 1, 0);
+                gacha_refresh_ui_labels();
+            }
+        }
+        break;
+    case ACT_GCH_NEXT_PAGE:
+        if (g_gch_ver_picker_mode) {
+            if ((g_gch_ver_page + 1) * 20 < g_gch_vers_cnt) g_gch_ver_page++;
+            gacha_refresh_ui_labels();
+        } else {
+            if (g_gch_page < g_gch_pages) {
+                g_gch_page++;
+                gacha_sync_state(0, 1, 0);
+                gacha_refresh_ui_labels();
+            }
+        }
+        break;
+    case ACT_GCH_TOGGLE_PIN:
+        if (arg >= 0 && arg < g_gch_items_cnt) {
+            gacha_post_pin(g_gch_items[arg].id);
+            g_gch_order_dirty = 1;
+            gacha_sync_state(0, 1, 0);
+            gacha_refresh_ui_labels();
+        }
+        break;
+    case ACT_GCH_PICK_ROW:
+        if (arg >= 0 && arg < g_gch_items_cnt) {
+            char target_id[48];
+            snprintf(target_id, sizeof(target_id), "%s", g_gch_items[arg].id);
+            g_gch_order_dirty = 0;
+            gacha_read_input_to_var();
+            gacha_post_apply(0);
+            gacha_rebuild_left_and_jump(target_id);
+        }
+        break;
+    case ACT_GCH_APPLY_LEFT:
+        if (g_gch_ver_picker_mode) {
+            g_gch_ver_picker_mode = 0;
+            gacha_refresh_ui_labels();
+        } else if (g_gch_total > 0) {
+            g_gch_order_dirty = 0;
+            gacha_read_input_to_var();
+            gacha_post_apply(0);
+            gacha_rebuild_left_and_jump(NULL);
+        }
+        break;
     }
 }
 
@@ -2681,8 +4005,9 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
         if (fs) g_off_btn_suspend = p_field_get_offset(fs);
         if (ft) g_off_btn_state = p_field_get_offset(ft);
         if (fe) g_off_btn_short_ev = p_field_get_offset(fe);
-        g_mi_btn_set_text_all = p_class_get_method_from_name(cls_abs, "SetTextAll", 1);
-        g_mi_btn_play_se      = p_class_get_method_from_name(cls_abs, "PlayButtonPressedSe", 0);
+        g_mi_btn_set_text_all  = p_class_get_method_from_name(cls_abs, "SetTextAll", 1);
+        g_mi_btn_change_normal = p_class_get_method_from_name(cls_abs, "ChangeNormal", 0);
+        g_mi_btn_play_se       = p_class_get_method_from_name(cls_abs, "PlayButtonPressedSe", 0);
         g_mi_btn_get_short    = p_class_get_method_from_name(cls_abs, "get_onShortPointerClick", 0);
         void* m_inv = p_class_get_method_from_name(cls_abs, "InvokeOnShortPointerClick", 0);
         if (m_inv && *(void**)m_inv && g_mi_btn_get_short) {
@@ -3242,6 +4567,191 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
             }
         }
         plat_log("[v6ui] Hooked MissionUseCase Disp -> true, keepCompletedLimited=%d (0 red dots)", patched_lm_keep);
+    }
+
+    // 7. In-Game Gacha Finder, Exact-Version Filter (133 versions), Instant Jump & Pin
+    {
+        if (core_img) {
+            void* cls_res = p_class_from_name(core_img, "UnityEngine", "Resources");
+            if (cls_res) {
+                g_mi_res_load2 = p_class_get_method_from_name(cls_res, "Load", 2);
+            }
+            void* cls_tr2 = p_class_from_name(core_img, "UnityEngine", "Transform");
+            if (cls_tr2) g_mi_tr_find = p_class_get_method_from_name(cls_tr2, "Find", 1);
+            void* cls_ueb = p_class_from_name(core_img, "UnityEngine.Events", "UnityEventBase");
+            if (cls_ueb) g_mi_ueb_remove_all = p_class_get_method_from_name(cls_ueb, "RemoveAllListeners", 0);
+        }
+
+        if (tmp_img) {
+            g_cls_tmp_input = p_class_from_name(tmp_img, "TMPro", "TMP_InputField");
+            if (g_cls_tmp_input) {
+                g_mi_tmp_inp_get_text = p_class_get_method_from_name(g_cls_tmp_input, "get_text", 0);
+                g_mi_tmp_inp_set_text = p_class_get_method_from_name(g_cls_tmp_input, "set_text", 1);
+                void* f;
+                if ((f = p_class_get_field_from_name(g_cls_tmp_input, "m_Text")))           g_off_tmp_inp_text   = p_field_get_offset(f);
+                if ((f = p_class_get_field_from_name(g_cls_tmp_input, "m_OnEndEdit")))      g_off_tmp_inp_on_end = p_field_get_offset(f);
+                if ((f = p_class_get_field_from_name(g_cls_tmp_input, "m_OnSubmit")))       g_off_tmp_inp_on_sub = p_field_get_offset(f);
+                if ((f = p_class_get_field_from_name(g_cls_tmp_input, "m_OnValueChanged"))) g_off_tmp_inp_on_chg = p_field_get_offset(f);
+                if ((f = p_class_get_field_from_name(g_cls_tmp_input, "m_Placeholder")))    g_off_tmp_inp_ph     = p_field_get_offset(f);
+                if ((f = p_class_get_field_from_name(g_cls_tmp_input, "m_CharacterLimit"))) g_off_tmp_inp_limit  = p_field_get_offset(f);
+                void* m_end = p_class_get_method_from_name(g_cls_tmp_input, "SendOnEndEdit", 0);
+                if (m_end && *(void**)m_end && g_off_tmp_inp_on_end && g_off_tmp_inp_text) {
+                    int ok = plat_patch_jmp(*(void**)m_end, (void*)hook_TMP_InputField_SendOnEndEdit);
+                    plat_log("[v6ui] Hooked TMP_InputField.SendOnEndEdit ok=%d", ok);
+                }
+                void* m_sub = p_class_get_method_from_name(g_cls_tmp_input, "SendOnSubmit", 0);
+                if (m_sub && *(void**)m_sub && g_off_tmp_inp_on_sub && g_off_tmp_inp_text) {
+                    int ok = plat_patch_jmp(*(void**)m_sub, (void*)hook_TMP_InputField_SendOnSubmit);
+                    plat_log("[v6ui] Hooked TMP_InputField.SendOnSubmit ok=%d", ok);
+                }
+            }
+        }
+
+        void* cls_dsu_g = p_class_from_name(app_img, "Domains.Utility.DataStore", "DataStoreUtility");
+        void* cls_ggds  = p_class_from_name(app_img, "Domains.Master.DataStore", "GachaGroupDataStore");
+        void* cls_ggib  = p_class_from_name(app_img, "Domains.Master.Model", "GachaGroupInfoBase");
+        void* cls_grc   = p_class_from_name(app_img, "Domains.Master.Model", "GachaReleaseConditionBase");
+        void* cls_ifmt  = p_class_from_name(app_img, "Domains.Master.Model", "ItemFormat");
+        void* cls_iuc   = p_class_from_name(app_img, "Domains.UseCase.Item", "ItemUseCase");
+        void* cls_tuc   = p_class_from_name(app_img, "Domains.UseCase.Tutorial", "TutorialUseCase");
+        void* cls_tu    = p_class_from_name(app_img, "Common.Utils", "TimeUtility");
+        void* cls_guc   = p_class_from_name(app_img, "Domains.UseCase.Gacha", "GachaUseCase");
+
+        if (cls_dsu_g) {
+            void* m = p_class_get_method_from_name(cls_dsu_g, "GetGachaGroupDataStore", 0);
+            if (m && *(void**)m) p_dsu_get_gacha_ds = (fn_dsu_getter)(*(void**)m);
+        }
+        if (cls_ggds) {
+            void* m = p_class_get_method_from_name(cls_ggds, "GetGachaGroupInfoBase", 1);
+            if (m && *(void**)m) p_gds_get_info = (fn_gds_get_info)(*(void**)m);
+        }
+        if (cls_ggib) {
+            void* f;
+            if ((f = p_class_get_field_from_name(cls_ggib, "Order")))            g_off_ggib_order    = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ggib, "GachaTabName")))     g_off_ggib_tab_name = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ggib, "ReleaseCondition"))) g_off_ggib_rel_cond = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ggib, "StartDate")))        g_off_ggib_start_dt = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ggib, "EndDate")))          g_off_ggib_end_dt   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ggib, "PeriodDay")))        g_off_ggib_period   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_ggib, "IsFree")))           g_off_ggib_is_free  = p_field_get_offset(f);
+        }
+        if (cls_grc) {
+            void* f1 = p_class_get_field_from_name(cls_grc, "_releaseConditionType");
+            void* f2 = p_class_get_field_from_name(cls_grc, "_item");
+            if (f1) g_off_grc_type = p_field_get_offset(f1);
+            if (f2) g_off_grc_item = p_field_get_offset(f2);
+        }
+        if (cls_ifmt) {
+            void* f = p_class_get_field_from_name(cls_ifmt, "Value");
+            if (f) g_off_ifmt_value = p_field_get_offset(f);
+        }
+        if (cls_iuc) {
+            void* m = find_method_by_param_substr(cls_iuc, "GetUserItemCount", 1, "ItemFormat");
+            if (m && *(void**)m) p_iuc_get_cnt_fmt = (fn_iuc_get_cnt_fmt)(*(void**)m);
+        }
+        if (cls_tuc) {
+            void* m1 = p_class_get_method_from_name(cls_tuc, "IsPlaying", 0);
+            void* m2 = p_class_get_method_from_name(cls_tuc, "IsWithinPeriodTutorialEndTime", 1);
+            if (m1 && *(void**)m1) p_gch_tut_is_playing = (fn_tuc_is_playing)(*(void**)m1);
+            if (m2 && *(void**)m2) p_tuc_within_per     = (fn_tuc_within_per)(*(void**)m2);
+        }
+        if (cls_tu) {
+            g_mi_time_get_now = p_class_get_method_from_name(cls_tu, "GetCurrentDateTime", 0);
+        }
+        if (cls_guc) {
+            void* m_cf = p_class_get_method_from_name(cls_guc, "CheckFreeGachaTryRollRight", 1);
+            void* m_ga = p_class_get_method_from_name(cls_guc, "GetAppearGachaGroup", 2);
+            void* m_ir = p_class_get_method_from_name(cls_guc, "IsReleasedGachaGroup", 1);
+            if (m_cf && *(void**)m_cf) p_guc_chk_free   = (fn_guc_chk_free)(*(void**)m_cf);
+            if (m_ga && *(void**)m_ga) p_guc_get_appear = (fn_guc_get_appear)(*(void**)m_ga);
+            if (m_ir && *(void**)m_ir && p_dsu_get_gacha_ds && p_gds_get_info) {
+                int ok = plat_patch_jmp(*(void**)m_ir, (void*)hook_GachaUseCase_IsReleasedGachaGroup);
+                plat_log("[v6ui] Hooked GachaUseCase.IsReleasedGachaGroup ok=%d", ok);
+            }
+        }
+
+        void* cls_gpb   = p_class_from_name(app_img, "Alter.UI", "GachaPageBehaviour");
+        void* cls_gdv   = p_class_from_name(app_img, "Alter.UI", "GachaPageDetailGroupView");
+        void* cls_glv   = p_class_from_name(app_img, "Alter.UI", "GachaListView");
+        void* cls_glvim = p_class_from_name(app_img, "Alter.UI", "GachaListViewItemModel");
+        void* cls_pcb   = p_class_from_name(app_img, "Base.Component", "PageComponentBehaviour");
+        void* cls_bko   = p_class_from_name(app_img, "BackKey", "BackKeyObserver");
+        void* cls_scr   = p_class_from_name(app_img, "FancyScrollView", "Scroller");
+
+        if (cls_pcb) {
+            void* f = p_class_get_field_from_name(cls_pcb, "_backKeyObserver");
+            if (f) g_off_pcb_backkey_obs = p_field_get_offset(f);
+        }
+        if (cls_bko) {
+            void* f = p_class_get_field_from_name(cls_bko, "m_onBackKey");
+            if (f) g_off_bko_on_backkey = p_field_get_offset(f);
+        }
+        if (cls_gdv) {
+            void* f1 = p_class_get_field_from_name(cls_gdv, "gachaDetailButton");
+            void* f2 = p_class_get_field_from_name(cls_gdv, "pickUpDetailButton");
+            void* f3 = p_class_get_field_from_name(cls_gdv, "gachaHistoryButton");
+            if (f1) g_off_gdv_detail_btn = p_field_get_offset(f1);
+            if (f2) g_off_gdv_pickup_btn = p_field_get_offset(f2);
+            if (f3) g_off_gdv_hist_btn   = p_field_get_offset(f3);
+        }
+        if (cls_glv) {
+            void* f = p_class_get_field_from_name(cls_glv, "scroller");
+            if (f) g_off_glv_scroller = p_field_get_offset(f);
+            g_mi_glv_update_sel = p_class_get_method_from_name(cls_glv, "UpdateSelection", 1);
+        }
+        if (cls_glvim) {
+            void* f = p_class_get_field_from_name(cls_glvim, "<GachaGroupId>k__BackingField");
+            if (f) g_off_glvim_gid = p_field_get_offset(f);
+        }
+        if (cls_scr) {
+            g_mi_scroller_jumpto = p_class_get_method_from_name(cls_scr, "JumpTo", 1);
+        }
+        if (cls_gpb) {
+            void* f;
+            if ((f = p_class_get_field_from_name(cls_gpb, "gachaBannerListView")))             g_off_gpb_listview      = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_gpb, "_gachaPageDetailGroupView")))       g_off_gpb_detail_view   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_gpb, "_gachaBannerViewItemModelList")))   g_off_gpb_banner_models = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_gpb, "_gachaGroupId")))                   g_off_gpb_gid           = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_gpb, "_tabName")))                        g_off_gpb_tab_name      = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_gpb, "_currentBannerIndex")))             g_off_gpb_cur_idx       = p_field_get_offset(f);
+
+            g_mi_gch_setup       = p_class_get_method_from_name(cls_gpb, "Setup", 0);
+            g_mi_gch_setup_group = p_class_get_method_from_name(cls_gpb, "SetupGachaGroup", 0);
+            g_mi_gch_update_cat  = p_class_get_method_from_name(cls_gpb, "UpdateCategoryList", 0);
+            g_mi_gch_save_new    = p_class_get_method_from_name(cls_gpb, "SaveNewIconDisplayed", 1);
+            g_mi_gch_update_hdr  = p_class_get_method_from_name(cls_gpb, "UpdateHeader", 1);
+
+            if (p_cls_get_nested && p_cls_get_name) {
+                void* niter = NULL;
+                void* ncls = NULL;
+                while ((ncls = p_cls_get_nested(cls_gpb, &niter)) != NULL) {
+                    const char* nn = p_cls_get_name(ncls);
+                    if (!nn) continue;
+                    if (strncmp(nn, "<OnLoaded>d__", 13) == 0) {
+                        g_cls_gch_onloaded = ncls;
+                    } else if (strncmp(nn, "<Close>d__", 10) == 0) {
+                        g_cls_gch_close = ncls;
+                        void* ft = p_class_get_field_from_name(ncls, "<>4__this");
+                        if (ft) g_off_gch_close_this = p_field_get_offset(ft);
+                    }
+                }
+            }
+
+            void* m_ol = p_class_get_method_from_name(cls_gpb, "OnLoaded", 0);
+            void* m_uc = g_mi_gch_update_cat;
+            void* m_cl = p_class_get_method_from_name(cls_gpb, "Close", 0);
+            int ok_ol = 0, ok_uc = 0, ok_cl = 0;
+            if (m_ol && *(void**)m_ol && g_cls_gch_onloaded) {
+                ok_ol = plat_patch_jmp(*(void**)m_ol, (void*)hook_GachaPageBehaviour_OnLoaded);
+            }
+            if (m_uc && *(void**)m_uc && g_mi_gch_save_new && g_mi_gch_update_hdr) {
+                ok_uc = plat_patch_jmp(*(void**)m_uc, (void*)hook_GachaPageBehaviour_UpdateCategoryList);
+            }
+            if (m_cl && *(void**)m_cl && g_cls_gch_close && g_off_gch_close_this) {
+                ok_cl = plat_patch_jmp(*(void**)m_cl, (void*)hook_GachaPageBehaviour_Close);
+            }
+            plat_log("[v6ui] Hooked GachaPageBehaviour.{OnLoaded=%d,UpdateCategoryList=%d,Close=%d}", ok_ol, ok_uc, ok_cl);
+        }
     }
 }
 

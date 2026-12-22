@@ -77,6 +77,16 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--primary);cursor:p
 .toast.show{opacity:1}
 .logbox{font-family:ui-monospace,Consolas,monospace;font-size:12px;max-height:180px;overflow:auto;background:var(--surface-alt);border-radius:10px;padding:10px}
 .mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--muted);word-break:break-all}
+.gf-bar{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+.gf-list{max-height:280px;overflow:auto;border:1px solid var(--border);border-radius:10px;margin:10px 0;background:var(--bg)}
+.gf-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-bottom:1px solid var(--border);background:var(--surface)}
+.gf-row:last-child{border-bottom:none}
+.gf-main{min-width:0;flex:1}
+.gf-name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gf-sub{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gf-acts{display:flex;gap:5px;flex-shrink:0}
+.star-btn{border:1px solid var(--border);background:var(--surface);color:var(--muted);border-radius:8px;padding:4px 9px;font-size:14px;cursor:pointer}
+.star-btn.on{background:#fef3c7;border-color:#e6a23c;color:#b45309}
 </style>
 </head>
 <body>
@@ -153,6 +163,31 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--primary);cursor:p
       <div class="row"><span data-i18n="toggle_auto_download">On-demand Audio / Video</span><input type="checkbox" id="t-autodl" onchange="saveCfg()"></div>
     </div>
     <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px">
+        <h2 style="margin:0" data-i18n="section_gacha_finder">Gacha Finder, Version Filter & Pins</h2>
+        <span class="tag" id="gf-summary">-</span>
+      </div>
+      <input class="input" id="gf-q" oninput="onGachaFilterInput()" placeholder="Search pool, character, version (e.g. 1.2.0 / 4.3.0)..." />
+      <div class="seg" id="gf-cats" style="margin-top:9px"></div>
+      <div class="gf-bar">
+        <select class="input" id="gf-ver" onchange="onGachaFilterChange()"></select>
+        <select class="input" id="gf-sort" onchange="onGachaFilterChange()">
+          <option value="default" data-i18n="gacha_sort_default">Default Order</option>
+          <option value="newest" data-i18n="gacha_sort_newest">Newest Version</option>
+          <option value="oldest" data-i18n="gacha_sort_oldest">Oldest Version</option>
+          <option value="pinned" data-i18n="gacha_sort_pinned">Pinned Only</option>
+        </select>
+      </div>
+      <div class="gf-list" id="gf-list"></div>
+      <div class="btn-row" style="justify-content:space-between;align-items:center">
+        <div class="btn-row">
+          <button class="btn btn-primary btn-sm" style="width:auto" onclick="applyGachaPrefs()" data-i18n="gacha_btn_apply">Apply to In-Game List</button>
+          <button class="btn btn-tonal btn-sm" onclick="resetGachaPrefs()" data-i18n="gacha_btn_reset">Reset Filter</button>
+        </div>
+        <span class="mono" id="gf-jump-badge"></span>
+      </div>
+    </div>
+    <div class="card">
       <h2 data-i18n="section_network">Private Server</h2>
       <div class="inline-form">
         <input class="input" id="social-url" placeholder="https://..." />
@@ -200,6 +235,7 @@ input[type=checkbox]{width:18px;height:18px;accent-color:var(--primary);cursor:p
 <div class="toast" id="toast"></div>
 <script>
 let state = null, dict = {}, lastSlotsSig = '', pendingImportSlot = '';
+let gfCatalog = null, gfLangLoaded = '', gfCat = '', gfVer = '', gfSort = 'default', gfQ = '', gfPinned = [], gfJump = '', gfLimit = 60, gfInitialized = false;
 function escHtml(s){return String(s||'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmtBytes(n){
   if(!n) return '0 B';
@@ -272,6 +308,187 @@ async function refresh(){
   renderPacks(state.packs);
   const lb = document.getElementById('logbox');
   lb.innerHTML = (state.logs||[]).slice(-30).reverse().map(x=>x.time+' '+x.method+' '+x.path+' ['+x.status+']').join('<br>');
+  if(!gfCatalog || gfLangLoaded !== c.language){ loadGachaCatalog(); }
+}
+const GF_CAT_LIST = [
+  ['','gacha_cat_all','All'],['free','gacha_cat_free','Free'],['npick','gacha_cat_npick','New'],
+  ['select','gacha_cat_select','Select'],['pick','gacha_cat_pick','Rerun'],['step','gacha_cat_step','STEP'],
+  ['ticket','gacha_cat_ticket','Ticket'],['sp','gacha_cat_sp','Special']
+];
+function gfNormText(s){
+  let out = '';
+  for(const ch of String(s||'')){
+    const cp = ch.charCodeAt(0);
+    if(cp === 0x3000) out += ' ';
+    else if(cp >= 0xFF01 && cp <= 0xFF5E) out += String.fromCharCode(cp - 0xFEE0).toLowerCase();
+    else out += ch.toLowerCase();
+  }
+  return out.trim();
+}
+function gfPoolName(p){
+  const l = (gfCatalog && gfCatalog.lang) || 'ja';
+  if(l==='zh-TW') return p.name_tw || p.name_ja || p.id;
+  if(l==='en') return p.name_en || p.name_ja || p.id;
+  return p.name_ja || p.name_tw || p.id;
+}
+function gfCharNames(p){
+  if(!gfCatalog || !gfCatalog.chars || !p.char_ids) return '';
+  const l = gfCatalog.lang || 'ja';
+  const k = l==='zh-TW' ? 'tw' : (l==='en' ? 'en' : 'ja');
+  return p.char_ids.slice(0,3).map(id=>(gfCatalog.chars[id]&&gfCatalog.chars[id][k])||id).join(' / ');
+}
+function gfMatchVer(p, vf){
+  const v = gfNormText(vf).replace(/^v/,'');
+  if(!v || v==='all') return true;
+  if(/^[1-4]\.x$/.test(v)) return p.major === parseInt(v[0],10);
+  if(/^\d+\.\d+\.\d+$/.test(v)) return p.version === v;
+  if(/^\d+\.\d+$/.test(v)) return p.version === v || p.version.startsWith(v+'.');
+  return p.version.includes(v);
+}
+function gfMatchQ(p, q){
+  const nq = gfNormText(q);
+  if(!nq) return true;
+  for(const tok of nq.split(/\s+/)){
+    if(/^v?\d+\.\d+\.\d+$/.test(tok) || /^v?[1-4]\.x$/.test(tok)){
+      if(!gfMatchVer(p, tok)) return false;
+      continue;
+    }
+    if(!p._blob.includes(tok)) return false;
+  }
+  return true;
+}
+async function loadGachaCatalog(){
+  try{
+    const r = await fetch('/console/api/gacha/catalog');
+    if(!r.ok) return;
+    gfCatalog = await r.json();
+    gfLangLoaded = gfCatalog.lang || 'ja';
+    const catAlias = {free:'free 無料 免費 免费',npick:'npick 新キャラ 新角色 新角 new',select:'select 選べる 自選 自选',pick:'pick 復刻 复刻 精選 精选',step:'step ステップ 階梯 阶梯',ticket:'ticket チケット 票券',sp:'sp 特殊 特別 special',other:'other 常駐 プレミアム'};
+    for(const p of (gfCatalog.pools||[])){
+      const chAll = (p.char_ids||[]).map(id=>{const c=gfCatalog.chars[id]; return c?(c.ja+' '+c.tw+' '+c.en):'';}).join(' ');
+      p._blob = gfNormText([p.id, p.version, p.start_date, catAlias[p.cat]||p.cat, p.name_ja, p.name_tw, p.name_en, chAll].join(' '));
+    }
+    const pr = gfCatalog.prefs || {};
+    if(!gfInitialized){
+      gfCat = pr.cat || ''; gfVer = pr.ver || ''; gfSort = pr.sort || 'default'; gfQ = pr.q || '';
+      gfInitialized = true;
+    }
+    gfPinned = Array.isArray(pr.pinned_ids) ? pr.pinned_ids.slice() : [];
+    gfJump = pr.jump_target_id || '';
+    renderGachaControls();
+    renderGachaList();
+  }catch(e){}
+}
+function renderGachaControls(){
+  if(!gfCatalog) return;
+  const qi = document.getElementById('gf-q');
+  if(qi && document.activeElement !== qi){
+    qi.value = gfQ;
+    qi.placeholder = dict.gacha_search_placeholder || qi.placeholder;
+  }
+  const catsEl = document.getElementById('gf-cats');
+  if(catsEl){
+    catsEl.innerHTML = GF_CAT_LIST.map(([code,k,def])=>
+      '<button class="chip'+(gfCat===code?' active':'')+'" style="padding:5px 10px;font-size:12px" onclick="setGachaCat(\''+code+'\')">'+escHtml(dict[k]||def)+'</button>'
+    ).join('');
+  }
+  const vs = document.getElementById('gf-ver');
+  if(vs){
+    let html = '<option value="">'+escHtml(dict.gacha_ver_all||'All Versions')+' ('+(gfCatalog.total_all||0)+')</option>';
+    html += '<optgroup label="'+escHtml(dict.gacha_ver_group_major||'Major Era')+'">';
+    for(const mj of [4,3,2,1]){
+      const cnt = (gfCatalog.pools||[]).filter(p=>p.major===mj).length;
+      html += '<option value="'+mj+'.x">v'+mj+'.x ('+cnt+')</option>';
+    }
+    html += '</optgroup><optgroup label="'+escHtml(dict.gacha_ver_group_exact||'Exact Version')+'">';
+    for(const ve of (gfCatalog.versions||[])){
+      html += '<option value="'+escHtml(ve.v)+'">v'+escHtml(ve.v)+' ('+ve.c+')</option>';
+    }
+    html += '</optgroup>';
+    vs.innerHTML = html;
+    vs.value = gfVer;
+  }
+  const ss = document.getElementById('gf-sort');
+  if(ss) ss.value = gfSort || 'default';
+}
+function setGachaCat(c){ gfCat = c; gfLimit = 60; renderGachaControls(); renderGachaList(); }
+function onGachaFilterInput(){ gfQ = document.getElementById('gf-q').value || ''; gfLimit = 60; renderGachaList(); }
+function onGachaFilterChange(){
+  gfVer = document.getElementById('gf-ver').value || '';
+  gfSort = document.getElementById('gf-sort').value || 'default';
+  gfLimit = 60;
+  renderGachaList();
+}
+function gfFilteredPools(){
+  if(!gfCatalog) return [];
+  const pinRank = {}; gfPinned.forEach((id,i)=>{pinRank[id]=i+1;});
+  const res = (gfCatalog.pools||[]).filter(p=>{
+    if(gfSort==='pinned' && !pinRank[p.id]) return false;
+    if(gfCat && p.cat !== gfCat) return false;
+    if(gfVer && !gfMatchVer(p, gfVer)) return false;
+    if(gfQ && !gfMatchQ(p, gfQ)) return false;
+    return true;
+  });
+  res.sort((a,b)=>{
+    const pa = pinRank[a.id]||0, pb = pinRank[b.id]||0;
+    if(pa !== pb){ if(pa && !pb) return -1; if(!pa && pb) return 1; return pa - pb; }
+    if(gfSort==='newest'){ if(a.ver_num!==b.ver_num) return b.ver_num-a.ver_num; if(a.start_date!==b.start_date) return a.start_date<b.start_date?1:-1; return b.order-a.order; }
+    if(gfSort==='oldest'){ if(a.ver_num!==b.ver_num) return a.ver_num-b.ver_num; if(a.start_date!==b.start_date) return a.start_date>b.start_date?1:-1; return b.order-a.order; }
+    return b.order - a.order;
+  });
+  return res;
+}
+function renderGachaList(){
+  if(!gfCatalog) return;
+  const list = gfFilteredPools();
+  const sum = document.getElementById('gf-summary');
+  if(sum) sum.textContent = list.length + ' / ' + (gfCatalog.total_all||0) + (gfPinned.length ? (' · ★'+gfPinned.length) : '');
+  const jb = document.getElementById('gf-jump-badge');
+  if(jb) jb.textContent = gfJump ? ('→ ' + gfJump) : '';
+  const el = document.getElementById('gf-list');
+  if(!el) return;
+  const pinSet = new Set(gfPinned);
+  const jumpLbl = dict.gacha_btn_jump || 'Jump';
+  const slice = list.slice(0, gfLimit);
+  let html = slice.map(p=>{
+    const pinned = pinSet.has(p.id);
+    const ch = gfCharNames(p);
+    return '<div class="gf-row">'
+      + '<div class="gf-main"><div class="gf-name"><span class="tag" style="margin-right:6px">v'+escHtml(p.version)+'</span>'+escHtml(gfPoolName(p))+'</div>'
+      + '<div class="gf-sub">'+escHtml(p.id)+(ch?(' · '+escHtml(ch)):'')+'</div></div>'
+      + '<div class="gf-acts">'
+      + '<button class="star-btn'+(pinned?' on':'')+'" onclick="toggleGachaPin(\''+escHtml(p.id)+'\')">'+(pinned?'★':'☆')+'</button>'
+      + '<button class="btn btn-tonal btn-sm" onclick="jumpGachaPool(\''+escHtml(p.id)+'\')">'+escHtml(jumpLbl)+'</button>'
+      + '</div></div>';
+  }).join('');
+  if(list.length > gfLimit){
+    html += '<div style="padding:8px;text-align:center"><button class="btn btn-tonal btn-sm" onclick="gfLimit+=80;renderGachaList()">+ '+(list.length-gfLimit)+'</button></div>';
+  }
+  el.innerHTML = html || '<div style="padding:18px;text-align:center;color:var(--muted);font-size:13px">0</div>';
+}
+async function toggleGachaPin(id){
+  const idx = gfPinned.indexOf(id);
+  if(idx >= 0) gfPinned.splice(idx, 1); else gfPinned.push(id);
+  await fetch('/console/api/gacha/prefs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({pinned_ids:gfPinned})});
+  renderGachaList();
+  toast(dict.msg_saved || 'Saved');
+}
+async function jumpGachaPool(id){
+  gfJump = id;
+  await fetch('/console/api/gacha/prefs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({cat:gfCat, ver:gfVer, sort:gfSort, q:gfQ, pinned_ids:gfPinned, jump_target_id:id})});
+  renderGachaList();
+  toast(dict.gacha_msg_jump_set || 'Jump target set');
+}
+async function applyGachaPrefs(){
+  await fetch('/console/api/gacha/prefs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({cat:gfCat, ver:gfVer, sort:gfSort, q:gfQ, pinned_ids:gfPinned})});
+  toast(dict.gacha_msg_applied || 'Applied');
+}
+async function resetGachaPrefs(){
+  gfCat = ''; gfVer = ''; gfSort = 'default'; gfQ = ''; gfJump = ''; gfLimit = 60;
+  await fetch('/console/api/gacha/prefs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({reset:true, jump_target_id:''})});
+  renderGachaControls();
+  renderGachaList();
+  toast(dict.gacha_msg_reset || 'Reset');
 }
 function renderSlots(slots){
   const sig = JSON.stringify(slots) + '|' + (dict.slot_active||'');

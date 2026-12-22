@@ -21,9 +21,15 @@ type Config struct {
 	UnlimitedStamina    bool   `json:"unlimited_stamina"`               // default true
 	ShowConsoleShortcut bool   `json:"show_console_shortcut"`           // Android in-game shortcut pill
 	AutoDownload        bool   `json:"auto_download"`                   // on-demand .lcpack fetch
-	AssetsBaseURL       string `json:"assets_base_url,omitempty"`       // override GitHub Release v6.0 base URL
-	SocialServerURL     string `json:"social_server_url,omitempty"`     // optional future private server for Friend/Guild/Chat/Ranking
-	RemoteServerURL     string `json:"remote_server_url,omitempty"`     // optional future full private server URL
+	AssetsBaseURL       string   `json:"assets_base_url,omitempty"`       // override GitHub Release v6.0 base URL
+	SocialServerURL     string   `json:"social_server_url,omitempty"`     // optional future private server for Friend/Guild/Chat/Ranking
+	RemoteServerURL     string   `json:"remote_server_url,omitempty"`     // optional future full private server URL
+	GachaFilterCategory string   `json:"gacha_filter_category,omitempty"` // "", "free", "npick", "select", "pick", "step", "ticket", "sp", "other"
+	GachaFilterVersion  string   `json:"gacha_filter_version,omitempty"`  // "", "1.x".."4.x", or exact version e.g. "1.2.0", "4.3.0"
+	GachaFilterQuery    string   `json:"gacha_filter_query,omitempty"`    // keyword (pool name / trilingual char name / version / date / ID; space=AND)
+	GachaSort           string   `json:"gacha_sort,omitempty"`            // "", "default", "newest", "oldest", "pinned"
+	GachaPinnedIDs      []string `json:"gacha_pinned_ids,omitempty"`      // ordered pinned gacha_group_id list
+	GachaJumpTargetID   string   `json:"gacha_jump_target_id,omitempty"`  // one-shot jump target set by console, consumed on entering Gacha page
 }
 
 func DefaultConfig(sysLang, sysConsoleLang string) Config {
@@ -126,6 +132,7 @@ type GameState struct {
 	Catalog      map[string]any
 	StatusTables *StatusTables  // exact JP 5.1.0 progression & status tables
 	Era          *EraCatalog    // auto-derived Guild Ex 1-57 schedules, char/equip/amulet versions, 125 events
+	GachaIdx     *GachaIndex    // auto-derived 976-pool trilingual + exact-version gacha finder index
 	Slots       *SlotsIndex    // multi-slot save manager index
 	GachaRatios map[string]any // bundled 92 live-captured official gacha providing ratios
 	ActiveBtl           map[string]string // battleId -> questId
@@ -207,6 +214,13 @@ func NewGameState(opts Options) (*GameState, error) {
 		var era EraCatalog
 		if json.Unmarshal(b, &era) == nil {
 			gs.Era = &era
+		}
+	}
+	if b, err := coreFS.ReadFile("seed", "gacha_index.json"); err == nil {
+		var gi GachaIndex
+		if json.Unmarshal(b, &gi) == nil {
+			gi.buildLookup()
+			gs.GachaIdx = &gi
 		}
 	}
 	if b, err := coreFS.ReadFile("seed", "gacha_ratios_bundle.json"); err == nil {

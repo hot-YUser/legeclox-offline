@@ -330,6 +330,10 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	p := r.URL.Path
+	if strings.HasPrefix(p, "/offline/gacha/") {
+		gs.handleOfflineGachaAPI(w, r)
+		return
+	}
 
 	switch p {
 	case "/offline/slot/active":

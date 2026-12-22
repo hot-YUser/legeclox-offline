@@ -113,6 +113,10 @@ def verify_masters():
     era = json.loads((REPO / "generated" / "seed" / "era_catalog.json").read_text(encoding="utf-8"))
     assert len(era.get("guild_ex_schedules", [])) == 60, "era_catalog.json must have 60 Guild Ex schedules"
     assert len(era.get("events", [])) >= 120, "era_catalog.json must have >=120 switchable events"
+    gi = json.loads((REPO / "generated" / "seed" / "gacha_index.json").read_text(encoding="utf-8"))
+    assert len(gi.get("pools", [])) >= 970, f"gacha_index.json too small: {len(gi.get('pools', []))}"
+    assert len(gi.get("versions", [])) >= 100, f"gacha_index.json versions too small: {len(gi.get('versions', []))}"
+    assert len(gi.get("chars", {})) >= 300, f"gacha_index.json chars too small: {len(gi.get('chars', {}))}"
     # Verify merged JP 5.1.0 master_reward entries (Ev115 + BoardGame_2026_10 gauge rewards) in all 3 master_load JSONs
     for suf in ("ja", "zh_tw", "en"):
         ml = json.loads((REPO / "generated" / "seed" / f"master_load_{suf}.json").read_text(encoding="utf-8"))
@@ -514,6 +518,7 @@ def verify_apks():
                 "assets/offline_master/master_en.zip",
                 "assets/offline_seed/full_max_user_data.json",
                 "assets/offline_seed/era_catalog.json",
+                "assets/offline_seed/gacha_index.json",
                 "assets/offline_seed/master_load_ja.json.gz",
                 "assets/offline_asset_union/fileInfo_dgs_ja.json",
                 "assets/offline_locales/zh-TW/console.json",

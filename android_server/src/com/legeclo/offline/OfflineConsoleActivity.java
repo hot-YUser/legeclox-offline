@@ -10,17 +10,24 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
+import android.widget.ArrayAdapter;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import org.json.JSONArray;
@@ -32,8 +39,12 @@ import java.io.InputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -600,6 +611,8 @@ public final class OfflineConsoleActivity extends Activity {
         addToggle(swCard, t("toggle_auto_download", "按需自動下載語音／影片"), "auto_download", true);
         body.addView(swCard);
 
+        body.addView(buildGachaNavigatorCard());
+
         LinearLayout netCard = ui.card(this);
         netCard.addView(ui.sectionTitle(this, t("section_network", "私服連線")));
         String curSocialUrl = cfgJson.optString("social_server_url", "").trim();
@@ -646,6 +659,365 @@ public final class OfflineConsoleActivity extends Activity {
         }
         clCard.addView(row);
         body.addView(clCard);
+    }
+
+    private LinearLayout buildGachaNavigatorCard() {
+        LinearLayout card = ui.card(this);
+        card.addView(ui.sectionTitle(this, t("section_gacha_finder", "轉蛋卡池導航與置頂")));
+
+        String curCat = cfgJson.optString("gacha_filter_category", "");
+        String curVer = cfgJson.optString("gacha_filter_version", "");
+        String curSort = cfgJson.optString("gacha_sort", "default");
+        String curQ = cfgJson.optString("gacha_filter_query", "");
+        String curJump = cfgJson.optString("gacha_jump_target_id", "");
+        JSONArray pins = cfgJson.optJSONArray("gacha_pinned_ids");
+        int pinCnt = pins != null ? pins.length() : 0;
+
+        List<String> parts = new ArrayList<>();
+        parts.add(curCat.isEmpty() ? t("gacha_cat_all", "全部") : gachaCatDisplay(curCat));
+        parts.add(curVer.isEmpty() ? t("gacha_ver_all", "全部版本") : ("v" + curVer));
+        parts.add(gachaSortDisplay(curSort));
+        if (!curQ.isEmpty()) parts.add("\"" + curQ + "\"");
+        if (pinCnt > 0) parts.add("★" + pinCnt);
+        if (!curJump.isEmpty()) parts.add("→ " + curJump);
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) sb.append(" · ");
+            sb.append(parts.get(i));
+        }
+
+        TextView sumTv = new TextView(this);
+        sumTv.setText(sb.toString());
+        sumTv.setTextColor(ui.onSurfaceVariant);
+        sumTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        sumTv.setPadding(0, 0, 0, ui.dp(10));
+        card.addView(sumTv);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button filterBtn = ui.tonalButton(this, t("gacha_btn_filter_settings", "篩選與版本／排序"));
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp1.rightMargin = ui.dp(8);
+        filterBtn.setLayoutParams(lp1);
+        filterBtn.setOnClickListener(v -> openGachaDialog(false));
+
+        Button searchBtn = ui.filledButton(this, t("gacha_btn_search_pin", "搜尋卡池與置頂"));
+        searchBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        searchBtn.setOnClickListener(v -> openGachaDialog(true));
+
+        btnRow.addView(filterBtn);
+        btnRow.addView(searchBtn);
+        card.addView(btnRow);
+        return card;
+    }
+
+    private String gachaCatDisplay(String code) {
+        if ("free".equals(code)) return t("gacha_cat_free", "免費");
+        if ("npick".equals(code)) return t("gacha_cat_npick", "新角");
+        if ("select".equals(code)) return t("gacha_cat_select", "自選");
+        if ("pick".equals(code)) return t("gacha_cat_pick", "復刻");
+        if ("step".equals(code)) return t("gacha_cat_step", "STEP");
+        if ("ticket".equals(code)) return t("gacha_cat_ticket", "票券");
+        if ("sp".equals(code)) return t("gacha_cat_sp", "特殊");
+        return t("gacha_cat_all", "全部");
+    }
+
+    private String gachaSortDisplay(String code) {
+        if ("newest".equals(code)) return t("gacha_sort_newest", "最新版本優先");
+        if ("oldest".equals(code)) return t("gacha_sort_oldest", "最舊版本優先");
+        if ("pinned".equals(code)) return t("gacha_sort_pinned", "僅看置頂");
+        return t("gacha_sort_default", "預設順序");
+    }
+
+    private void openGachaDialog(final boolean searchMode) {
+        bg.execute(() -> {
+            try {
+                JSONObject cat = CoreApiClient.getJson(port, "/console/api/gacha/catalog");
+                mainHandler.post(() -> {
+                    if (isFinishing()) return;
+                    if (searchMode) showGachaSearchAndPinDialog(cat);
+                    else showGachaFilterVersionDialog(cat);
+                });
+            } catch (Throwable e) {
+                mainHandler.post(() -> Toast.makeText(this, "Failed to load gacha catalog", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private void showGachaFilterVersionDialog(final JSONObject catalog) {
+        JSONObject prefs = catalog.optJSONObject("prefs");
+        if (prefs == null) prefs = new JSONObject();
+        final String[] catCodes = new String[]{"", "free", "npick", "select", "pick", "step", "ticket", "sp"};
+        String[] catLabels = new String[catCodes.length];
+        int catSel = 0;
+        String curCat = prefs.optString("cat", "");
+        for (int i = 0; i < catCodes.length; i++) {
+            catLabels[i] = gachaCatDisplay(catCodes[i]);
+            if (catCodes[i].equals(curCat)) catSel = i;
+        }
+
+        final List<String> verCodes = new ArrayList<>();
+        final List<String> verLabels = new ArrayList<>();
+        verCodes.add("");
+        verLabels.add(t("gacha_ver_all", "全部版本") + " (" + catalog.optInt("total_all", 0) + ")");
+        for (int mj = 4; mj >= 1; mj--) {
+            verCodes.add(mj + ".x");
+            verLabels.add("v" + mj + ".x");
+        }
+        JSONArray vers = catalog.optJSONArray("versions");
+        if (vers != null) {
+            for (int i = 0; i < vers.length(); i++) {
+                JSONObject ve = vers.optJSONObject(i);
+                if (ve == null) continue;
+                String v = ve.optString("v", "");
+                int c = ve.optInt("c", 0);
+                if (!v.isEmpty()) {
+                    verCodes.add(v);
+                    verLabels.add("v" + v + " (" + c + ")");
+                }
+            }
+        }
+        String curVer = prefs.optString("ver", "");
+        int verSel = Math.max(0, verCodes.indexOf(curVer));
+
+        final String[] sortCodes = new String[]{"default", "newest", "oldest", "pinned"};
+        String[] sortLabels = new String[sortCodes.length];
+        int sortSel = 0;
+        String curSort = prefs.optString("sort", "default");
+        for (int i = 0; i < sortCodes.length; i++) {
+            sortLabels[i] = gachaSortDisplay(sortCodes[i]);
+            if (sortCodes[i].equals(curSort)) sortSel = i;
+        }
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(8));
+
+        Spinner spCat = new Spinner(this);
+        spCat.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, catLabels));
+        spCat.setSelection(catSel);
+        box.addView(spCat);
+
+        Spinner spVer = new Spinner(this);
+        spVer.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, verLabels));
+        spVer.setSelection(verSel);
+        box.addView(spVer);
+
+        Spinner spSort = new Spinner(this);
+        spSort.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, sortLabels));
+        spSort.setSelection(sortSel);
+        box.addView(spSort);
+
+        new AlertDialog.Builder(this)
+                .setTitle(t("gacha_btn_filter_settings", "篩選與版本／排序"))
+                .setView(box)
+                .setPositiveButton(t("btn_apply", "套用"), (d, w) -> {
+                    try {
+                        JSONObject req = new JSONObject();
+                        req.put("cat", catCodes[spCat.getSelectedItemPosition()]);
+                        req.put("ver", verCodes.get(spVer.getSelectedItemPosition()));
+                        req.put("sort", sortCodes[spSort.getSelectedItemPosition()]);
+                        postGachaPrefs(req, t("gacha_msg_applied", "已同步至遊戲轉蛋列表"));
+                    } catch (Exception ignored) {
+                    }
+                })
+                .setNeutralButton(t("gacha_btn_reset", "重設篩選"), (d, w) -> {
+                    try {
+                        JSONObject req = new JSONObject();
+                        req.put("reset", true);
+                        req.put("jump_target_id", "");
+                        postGachaPrefs(req, t("gacha_msg_reset", "已重設轉蛋篩選（保留置頂）"));
+                    } catch (Exception ignored) {
+                    }
+                })
+                .setNegativeButton(t("btn_cancel", "取消"), null)
+                .show();
+    }
+
+    private void showGachaSearchAndPinDialog(final JSONObject catalog) {
+        final String lang = catalog.optString("lang", "ja");
+        final JSONObject chars = catalog.optJSONObject("chars");
+        final JSONArray poolsArr = catalog.optJSONArray("pools");
+        final JSONObject prefs = catalog.optJSONObject("prefs");
+        final List<String> pinnedList = new ArrayList<>();
+        final Set<String> pinnedSet = new HashSet<>();
+        if (prefs != null && prefs.optJSONArray("pinned_ids") != null) {
+            JSONArray pa = prefs.optJSONArray("pinned_ids");
+            for (int i = 0; i < pa.length(); i++) {
+                String id = pa.optString(i, "");
+                if (!id.isEmpty() && pinnedSet.add(id)) pinnedList.add(id);
+            }
+        }
+
+        final List<JSONObject> allPools = new ArrayList<>();
+        final List<String> allBlobs = new ArrayList<>();
+        if (poolsArr != null) {
+            for (int i = 0; i < poolsArr.length(); i++) {
+                JSONObject p = poolsArr.optJSONObject(i);
+                if (p == null) continue;
+                allPools.add(p);
+                StringBuilder b = new StringBuilder();
+                b.append(p.optString("id")).append(' ')
+                 .append(p.optString("version")).append(' ')
+                 .append(p.optString("start_date")).append(' ')
+                 .append(p.optString("cat")).append(' ')
+                 .append(p.optString("name_ja")).append(' ')
+                 .append(p.optString("name_tw")).append(' ')
+                 .append(p.optString("name_en"));
+                JSONArray cids = p.optJSONArray("char_ids");
+                if (cids != null && chars != null) {
+                    for (int k = 0; k < cids.length(); k++) {
+                        JSONObject cn = chars.optJSONObject(cids.optString(k, ""));
+                        if (cn != null) {
+                            b.append(' ').append(cn.optString("ja"))
+                             .append(' ').append(cn.optString("tw"))
+                             .append(' ').append(cn.optString("en"));
+                        }
+                    }
+                }
+                allBlobs.add(b.toString().toLowerCase(Locale.ROOT));
+            }
+        }
+
+        final List<JSONObject> shown = new ArrayList<>();
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(4));
+
+        final EditText searchEt = new EditText(this);
+        searchEt.setSingleLine(true);
+        searchEt.setHint(t("gacha_search_placeholder", "搜尋池名、角色名、版號 (4.3.0)..."));
+        root.addView(searchEt);
+
+        final ListView lv = new ListView(this);
+        lv.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ui.dp(360)));
+        root.addView(lv);
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        final BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return shown.size(); }
+            @Override public Object getItem(int pos) { return shown.get(pos); }
+            @Override public long getItemId(int pos) { return pos; }
+            @Override
+            public View getView(int pos, View convertView, ViewGroup parent) {
+                LinearLayout row = new LinearLayout(OfflineConsoleActivity.this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(ui.dp(6), ui.dp(8), ui.dp(6), ui.dp(8));
+
+                final JSONObject p = shown.get(pos);
+                final String pid = p.optString("id");
+                String nm = "zh-TW".equals(lang) ? p.optString("name_tw")
+                        : ("en".equals(lang) ? p.optString("name_en") : p.optString("name_ja"));
+                if (nm.isEmpty()) nm = p.optString("name_ja", pid);
+                String ver = p.optString("version", "");
+
+                LinearLayout col = new LinearLayout(OfflineConsoleActivity.this);
+                col.setOrientation(LinearLayout.VERTICAL);
+                col.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                TextView tv1 = new TextView(OfflineConsoleActivity.this);
+                tv1.setText("[v" + ver + "] " + nm);
+                tv1.setTextColor(ui.onSurface);
+                tv1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                tv1.setMaxLines(1);
+                TextView tv2 = new TextView(OfflineConsoleActivity.this);
+                tv2.setText(pid);
+                tv2.setTextColor(ui.onSurfaceVariant);
+                tv2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                col.addView(tv1);
+                col.addView(tv2);
+                col.setOnClickListener(v -> {
+                    try {
+                        JSONObject req = new JSONObject();
+                        req.put("jump_target_id", pid);
+                        postGachaPrefs(req, t("gacha_msg_jump_set", "已設定：下次進轉蛋頁將自動跳轉"));
+                        if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    } catch (Exception ignored) {
+                    }
+                });
+
+                boolean isPinned = pinnedSet.contains(pid);
+                TextView star = new TextView(OfflineConsoleActivity.this);
+                star.setText(isPinned ? "★" : "☆");
+                star.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+                star.setTextColor(isPinned ? 0xFFB45309 : ui.onSurfaceVariant);
+                star.setPadding(ui.dp(12), ui.dp(4), ui.dp(8), ui.dp(4));
+                star.setOnClickListener(v -> {
+                    if (pinnedSet.contains(pid)) {
+                        pinnedSet.remove(pid);
+                        pinnedList.remove(pid);
+                    } else {
+                        pinnedSet.add(pid);
+                        pinnedList.add(pid);
+                    }
+                    try {
+                        JSONObject req = new JSONObject();
+                        req.put("pinned_ids", new JSONArray(pinnedList));
+                        postGachaPrefs(req, t("msg_saved", "已儲存"));
+                    } catch (Exception ignored) {
+                    }
+                    notifyDataSetChanged();
+                });
+
+                row.addView(col);
+                row.addView(star);
+                return row;
+            }
+        };
+        lv.setAdapter(adapter);
+
+        final Runnable refilter = () -> {
+            shown.clear();
+            String q = searchEt.getText().toString().trim().toLowerCase(Locale.ROOT);
+            String[] toks = q.isEmpty() ? new String[0] : q.split("\\s+");
+            for (int i = 0; i < allPools.size(); i++) {
+                JSONObject p = allPools.get(i);
+                String blob = allBlobs.get(i);
+                boolean ok = true;
+                for (String tok : toks) {
+                    String vt = tok.startsWith("v") ? tok.substring(1) : tok;
+                    if (vt.matches("\\d+\\.\\d+\\.\\d+")) {
+                        if (!vt.equals(p.optString("version"))) { ok = false; break; }
+                    } else if (vt.matches("[1-4]\\.x")) {
+                        if (p.optInt("major", 0) != (vt.charAt(0) - '0')) { ok = false; break; }
+                    } else if (!blob.contains(tok)) {
+                        ok = false; break;
+                    }
+                }
+                if (ok) shown.add(p);
+                if (shown.size() >= 120) break;
+            }
+            adapter.notifyDataSetChanged();
+        };
+        refilter.run();
+        searchEt.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { refilter.run(); }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+
+        dlgRef[0] = new AlertDialog.Builder(this)
+                .setTitle(t("gacha_btn_search_pin", "搜尋卡池與置頂"))
+                .setView(root)
+                .setNegativeButton(t("btn_cancel", "取消"), null)
+                .show();
+    }
+
+    private void postGachaPrefs(final JSONObject req, final String toastMsg) {
+        final String payload = req.toString();
+        bg.execute(() -> {
+            try {
+                CoreApiClient.postJson(port, "/console/api/gacha/prefs", payload);
+                mainHandler.post(() -> {
+                    Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show();
+                    refreshFromCore(false);
+                });
+            } catch (Throwable e) {
+                mainHandler.post(() -> Toast.makeText(this, "Update failed", Toast.LENGTH_SHORT).show());
+            }
+        });
     }
 
     private void addToggle(LinearLayout parent, String label, String key, boolean defVal) {

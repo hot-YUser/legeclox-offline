@@ -17,6 +17,7 @@ Outputs in $LEGECLO_OFFLINE_DIR\generated\seed\:
   - announcements_zh_tw.json
   - announcements_en.json
 """
+import bisect
 import csv
 import html
 import io
@@ -1697,6 +1698,347 @@ def build_announcements(src_path, lang):
             host_and_path = u.split("https://", 1)[-1]
             p["url"] = "{{BASE_URL}}/notification/" + lang + "/" + host_and_path
     return data
+
+
+def build_gacha_index(
+    zf,
+    tw_mzip,
+    en_mzip,
+    ml_by_lang,
+    gacha_pools,
+    char_versions,
+    char_by_id,
+    jp_items_csv,
+):
+    """Auto-derive trilingual + exact-version gacha finder index (gacha_index.json) from official data."""
+    # 1. Load official trilingual character names (prefer generated master_*.zip, fallback to archive zips)
+    def _load_char_names(gen_path, fallback_zf_or_path):
+        out = {}
+        if os.path.exists(gen_path):
+            with zipfile.ZipFile(gen_path, "r") as z:
+                for r in read_csv_dicts(z, "Character/Character.csv"):
+                    cid = (r.get("CharacterID") or "").strip()
+                    nm = (r.get("CharacterName") or "").strip()
+                    if cid and nm:
+                        out[cid] = nm
+            return out
+        if isinstance(fallback_zf_or_path, zipfile.ZipFile):
+            for r in read_csv_dicts(fallback_zf_or_path, "Character/Character.csv"):
+                cid = (r.get("CharacterID") or "").strip()
+                nm = (r.get("CharacterName") or "").strip()
+                if cid and nm:
+                    out[cid] = nm
+        elif fallback_zf_or_path and os.path.exists(fallback_zf_or_path):
+            with zipfile.ZipFile(fallback_zf_or_path, "r") as z:
+                for r in read_csv_dicts(z, "Character/Character.csv"):
+                    cid = (r.get("CharacterID") or "").strip()
+                    nm = (r.get("CharacterName") or "").strip()
+                    if cid and nm:
+                        out[cid] = nm
+        return out
+
+    gen_mdir = "$LEGECLO_OFFLINE_DIR/generated/master"
+    cn_ja = _load_char_names(os.path.join(gen_mdir, "master_ja.zip"), zf)
+    cn_tw = _load_char_names(os.path.join(gen_mdir, "master_zh_tw.zip"), tw_mzip)
+    cn_en = _load_char_names(os.path.join(gen_mdir, "master_en.zip"), en_mzip)
+
+    # 2. Load official item release versions (JP 5.1.0 + TW 4.3.0) for ticket/medal version anchors
+    item_vers = {}
+    for r in jp_items_csv:
+        iid = (r.get("ItemId") or "").strip()
+        v = (r.get("Version") or "").strip()
+        if iid and v:
+            try:
+                item_vers[iid] = parse_semver_tuple(v)
+            except ValueError:
+                pass
+    if tw_mzip and os.path.exists(tw_mzip):
+        with zipfile.ZipFile(tw_mzip, "r") as zt:
+            for r in read_csv_dicts(zt, "Item/ItemList.csv"):
+                iid = (r.get("ItemId") or "").strip()
+                v = (r.get("Version") or "").strip()
+                if iid and v and iid not in item_vers:
+                    try:
+                        item_vers[iid] = parse_semver_tuple(v)
+                    except ValueError:
+                        pass
+
+    # 3. Inspect original raw TW master_load_master_data for true is_free flags & pre-overwrite ticket/medal IDs
+    raw_tw = json.load(open(TW_MASTER_LOAD, "r", encoding="utf-8"))
+    raw_mg = raw_tw["result"]["master_gacha"]
+    raw_orig_free = {
+        (gg.get("gacha_group_id") or "").strip()
+        for gg in raw_mg.get("gacha_group", [])
+        if gg.get("is_free") and gg.get("gacha_group_id")
+    }
+    raw_gid_to_gg = {
+        (gs.get("gacha_id") or "").strip(): (gs.get("gacha_group_id") or "").strip()
+        for gs in raw_mg.get("gacha_group_setting", [])
+        if gs.get("gacha_id") and gs.get("gacha_group_id")
+    }
+    raw_btn_item = {}
+    for btn in raw_mg.get("gacha_button_setting", []):
+        bid = (btn.get("button_id") or btn.get("button_setting") or "").strip()
+        pr = btn.get("price") or {}
+        mid = (pr.get("master_id") or "").strip()
+        if bid and mid:
+            raw_btn_item[bid] = mid
+    gg_items = {}
+    item_gg_usage = {}
+    skip_common_items = {"Item_Stone_Free", "Item_Stone_Paid", "Item_Gold", "Item_FriendPoint"}
+    for di in raw_mg.get("gacha_detail_info", []):
+        gid = (di.get("gacha_id") or "").strip()
+        ggid = raw_gid_to_gg.get(gid, "")
+        if not ggid:
+            continue
+        bset = (di.get("button_setting") or "").strip()
+        cand_items = []
+        if bset in raw_btn_item:
+            cand_items.append(raw_btn_item[bset])
+        for br in (di.get("bonus_reward") or []):
+            mid = (br.get("master_id") or "").strip()
+            if mid:
+                cand_items.append(mid)
+        for mid in cand_items:
+            if not mid or mid in skip_common_items:
+                continue
+            gg_items.setdefault(ggid, set()).add(mid)
+            item_gg_usage.setdefault(mid, set()).add(ggid)
+
+    jp45_ggids = {row[1] for row in JP_45_TO_51_OFFICIAL_GACHAS}
+    for _bnum, ggid, _nm, _tab, _pus, medal_id, _sdt in JP_45_TO_51_OFFICIAL_GACHAS:
+        if medal_id:
+            gg_items.setdefault(ggid, set()).add(medal_id)
+            item_gg_usage.setdefault(medal_id, set()).add(ggid)
+
+    # 4. Collect trilingual gacha_group maps from built master_load_*.json
+    gg_ja_map = {(g.get("gacha_group_id") or "").strip(): g for g in ml_by_lang["ja"]["result"]["master_gacha"].get("gacha_group", [])}
+    gg_tw_map = {(g.get("gacha_group_id") or "").strip(): g for g in ml_by_lang["zh-TW"]["result"]["master_gacha"].get("gacha_group", [])}
+    gg_en_map = {(g.get("gacha_group_id") or "").strip(): g for g in ml_by_lang["en"]["result"]["master_gacha"].get("gacha_group", [])}
+
+    # Pre-check zero-cost free pools on built master_load as well
+    built_mg = ml_by_lang["zh-TW"]["result"]["master_gacha"]
+    built_gid_to_gg = {
+        (gs.get("gacha_id") or "").strip(): (gs.get("gacha_group_id") or "").strip()
+        for gs in built_mg.get("gacha_group_setting", [])
+        if gs.get("gacha_id") and gs.get("gacha_group_id")
+    }
+    built_btn_price = {}
+    for btn in built_mg.get("gacha_button_setting", []):
+        bid = (btn.get("button_id") or btn.get("button_setting") or "").strip()
+        pr = btn.get("price") or {}
+        if bid:
+            built_btn_price[bid] = ((pr.get("master_id") or "").strip(), safe_int(pr.get("amount"), 0))
+    gg_btn_prices = {}
+    for di in built_mg.get("gacha_detail_info", []):
+        gid = (di.get("gacha_id") or "").strip()
+        ggid = built_gid_to_gg.get(gid, "")
+        bset = (di.get("button_setting") or "").strip()
+        if ggid and bset in built_btn_price:
+            gg_btn_prices.setdefault(ggid, []).append(built_btn_price[bset])
+
+    def _norm_date(s):
+        s = (s or "").strip().replace("/", "-")
+        m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?", s)
+        if not m:
+            return s[:19]
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        hh = int(m.group(4) or 0)
+        mm = int(m.group(5) or 0)
+        ss = int(m.group(6) or 0)
+        return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+
+    def _fmt_ver(vt):
+        return f"{vt[0]}.{vt[1]}.{vt[2]}"
+
+    # First pass: collect eligible 976 pools, categories, char_ids, and direct exact version anchors
+    playable_char_set = set(char_by_id.keys())
+    records = []
+    for gg in built_mg.get("gacha_group", []):
+        ggid = (gg.get("gacha_group_id") or "").strip()
+        if not ggid or ggid == "Other_Tutorial1":
+            continue
+        sd_raw = (gg.get("start_date") or "").strip()
+        sd_norm = _norm_date(sd_raw)
+        if sd_norm >= "2100-01-01":
+            continue
+
+        # Collect deduplicated featured/associated character IDs
+        cids = []
+        seen_c = set()
+        for src_list in (
+            (gacha_pools.get(ggid) or {}).get("pickups") or [],
+            gg.get("gacha_top_display_character_id_list") or [],
+            [(x.get("master_id") or "").strip() for x in (gg.get("individual_introduction_id_list") or [])],
+        ):
+            for cid in src_list:
+                if cid and cid in playable_char_set and cid not in seen_c:
+                    seen_c.add(cid)
+                    cids.append(cid)
+        if not cids:
+            for cid in ((gacha_pools.get(ggid) or {}).get("ssr") or [])[:3]:
+                if cid and cid in playable_char_set and cid not in seen_c:
+                    seen_c.add(cid)
+                    cids.append(cid)
+
+        # Derive 8 official categories
+        gtype = safe_int(gg.get("gacha_type"), 1)
+        prices = gg_btn_prices.get(ggid, [])
+        all_zero_stone = bool(prices) and all(m == "Item_Stone_Free" and a == 0 for m, a in prices)
+        ggid_l = ggid.lower()
+        if ggid in ("Other_Normal", "Other_Normal1", "Other_Premium1"):
+            cat = "other"
+        elif ggid in raw_orig_free or all_zero_stone or "free" in ggid_l:
+            cat = "free"
+        elif gtype == 3:
+            cat = "select"
+        elif "step" in ggid_l:
+            cat = "step"
+        elif "ticket" in ggid_l:
+            cat = "ticket"
+        elif ggid.startswith(("NPick", "FNPick", "HNPick")):
+            cat = "npick"
+        elif ggid.startswith(("Pick", "Comeback_Pick")):
+            cat = "pick"
+        else:
+            cat = "sp"
+
+        # Direct version derivation rules 1-4
+        ver_tup = None
+        is_timeline_anchor = False
+        if ggid in ("Other_Normal", "Other_Normal1", "Other_Premium1", "Special_Chara1"):
+            ver_tup = (1, 0, 0)
+        else:
+            m_ver = re.search(r"_([1-4])_(\d{1,2})_(\d{1,2})(?:_0?[1-9])?$", ggid)
+            if m_ver:
+                ver_tup = (int(m_ver.group(1)), int(m_ver.group(2)), int(m_ver.group(3)))
+                is_timeline_anchor = True
+            elif ggid.startswith(("NPick", "FNPick", "HNPick")):
+                c_vers = [parse_semver_tuple(char_versions[c]) for c in cids if c in char_versions]
+                if c_vers:
+                    ver_tup = max(c_vers)
+                    is_timeline_anchor = True
+            if ver_tup is None and cat == "ticket":
+                # Specific ticket item anchor (never pollutes the NPick monotonic timeline)
+                spec_item_vers = [
+                    item_vers[iid]
+                    for iid in gg_items.get(ggid, ())
+                    if iid in item_vers and item_vers[iid] > (1, 0, 0) and len(item_gg_usage.get(iid, ())) <= 3
+                ]
+                if spec_item_vers:
+                    ver_tup = max(spec_item_vers)
+
+        n_ja = ((gg_ja_map.get(ggid) or {}).get("name") or "").strip()
+        n_tw = ((gg_tw_map.get(ggid) or {}).get("name") or "").strip()
+        n_en = ((gg_en_map.get(ggid) or {}).get("name") or "").strip()
+        fallback_nm = n_tw or n_ja or n_en or ggid
+        records.append({
+            "id": ggid,
+            "order": safe_int(gg.get("order"), 0),
+            "start_date": sd_norm[:10],
+            "start_dt": sd_norm,
+            "cat": cat,
+            "name_ja": n_ja or fallback_nm,
+            "name_tw": n_tw or fallback_nm,
+            "name_en": n_en or fallback_nm,
+            "char_ids": cids,
+            "ver_tup": ver_tup,
+            "is_timeline_anchor": is_timeline_anchor,
+            "is_jp45": ggid in jp45_ggids,
+        })
+
+    # Rule 5: Build monotonic TW start_dt -> version timeline strictly from official TW NPick / explicit-version anchors
+    date_ver_max = {}
+    for rec in records:
+        if rec["is_timeline_anchor"] and not rec["is_jp45"] and rec["ver_tup"] and rec["start_dt"] >= "2022-09-01":
+            dt = rec["start_dt"]
+            prev = date_ver_max.get(dt)
+            if prev is None or rec["ver_tup"] > prev:
+                date_ver_max[dt] = rec["ver_tup"]
+    tl_dates = []
+    tl_vers = []
+    run_max = (1, 0, 0)
+    for dt in sorted(date_ver_max.keys()):
+        vt = date_ver_max[dt]
+        if vt > run_max:
+            run_max = vt
+        tl_dates.append(dt)
+        tl_vers.append(run_max)
+
+    # Fill remaining pools via monotonic timeline
+    ver_counts = {}
+    used_chars = set()
+    pools_out = []
+    for rec in records:
+        vt = rec["ver_tup"]
+        if vt is None:
+            dt = rec["start_dt"]
+            if dt and tl_dates:
+                pos = bisect.bisect_right(tl_dates, dt) - 1
+                vt = tl_vers[pos] if pos >= 0 else (1, 0, 0)
+            else:
+                vt = (1, 0, 0)
+        v_str = _fmt_ver(vt)
+        v_num = vt[0] * 10000 + vt[1] * 100 + vt[2]
+        ver_counts[v_str] = (v_num, ver_counts.get(v_str, (v_num, 0))[1] + 1)
+        for c in rec["char_ids"]:
+            used_chars.add(c)
+        pools_out.append({
+            "id": rec["id"],
+            "order": rec["order"],
+            "start_date": rec["start_date"],
+            "version": v_str,
+            "ver_num": v_num,
+            "major": vt[0],
+            "cat": rec["cat"],
+            "name_ja": rec["name_ja"],
+            "name_tw": rec["name_tw"],
+            "name_en": rec["name_en"],
+            "char_ids": rec["char_ids"],
+        })
+
+    # Keep canonical default order descending
+    pools_out.sort(key=lambda x: (-x["order"], x["id"]))
+
+    chars_out = {}
+    for cid in sorted(used_chars):
+        ja = cn_ja.get(cid) or cid
+        tw = cn_tw.get(cid) or ja
+        en = cn_en.get(cid) or ja
+        chars_out[cid] = {"ja": ja, "tw": tw, "en": en}
+
+    versions_out = [
+        {"v": v_str, "c": cnt}
+        for v_str, (_vnum, cnt) in sorted(ver_counts.items(), key=lambda kv: -kv[1][0])
+    ]
+
+    # Hard build-time assertions
+    assert len(pools_out) >= 970, f"[GachaIndex] Expected >=970 active pools, got {len(pools_out)}"
+    cat_counts = {}
+    for p in pools_out:
+        cat_counts[p["cat"]] = cat_counts.get(p["cat"], 0) + 1
+        assert p["version"] and 1 <= p["major"] <= 4 and p["ver_num"] >= 10000, f"[GachaIndex] Bad version on {p['id']}: {p['version']}"
+        assert p["name_ja"] and p["name_tw"] and p["name_en"], f"[GachaIndex] Missing trilingual name on {p['id']}"
+        assert len(p["char_ids"]) >= 1, f"[GachaIndex] Missing char_ids on {p['id']}"
+    for req_cat in ("free", "npick", "select", "pick", "step", "ticket", "sp", "other"):
+        assert cat_counts.get(req_cat, 0) > 0, f"[GachaIndex] Empty category {req_cat}: {cat_counts}"
+    v120 = [p["id"] for p in pools_out if p["version"] == "1.2.0"]
+    v430 = [p["id"] for p in pools_out if p["version"] == "4.3.0"]
+    v423 = [p["id"] for p in pools_out if p["version"] == "4.23.0"]
+    assert "NPick00003" in v120 and len(v120) >= 3, f"[GachaIndex] Expected NPick00003 + Pick00001.. in v1.2.0, got {v120}"
+    assert "NPick00230" in v430 and "SelectPick_Wisdom_4_3_0" in v430, f"[GachaIndex] Bad v4.3.0 set: {v430}"
+    assert "NPick00297" in v423, f"[GachaIndex] Expected NPick00297 in v4.23.0, got {v423}"
+    real_tw_names = sum(1 for cid, v in chars_out.items() if v["tw"] != cid and v["ja"] != cid and v["en"] != cid)
+    assert real_tw_names >= 300, f"[GachaIndex] CharacterName extraction failed: only {real_tw_names}/{len(chars_out)} real names"
+    print(
+        f"Gacha index: pools={len(pools_out)}, chars={len(chars_out)}, versions={len(versions_out)}, "
+        f"cats={cat_counts}, v1.2.0={len(v120)}, v4.3.0={len(v430)}, v4.23.0={len(v423)}"
+    )
+    return {
+        "chars": chars_out,
+        "versions": versions_out,
+        "pools": pools_out,
+    }
 
 
 def main():
@@ -3599,6 +3941,18 @@ def main():
     assert "Sp90027_Step1" not in gacha_guarantees and "Sp90027_Step4" not in gacha_guarantees
     assert "NPick00270" not in gacha_guarantees
     dump_json("game_catalog.json", catalog)
+
+    gacha_index = build_gacha_index(
+        zf=zf,
+        tw_mzip=tw_mzip,
+        en_mzip=en_mzip,
+        ml_by_lang=ml_by_lang,
+        gacha_pools=gacha_pools,
+        char_versions=char_versions,
+        char_by_id=char_by_id,
+        jp_items_csv=items,
+    )
+    dump_json("gacha_index.json", gacha_index)
 
     # Build trilingual announcements (official JP rescued 2026-12-22 + official TW + official EN)
     for lang, src in [("ja", JP_ANN), ("zh-TW", TW_ANN), ("en", EN_ANN)]:
