@@ -2607,6 +2607,10 @@ static size_t g_off_gdv_detail_btn = 0;
 static size_t g_off_gdv_pickup_btn = 0;
 static size_t g_off_gdv_hist_btn = 0;
 static size_t g_off_glv_scroller = 0;
+static size_t g_off_glv_canvas_grp = 0;
+static size_t g_off_glv_arrow_up = 0;
+static size_t g_off_glv_arrow_down = 0;
+static size_t g_off_scr_draggable = 0;
 static size_t g_off_glvim_gid = 0;
 
 static void*  g_mi_gch_setup = NULL;
@@ -2616,6 +2620,7 @@ static void*  g_mi_gch_save_new = NULL;
 static void*  g_mi_gch_update_hdr = NULL;
 static void*  g_mi_glv_update_sel = NULL;
 static void*  g_mi_scroller_jumpto = NULL;
+static void*  g_mi_cg_set_raycasts = NULL;
 static void*  g_mi_ueb_remove_all = NULL;
 static void*  g_mi_res_load2 = NULL;
 static void*  g_mi_tr_find = NULL;
@@ -3333,6 +3338,64 @@ static void set_gacha_modal_visible(int open) {
     gacha_refresh_ui_labels();
 }
 
+static void gacha_unlock_left_scroller(void* beh, int total_cnt) {
+    if (!beh || !g_off_gpb_listview) return;
+    void* lv = *(void**)((uint8_t*)beh + g_off_gpb_listview);
+    if (!lv) return;
+
+    // Scroller.JumpTo() calls Scroller.set_Position() -> autoScrollState.Reset(), which cancels
+    // GachaListView.SelectCell(0)'s 0.34s ScrollTo onComplete callback without invoking it.
+    // Explicitly restore blocksRaycasts and Draggable so left-list clicks & scrolling never lock!
+    if (g_off_glv_canvas_grp && p_object_get_class) {
+        void* cg = *(void**)((uint8_t*)lv + g_off_glv_canvas_grp);
+        if (cg) {
+            if (!g_mi_cg_set_raycasts) {
+                void* cg_cls = p_object_get_class(cg);
+                if (cg_cls) g_mi_cg_set_raycasts = p_class_get_method_from_name(cg_cls, "set_blocksRaycasts", 1);
+            }
+            if (g_mi_cg_set_raycasts) {
+                uint8_t allow = 1;
+                invoke_1(g_mi_cg_set_raycasts, cg, &allow);
+            }
+        }
+    }
+    if (g_off_glv_scroller && g_off_scr_draggable) {
+        void* sc = *(void**)((uint8_t*)lv + g_off_glv_scroller);
+        if (sc) {
+            *(uint8_t*)((uint8_t*)sc + g_off_scr_draggable) = 1;
+        }
+    }
+    // GachaPageBehaviour.Setup() hides up/down arrows when count <= 5 and has no else-branch
+    // to restore them when expanding back to > 5 pools; SelectCell(0) also calls Disable() on both arrows.
+    if (total_cnt > 5 && p_comp_get_go && p_go_set_active) {
+        void* mi_arrow_en = NULL;
+        if (g_off_glv_arrow_up) {
+            void* au = *(void**)((uint8_t*)lv + g_off_glv_arrow_up);
+            if (au) {
+                void* go = p_comp_get_go(au, NULL);
+                if (go) p_go_set_active(go, 1, NULL);
+                if (p_object_get_class) {
+                    void* ac = p_object_get_class(au);
+                    if (ac) mi_arrow_en = p_class_get_method_from_name(ac, "Enable", 0);
+                    if (mi_arrow_en) invoke_0(mi_arrow_en, au);
+                }
+            }
+        }
+        if (g_off_glv_arrow_down) {
+            void* ad = *(void**)((uint8_t*)lv + g_off_glv_arrow_down);
+            if (ad) {
+                void* go = p_comp_get_go(ad, NULL);
+                if (go) p_go_set_active(go, 1, NULL);
+                if (!mi_arrow_en && p_object_get_class) {
+                    void* ac = p_object_get_class(ad);
+                    if (ac) mi_arrow_en = p_class_get_method_from_name(ac, "Enable", 0);
+                }
+                if (mi_arrow_en) invoke_0(mi_arrow_en, ad);
+            }
+        }
+    }
+}
+
 static void gacha_jump_to_group_id(void* beh, const char* target_gid) {
     if (!beh || !target_gid || !target_gid[0] || !g_off_gpb_banner_models || !g_off_glvim_gid) return;
     void* list = *(void**)((uint8_t*)beh + g_off_gpb_banner_models);
@@ -3383,13 +3446,14 @@ static void gacha_jump_to_group_id(void* beh, const char* target_gid) {
             if (g_mi_glv_update_sel) invoke_1(g_mi_glv_update_sel, lv, &found_idx);
         }
     }
+    gacha_unlock_left_scroller(beh, cnt);
     if (g_mi_gch_setup_group) invoke_0(g_mi_gch_setup_group, beh);
     if (g_mi_gch_update_cat)  invoke_0(g_mi_gch_update_cat, beh);
     if (g_gch_btn_toggle && g_mi_tr_set_last) {
         void* tr = get_comp_transform(g_gch_btn_toggle);
         if (tr) invoke_0(g_mi_tr_set_last, tr);
     }
-    plat_log("[v6ui] Jumped in-place to gacha %s (index=%d/%d)", target_gid, found_idx, cnt);
+    plat_log("[v6ui] Jumped in-place to gacha %s (index=%d/%d, scroller unlocked)", target_gid, found_idx, cnt);
 }
 
 static void gacha_rebuild_left_and_jump(const char* optional_jump_gid) {
@@ -3430,14 +3494,29 @@ static void gacha_rebuild_left_and_jump(const char* optional_jump_gid) {
     if (g_mi_gch_setup) {
         invoke_0(g_mi_gch_setup, g_cur_gacha_beh);
     }
-    if (optional_jump_gid && optional_jump_gid[0] != '\0') {
-        gacha_jump_to_group_id(g_cur_gacha_beh, optional_jump_gid);
-    } else if (g_mi_gch_update_cat) {
-        invoke_0(g_mi_gch_update_cat, g_cur_gacha_beh);
-    }
     int32_t new_cnt = 0;
     if (g_off_gpb_banner_models) {
         new_cnt = list_get_size(*(void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_banner_models));
+    }
+    if (optional_jump_gid && optional_jump_gid[0] != '\0') {
+        gacha_jump_to_group_id(g_cur_gacha_beh, optional_jump_gid);
+    } else {
+        // Snap cleanly to index 0 when shrinking/rebuilding the list, then unlock scroller & arrows
+        if (new_cnt > 0 && g_off_gpb_listview) {
+            void* lv = *(void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_listview);
+            if (lv) {
+                int32_t zero_idx = 0;
+                if (g_off_glv_scroller && g_mi_scroller_jumpto) {
+                    void* sc = *(void**)((uint8_t*)lv + g_off_glv_scroller);
+                    if (sc) invoke_1(g_mi_scroller_jumpto, sc, &zero_idx);
+                }
+                if (g_mi_glv_update_sel) invoke_1(g_mi_glv_update_sel, lv, &zero_idx);
+            }
+        }
+        gacha_unlock_left_scroller(g_cur_gacha_beh, new_cnt);
+        if (g_mi_gch_update_cat) {
+            invoke_0(g_mi_gch_update_cat, g_cur_gacha_beh);
+        }
     }
     plat_log("[v6ui] Rebuilt gacha left list (models=%d filtered=%d ver=%s q=%s)",
              new_cnt, g_gch_is_filtered, g_gch_saved_ver, g_gch_saved_q);
@@ -4695,8 +4774,11 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
             if (f3) g_off_gdv_hist_btn   = p_field_get_offset(f3);
         }
         if (cls_glv) {
-            void* f = p_class_get_field_from_name(cls_glv, "scroller");
-            if (f) g_off_glv_scroller = p_field_get_offset(f);
+            void* f;
+            if ((f = p_class_get_field_from_name(cls_glv, "scroller")))                 g_off_glv_scroller   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_glv, "scrollerCanvasGroup")))      g_off_glv_canvas_grp = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_glv, "gachaArrowViewItemUp")))     g_off_glv_arrow_up   = p_field_get_offset(f);
+            if ((f = p_class_get_field_from_name(cls_glv, "gachaArrowViewItemDown")))   g_off_glv_arrow_down = p_field_get_offset(f);
             g_mi_glv_update_sel = p_class_get_method_from_name(cls_glv, "UpdateSelection", 1);
         }
         if (cls_glvim) {
@@ -4704,6 +4786,8 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
             if (f) g_off_glvim_gid = p_field_get_offset(f);
         }
         if (cls_scr) {
+            void* f = p_class_get_field_from_name(cls_scr, "draggable");
+            if (f) g_off_scr_draggable = p_field_get_offset(f);
             g_mi_scroller_jumpto = p_class_get_method_from_name(cls_scr, "JumpTo", 1);
         }
         if (cls_gpb) {

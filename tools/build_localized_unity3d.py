@@ -372,18 +372,37 @@ def is_font_or_atlas_tex(name: str) -> bool:
 
 
 def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> dict:
-    """Transplant all genuinely pixel-differing standalone Texture2Ds & their Sprites."""
-    # Index oth standalone Texture2Ds and Sprites by (af_name, m_Name)
+    """Transplant all genuinely pixel-differing standalone Texture2Ds & their Sprites.
+
+    Handles duplicate-name standalone Texture2Ds (e.g. AchievePlate 84x44 vs 200x120,
+    Background 32x32 vs 1104x124, ActionSelectArrow, BattleButtonSkillPlate) by pairing
+    duplicate names strictly on exact (m_Width, m_Height) and closest pixels, and pairing
+    Sprites via their backing Texture2D PathID so unrelated UI sprites are never clobbered.
+    """
+    # Count JP standalone Texture2Ds by (af_name, m_Name) to detect same-name collisions
+    jp_tex_counts = defaultdict(int)
+    for o in env_jp.objects:
+        if o.type.name == "Texture2D":
+            d = o.read()
+            if not is_font_or_atlas_tex(d.m_Name):
+                jp_tex_counts[(o.assets_file.name, d.m_Name)] += 1
+
+    # Index oth standalone Texture2Ds and Sprites by (af_name, m_Name) and by backing Texture2D PathID
     oth_texs = defaultdict(list)
     oth_sprites = defaultdict(list)
+    oth_tex_sprites = defaultdict(list)
     for o in env_oth.objects:
         if o.type.name == "Texture2D":
             d = o.read()
             if not is_font_or_atlas_tex(d.m_Name):
                 oth_texs[(o.assets_file.name, d.m_Name)].append(o)
         elif o.type.name == "Sprite":
-            d = o.read()
-            oth_sprites[(o.assets_file.name, d.m_Name)].append(o)
+            tt = o.read_typetree()
+            sn = tt["m_Name"]
+            oth_sprites[(o.assets_file.name, sn)].append(o)
+            rd_t = tt.get("m_RD", {}).get("texture", {})
+            if rd_t.get("m_FileID") == 0 and rd_t.get("m_PathID", 0) != 0:
+                oth_tex_sprites[(o.assets_file.name, rd_t["m_PathID"])].append((o, sn))
 
     # Also map jp (af_name, tex_path_id) -> list of standalone Sprite objects referencing it
     jp_tex_sprites = defaultdict(list)
@@ -394,7 +413,7 @@ def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> 
             if rd_t.get("m_FileID") == 0 and rd_t.get("m_PathID", 0) != 0:
                 jp_tex_sprites[(o.assets_file.name, rd_t["m_PathID"])].append((o, tt["m_Name"]))
 
-    stats = {"tex_checked": 0, "tex_updated": 0, "sprites_updated": 0, "sample_updated": []}
+    stats = {"tex_checked": 0, "tex_updated": 0, "sprites_updated": 0, "dup_skipped": 0, "sample_updated": []}
 
     for o in env_jp.objects:
         if o.type.name != "Texture2D":
@@ -407,9 +426,45 @@ def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> 
         cands = oth_texs.get((mapped_af, nm))
         if not cands:
             continue
-        # Only transplant cleanly when unambiguous (1:1 or same count)
-        oth_o = cands[0]
-        od = oth_o.read()
+
+        is_dup = (len(cands) > 1) or (jp_tex_counts[(o.assets_file.name, nm)] > 1)
+        if not is_dup:
+            oth_o = cands[0]
+            od = oth_o.read()
+        else:
+            # Duplicate-name Texture2D: match strictly by identical (m_Width, m_Height)
+            same_dim = []
+            for c in cands:
+                cd = c.read()
+                if cd.m_Width == jd.m_Width and cd.m_Height == jd.m_Height:
+                    same_dim.append((c, cd))
+            if not same_dim:
+                stats["dup_skipped"] += 1
+                continue
+            if len(same_dim) == 1:
+                oth_o, od = same_dim[0]
+            else:
+                # Multiple same-name AND same-dim candidates: pick exact raw match or lowest pixel diff
+                oth_o, od = same_dim[0]
+                if not is_pc:
+                    j_raw = jd.get_image_data()
+                    raw_hit = next(((c, cd) for c, cd in same_dim if cd.m_TextureFormat == jd.m_TextureFormat and cd.get_image_data() == j_raw), None)
+                    if raw_hit is not None:
+                        oth_o, od = raw_hit
+                else:
+                    try:
+                        j_img_cmp = jd.image.convert("RGBA")
+                        best_d = 1e9
+                        for c, cd in same_dim:
+                            c_img = cd.image.convert("RGBA")
+                            st = ImageStat.Stat(ImageChops.difference(j_img_cmp, c_img))
+                            md = sum(st.mean) / 4.0
+                            if md < best_d:
+                                best_d = md
+                                oth_o, od = c, cd
+                    except Exception:
+                        pass
+
         stats["tex_checked"] += 1
 
         # Fast path for Android: exact same dims + format + raw bytes -> identical!
@@ -447,11 +502,19 @@ def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> 
         if len(stats["sample_updated"]) < 25:
             stats["sample_updated"].append(f"{nm} ({j_img.size}->{o_img.size})")
 
-        # Update any standalone Sprites referencing this Texture2D
+        # Update any standalone Sprites referencing this Texture2D using exact Texture2D PathID match first
         for sp_obj, sp_name in jp_tex_sprites.get((o.assets_file.name, o.path_id), []):
-            oc = oth_sprites.get((mapped_af, sp_name))
-            if oc:
-                copy_sprite_geometry(sp_obj, oc[0])
+            oth_sp_match = None
+            for cand_sp, cand_sn in oth_tex_sprites.get((mapped_af, oth_o.path_id), []):
+                if cand_sn == sp_name:
+                    oth_sp_match = cand_sp
+                    break
+            if oth_sp_match is None:
+                oc = oth_sprites.get((mapped_af, sp_name), [])
+                if len(oc) == 1:
+                    oth_sp_match = oc[0]
+            if oth_sp_match is not None:
+                copy_sprite_geometry(sp_obj, oth_sp_match)
                 stats["sprites_updated"] += 1
 
     return stats
@@ -1158,6 +1221,25 @@ def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None
     _, q1_nodes, _ = _parse_quest_map_node_data(q1_o.get_raw_data())
     exp_node1 = "風車村" if lang == "zh-TW" else "Windmill"
     assert q1_nodes[0][0] == exp_node1, f"Round-trip QuestMapNodeData_1_0[0] expected {exp_node1!r}, got {q1_nodes[0][0]!r}"
+    # Verify duplicate-name standalone Texture2D/Sprite invariants (prevents AchievePlate 200x120 -> 84x44 clobber)
+    for tex_pid, exp_nm, exp_dims in (
+        (1308, "AchievePlate", (200, 120)),
+        (1651, "ActionSelectArrow", (87, 70)),
+        (2010, "Background", (1104, 124)),
+        (1853, "BattleButtonSkillPlate", (32, 32)),
+    ):
+        if tex_pid in res_af.objects:
+            td_chk = res_af.objects[tex_pid].read()
+            assert td_chk.m_Name == exp_nm and (td_chk.m_Width, td_chk.m_Height) == exp_dims, (
+                f"Round-trip standalone Texture2D pid={tex_pid} corrupted: {td_chk.m_Name} "
+                f"{td_chk.m_Width}x{td_chk.m_Height} != {exp_nm} {exp_dims}"
+            )
+    if 4380 in res_af.objects:
+        sp_chk = res_af.objects[4380].read_typetree()
+        r_chk, b_chk = sp_chk["m_Rect"], sp_chk["m_Border"]
+        assert (int(r_chk["width"]), int(r_chk["height"])) == (200, 120) and int(b_chk["x"]) == 109 and int(b_chk["z"]) == 87, (
+            f"Round-trip AchievePlate Sprite pid=4380 corrupted: rect={r_chk} border={b_chk}"
+        )
 
     del venv
     shutil.copy2(tmp_out, out_path)
