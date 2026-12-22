@@ -28,6 +28,7 @@ public final class NativeHook {
             String lang,
             String extDir,
             boolean hideRedDots,
+            boolean skipOpeningMovie,
             String il2cppPath,
             String unityPath,
             String apkPath,
@@ -39,6 +40,7 @@ public final class NativeHook {
                     lang != null ? lang : "ja",
                     extDir != null ? extDir : "/sdcard/Download/LegecloOffline",
                     hideRedDots ? 1 : 0,
+                    skipOpeningMovie ? 1 : 0,
                     il2cppPath != null ? il2cppPath : "",
                     unityPath != null ? unityPath : "",
                     apkPath != null ? apkPath : "",
@@ -49,20 +51,22 @@ public final class NativeHook {
         }
     }
 
-    public static void syncConfig(String lang, boolean hideRedDots) {
+    public static void syncConfig(String lang, boolean hideRedDots, boolean skipOpeningMovie) {
         if (!loaded) return;
         try {
             updateConfig(
                     lang != null ? lang : "ja",
-                    hideRedDots ? 1 : 0);
+                    hideRedDots ? 1 : 0,
+                    skipOpeningMovie ? 1 : 0);
         } catch (Throwable ignored) {
         }
     }
 
     private static native void armUnityInit(
             int port, String lang, String extDir,
-            int hideRedDots, String il2cppPath, String unityPath, String apkPath, String langCoreZip);
+            int hideRedDots, int skipOpeningMovie,
+            String il2cppPath, String unityPath, String apkPath, String langCoreZip);
 
     private static native void updateConfig(
-            String lang, int hideRedDots);
+            String lang, int hideRedDots, int skipOpeningMovie);
 }

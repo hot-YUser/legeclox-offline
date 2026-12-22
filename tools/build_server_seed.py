@@ -2393,6 +2393,235 @@ def build_gacha_index(
     }
 
 
+def _classify_editor_item(cat: int, mid: int, iid: str, is_stack: bool):
+    """Map official ItemList.csv (ItemCategory, ItemMiddleType) into player-friendly stackable editor groups."""
+    if iid == "Item_Stone_Paid":
+        return None  # Paid stones are permanently locked at offline cap
+    if cat == 6:
+        return "currency"
+    if cat == 5:
+        return "currency"
+    if cat in (10, 11, 12):
+        return "ticket" if is_stack or iid.startswith(("Item_Ticket_", "Item_SelectTicket_", "Item_Gacha_Medal_", "Item_Eventticket_")) else None
+    if cat == 1:
+        if mid in (1, 2, 9, 10, 11, 12, 13, 15):
+            return "enhance"
+        if mid in (4, 5, 6, 7):
+            return "board_book"
+        if mid == 8:
+            return "enchant"
+        if mid in (3, 14):
+            return "favor_engage"
+        return "enhance"
+    if cat == 3:
+        return "fragment"
+    if cat in (4, 20):
+        return "other"
+    if cat == 7 and is_stack:
+        return "other"
+    return None
+
+
+def build_editor_catalog(
+    zf,
+    tw_mzip,
+    en_mzip,
+    all_main_ids,
+    all_supp_ids,
+    char_by_id,
+    char_versions,
+    engaged_set,
+    rel_contents,
+    jp_items_csv,
+    frag_by_char,
+):
+    """Auto-derive authoritative trilingual catalog for the foolproof Save Progress Editor."""
+    tw_char_names, en_char_names = {}, {}
+    tw_mq_names, en_mq_names = {}, {}
+    tw_rel_names, en_rel_names = {}, {}
+    tw_item_names, en_item_names = {}, {}
+
+    for mzip_path, c_map, mq_map, rel_map, it_map in (
+        (tw_mzip, tw_char_names, tw_mq_names, tw_rel_names, tw_item_names),
+        (en_mzip, en_char_names, en_mq_names, en_rel_names, en_item_names),
+    ):
+        if not mzip_path or not os.path.exists(mzip_path):
+            continue
+        with zipfile.ZipFile(mzip_path, "r") as zloc:
+            for r in read_csv_dicts(zloc, "Character/Character.csv"):
+                cid = (r.get("CharacterID") or "").strip()
+                nm = (r.get("CharacterName") or "").strip()
+                if cid and nm:
+                    c_map[cid] = nm
+            for r in read_csv_dicts(zloc, "Quest/MainQuest.csv"):
+                qid = (r.get("QuestId") or "").strip()
+                nm = (r.get("Name") or "").strip()
+                if qid and nm:
+                    mq_map[qid] = nm
+            for r in read_csv_dicts(zloc, "ReleaseContentsSetting/ReleaseContentsSetting.csv"):
+                no = safe_int(r.get("No"), 0)
+                nm = (r.get("ContentName") or "").strip()
+                if no > 0 and nm:
+                    rel_map[no] = nm
+            for r in read_csv_dicts(zloc, "Item/ItemList.csv"):
+                iid = (r.get("ItemId") or "").strip()
+                nm = (r.get("Name") or "").strip()
+                if iid and nm:
+                    it_map[iid] = nm
+
+    # 1. Playable characters (all 439 Main + Support)
+    chars_out = []
+    char_names_by_lang = {"ja": {}, "tw": {}, "en": {}}
+    for is_supp, id_list in ((False, all_main_ids), (True, all_supp_ids)):
+        for cid in id_list:
+            cr = char_by_id[cid]
+            ja_nm = (cr.get("CharacterName") or cid).strip()
+            tw_nm = tw_char_names.get(cid) or ja_nm
+            en_nm = en_char_names.get(cid) or ja_nm
+            char_names_by_lang["ja"][cid] = ja_nm
+            char_names_by_lang["tw"][cid] = tw_nm
+            char_names_by_lang["en"][cid] = en_nm
+            chars_out.append({
+                "id": cid,
+                "is_support": is_supp,
+                "rarity": safe_int(cr.get("Rarity"), 4),
+                "soldier_type": safe_int(cr.get("SoldierType"), 1),
+                "ver": char_versions.get(cid, "1.0.0"),
+                "engageable": cid in engaged_set,
+                "ja": ja_nm,
+                "tw": tw_nm,
+                "en": en_nm,
+            })
+
+    # 2. ReleaseContentsSetting milestones (all 36 official rules)
+    rel_by_pc = {}
+    release_milestones = []
+    for r in rel_contents:
+        no = safe_int(r.get("No"), 0)
+        uc = safe_int(r.get("UnlockContent"), 0)
+        if no <= 0 or uc <= 0:
+            continue
+        p = safe_int(r.get("PartId"), 0)
+        c = safe_int(r.get("ChapterId"), 0)
+        s = safe_int(r.get("SectionId"), 0)
+        rk = safe_int(r.get("PlayerRank"), 0)
+        ja_nm = (r.get("ContentName") or "").strip()
+        tw_nm = tw_rel_names.get(no) or ja_nm
+        en_nm = en_rel_names.get(no) or ja_nm
+        release_milestones.append({
+            "no": no,
+            "part": p,
+            "chapter": c,
+            "section": s,
+            "rank": rk,
+            "unlock": uc,
+            "ja": ja_nm,
+            "tw": tw_nm,
+            "en": en_nm,
+        })
+        if p > 0 and c > 0:
+            rel_by_pc.setdefault((p, c), []).append(no)
+    release_milestones.sort(key=lambda x: x["no"])
+
+    # 3. MainQuest chapters (Part 1: 1..152, Part 2: 1..205) with exact NodeId & QuestId
+    mq_rows = read_csv_dicts(zf, "Quest/MainQuest.csv")
+    by_pc = {}
+    for r in mq_rows:
+        p_s = (r.get("Part") or "").strip()
+        c_s = (r.get("Chapter") or "").strip()
+        if not p_s.isdigit() or not c_s.isdigit():
+            continue
+        p, c = int(p_s), int(c_s)
+        sec = safe_int(r.get("Section"), 1)
+        qid = (r.get("QuestId") or "").strip()
+        nid = (r.get("NodeId") or "").strip()
+        ja_nm = (r.get("Name") or qid).strip()
+        if qid:
+            by_pc.setdefault((p, c), []).append((sec, qid, nid, ja_nm))
+
+    main_chapters = []
+    for (p, c) in sorted(by_pc.keys()):
+        entries = sorted(by_pc[(p, c)], key=lambda x: (x[0], x[1]))
+        qids = [e[1] for e in entries]
+        last_qid = entries[-1][1]
+        last_nid = entries[-1][2]
+        ja_nm = entries[0][3]
+        tw_nm = tw_mq_names.get(entries[0][1]) or ja_nm
+        en_nm = en_mq_names.get(entries[0][1]) or ja_nm
+        main_chapters.append({
+            "part": p,
+            "chapter": c,
+            "node_id": last_nid,
+            "quest_ids": qids,
+            "ja": ja_nm,
+            "tw": tw_nm,
+            "en": en_nm,
+            "unlock_nos": sorted(rel_by_pc.get((p, c), [])),
+        })
+
+    # 4. Official stackable items from ItemList.csv (with character fragment {0} placeholder resolved)
+    char_by_frag = {fid: cid for cid, fid in frag_by_char.items()}
+    items_out = []
+    seen_item = set()
+    for r in jp_items_csv:
+        iid = (r.get("ItemId") or "").strip()
+        if not iid or iid in seen_item:
+            continue
+        cat = safe_int(r.get("ItemCategory"), 0)
+        mid = safe_int(r.get("ItemMiddleType"), 0)
+        is_stack = (r.get("IsStack") or "").strip().lower() == "true"
+        grp = _classify_editor_item(cat, mid, iid, is_stack)
+        if not grp:
+            continue
+        seen_item.add(iid)
+        ja_nm = (r.get("Name") or iid).strip()
+        tw_nm = (tw_item_names.get(iid) or ja_nm).strip()
+        en_nm = (en_item_names.get(iid) or ja_nm).strip()
+        if iid in char_by_frag:
+            fcid = char_by_frag[iid]
+            if "{0}" in ja_nm:
+                ja_nm = ja_nm.replace("{0}", char_names_by_lang["ja"].get(fcid, fcid))
+            if "{0}" in tw_nm:
+                tw_nm = tw_nm.replace("{0}", char_names_by_lang["tw"].get(fcid, fcid))
+            if "{0}" in en_nm:
+                en_nm = en_nm.replace("{0}", char_names_by_lang["en"].get(fcid, fcid))
+        smax = safe_int(r.get("StackMax"), 9999999)
+        if smax <= 0:
+            smax = 9999999
+        items_out.append({
+            "id": iid,
+            "cat": cat,
+            "mid": mid,
+            "group": grp,
+            "rarity": safe_int(r.get("Rarity"), 1),
+            "max": smax,
+            "ja": ja_nm,
+            "tw": tw_nm,
+            "en": en_nm,
+        })
+
+    # Hard build-time assertions
+    assert len(chars_out) == 439, f"editor_catalog expected 439 chars, got {len(chars_out)}"
+    p1_chaps = [ch for ch in main_chapters if ch["part"] == 1]
+    p2_chaps = [ch for ch in main_chapters if ch["part"] == 2]
+    assert len(p1_chaps) == 152 and p1_chaps[-1]["node_id"] == "113", f"Unexpected Part 1 chapters: {len(p1_chaps)}"
+    assert len(p2_chaps) == 205 and p2_chaps[-1]["node_id"] == "304", f"Unexpected Part 2 chapters: {len(p2_chaps)}"
+    assert len(release_milestones) == 36, f"Expected 36 release milestones, got {len(release_milestones)}"
+    assert any(it["id"] == "Item_Stone_Free" for it in items_out), "Missing Item_Stone_Free in editor items"
+    assert any(it["id"] == "Item_Currency_Gold" for it in items_out), "Missing Item_Currency_Gold in editor items"
+    assert not any(it["id"] == "Item_Stone_Paid" for it in items_out), "Item_Stone_Paid must not be editable"
+    print(
+        f"Editor catalog: chars={len(chars_out)}, chapters={len(main_chapters)} (P1={len(p1_chaps)}, P2={len(p2_chaps)}), "
+        f"milestones={len(release_milestones)}, items={len(items_out)}"
+    )
+    return {
+        "chars": chars_out,
+        "main_chapters": main_chapters,
+        "release_milestones": release_milestones,
+        "items": items_out,
+    }
+
+
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     zf = zipfile.ZipFile(JP_MASTER_ZIP)
@@ -4494,6 +4723,23 @@ def main():
         pool_ver_by_gg=pool_ver_by_gg,
     )
     dump_json("gacha_index.json", gacha_index)
+
+    editor_catalog = build_editor_catalog(
+        zf=zf,
+        tw_mzip=gen_tw_mzip if os.path.exists(gen_tw_mzip) else tw_mzip,
+        en_mzip="$LEGECLO_OFFLINE_DIR/generated/master/master_en.zip"
+        if os.path.exists("$LEGECLO_OFFLINE_DIR/generated/master/master_en.zip")
+        else en_mzip,
+        all_main_ids=all_main_ids,
+        all_supp_ids=all_supp_ids,
+        char_by_id=char_by_id,
+        char_versions=char_versions,
+        engaged_set=set(engaged_ids),
+        rel_contents=rel_contents,
+        jp_items_csv=items,
+        frag_by_char=frag_by_char,
+    )
+    dump_json("editor_catalog.json", editor_catalog)
 
     # Build trilingual announcements (official JP rescued 2026-12-22 + official TW + official EN)
     for lang, src in [("ja", JP_ANN), ("zh-TW", TW_ANN), ("en", EN_ANN)]:

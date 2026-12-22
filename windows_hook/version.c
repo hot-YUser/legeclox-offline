@@ -266,6 +266,7 @@ static void init_config(HMODULE self) {
     g_hcfg.port = 18590;
     snprintf(g_hcfg.lang, sizeof(g_hcfg.lang), "ja");
     g_hcfg.hide_red_dots = 1;
+    g_hcfg.skip_opening_movie = 0;
 
     char path[MAX_PATH];
     DWORD len = GetModuleFileNameA(self, path, MAX_PATH);
@@ -297,6 +298,8 @@ static void init_config(HMODULE self) {
                 snprintf(g_hcfg.lang, sizeof(g_hcfg.lang), "%.31s", line + 5);
             } else if (strncmp(line, "hide_red_dots=", 14) == 0) {
                 g_hcfg.hide_red_dots = atoi(line + 14);
+            } else if (strncmp(line, "skip_opening_movie=", 19) == 0) {
+                g_hcfg.skip_opening_movie = atoi(line + 19) ? 1 : 0;
             } else if (strncmp(line, "assets_root=", 12) == 0) {
                 snprintf(g_hcfg.assets_root, sizeof(g_hcfg.assets_root), "%.511s", line + 12);
             } else if (strncmp(line, "archive_dir=", 12) == 0) {
@@ -313,8 +316,8 @@ static void init_config(HMODULE self) {
     snprintf(g_hcfg.local_res_dir, sizeof(g_hcfg.local_res_dir), "%slegeclox_cl_Data/resource", g_base_dir);
     norm_slashes(g_hcfg.local_res_dir);
 
-    plat_log("[v6hook] init dir=%s port=%d lang=%s hide_red_dots=%d assets=%s archive=%s data=%s",
-             g_base_dir, g_hcfg.port, g_hcfg.lang, g_hcfg.hide_red_dots,
+    plat_log("[v6hook] init dir=%s port=%d lang=%s hide_red_dots=%d skip_op=%d assets=%s archive=%s data=%s",
+             g_base_dir, g_hcfg.port, g_hcfg.lang, g_hcfg.hide_red_dots, g_hcfg.skip_opening_movie,
              g_hcfg.assets_root, g_hcfg.archive_dir, g_hcfg.data_dir);
 
     int is_tw = (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0);

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="Legend Clover X Offline">
+        <activity
+            android:name="com.legeclo.offline.OfflineConsoleActivity"
+            android:exported="true"
+            android:theme="@style/Theme.LegecloConsole" />
+        <service
+            android:name="com.legeclo.offline.OfflineCoreService"
+            android:exported="false"
+            android:process=":core" />
+    </application>
+</manifest>

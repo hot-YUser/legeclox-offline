@@ -17,6 +17,7 @@ typedef struct {
     int  port;
     char lang[32];
     int  hide_red_dots;
+    int  skip_opening_movie;
     char platform[16];      // "winr" or "dgs"
     char assets_root[512];  // unified .lcpack root (common/, winr/ or dgs/)
     char archive_dir[512];  // legacy read-only archive / shared root

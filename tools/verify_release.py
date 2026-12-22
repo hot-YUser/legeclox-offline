@@ -305,11 +305,18 @@ def verify_live_http_api():
         assert g0["banner_resource_id"] == "gch_NPick00298"
         assert g0["end_date"] == "9999/12/30 23:59:59"
         assert all(not g.get("is_free", False) for g in md["gacha_group"]), "hide_red_dots must suppress is_free"
-        cfg["show_all_gachas"] = False
+        # Save Editor API + skip_opening_movie config round-trip check
+        st, _, cat_raw = http_req(f"{base}/console/api/save/catalog")
+        assert st == 200
+        cat_j = json.loads(cat_raw)
+        assert len(cat_j.get("chars", [])) == 439 and len(cat_j.get("main_chapters", [])) == 357 and len(cat_j.get("items", [])) >= 2600
+        st, _, insp_raw = http_req(f"{base}/console/api/save/inspector")
+        assert st == 200 and json.loads(insp_raw).get("player_rank") == 100
+        cfg["skip_opening_movie"] = True
         http_req(f"{base}/console/api/config", "POST", cfg)
-        st, _, raw_short = http_req(f"{base}/v1/master/load_master_data")
-        assert len(json.loads(raw_short)["result"]["master_gacha"]["gacha_group"]) <= 25
-        cfg["show_all_gachas"] = True
+        st, _, st_raw = http_req(f"{base}/console/api/status")
+        assert st == 200 and json.loads(st_raw)["config"].get("skip_opening_movie") is True
+        cfg["skip_opening_movie"] = False
         http_req(f"{base}/console/api/config", "POST", cfg)
 
         # 4. user/load_user_data (Full Maxed default, 0 red dots, 15 daily rewards, TrainingNode, LegendMastery)
@@ -512,6 +519,9 @@ def verify_apks():
                 "classes2.dex",
                 "classes3.dex",
                 "lib/arm64-v8a/libv6hook.so",
+                "lib/arm64-v8a/liblegeclo_core.so",
+                "lib/arm64-v8a/libandroidx.graphics.path.so",
+                "META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory",
                 "assets/bin/Data/data.unity3d",
                 "assets/offline_master/master_ja.zip",
                 "assets/offline_master/master_zh_tw.zip",
@@ -519,6 +529,7 @@ def verify_apks():
                 "assets/offline_seed/full_max_user_data.json",
                 "assets/offline_seed/era_catalog.json",
                 "assets/offline_seed/gacha_index.json",
+                "assets/offline_seed/editor_catalog.json.gz",
                 "assets/offline_seed/master_load_ja.json.gz",
                 "assets/offline_asset_union/fileInfo_dgs_ja.json",
                 "assets/offline_locales/zh-TW/console.json",
@@ -538,7 +549,7 @@ def verify_no_secrets():
     ]
     checked = 0
     for root, dirs, files in os.walk(REPO):
-        dirs[:] = [d for d in dirs if d not in (".git", "out", "generated", "assets_rescued", "__pycache__")]
+        dirs[:] = [d for d in dirs if d not in (".git", "out", "generated", "assets_rescued", "__pycache__", "build", ".gradle")]
         for fn in files:
             p = Path(root) / fn
             if p.suffix.lower() in (".so", ".dll", ".exe", ".apk", ".png", ".jpg", ".zip", ".gz", ".unity3d"):

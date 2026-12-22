@@ -17,7 +17,15 @@ const (
 )
 
 func (gs *GameState) isFreshModeLocked() bool {
-	return gs.Cfg.SaveMode == "fresh"
+	if gs.Slots != nil {
+		if sm := gs.findSlotMetaLocked(gs.Slots.ActiveSlotID); sm != nil {
+			if sm.EconomyMode != "" {
+				return sm.EconomyMode == "normal"
+			}
+			return sm.Mode == "fresh" || sm.Mode == "part1_clear"
+		}
+	}
+	return gs.Cfg.SaveMode == "fresh" || gs.Cfg.SaveMode == "part1_clear"
 }
 
 // initialStarForRarity implements official GroundRule.csv StarInitialCountOfRarity_* (N/R=1, SR=2, SSR/UR=3).

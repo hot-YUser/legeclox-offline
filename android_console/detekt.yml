@@ -1,0 +1,23 @@
+Compose:
+  Material2:
+    active: true
+
+naming:
+  FunctionNaming:
+    ignoreAnnotated: ['Composable']
+
+style:
+  ForbiddenImport:
+    active: true
+    excludes: ['**/ui/theme/**']
+    forbiddenImports:
+      - value: 'androidx.compose.material.*'
+        reason: '禁止使用已棄用的 Material 2，必須改用 androidx.compose.material3。'
+      - value: 'androidx.compose.foundation.shape.RoundedCornerShape'
+        reason: '禁止手刻圓角，必須使用 MaterialTheme.shapes 或 M3 元件預設形狀。'
+      - value: 'androidx.compose.ui.draw.shadow'
+        reason: '原生 M3 使用 Surface(tonalElevation) 與 surfaceContainer 色階分層，禁止手加陰影。'
+      - value: 'androidx.compose.foundation.text.BasicText*'
+        reason: '禁止降級使用底層 BasicText / BasicTextField，必須使用 M3 的 Text / OutlinedTextField / TextField。'
+    allowedImports:
+      - 'androidx.compose.material.icons.*'

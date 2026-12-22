@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Build Legend Clover X v6.0.0 dual-package Android APKs (standard & .offline)."""
 
+from __future__ import annotations
+
 import argparse
 import gzip
 import os
 import re
 import shutil
+import struct
 import subprocess
-import sys
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+
+ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
 
 REPO = Path(__file__).resolve().parent.parent
 ARCHIVE = Path(os.environ.get("LEGECLO_ARCHIVE", "$LEGECLO_ARCHIVE_DIR"))
 BASE_APK = ARCHIVE / "server_data" / "apks" / "jp_dmm_x_5.1.0.apk"
+CONSOLE_DIR = REPO / "android_console"
+CONSOLE_RELEASE_APK = CONSOLE_DIR / "app" / "build" / "outputs" / "apk" / "release" / "app-release-unsigned.apk"
 
 
 def _find_android_sdk() -> Path:
@@ -38,75 +45,42 @@ def _find_cache_tool(env_key: str, filename: str) -> Path:
     return cache_root / "legeclo_tools" / filename
 
 
+def _find_win_gradle_bat() -> str:
+    env_bat = os.environ.get("LEGECLO_GRADLE_BAT")
+    if env_bat:
+        return env_bat
+    for cand in sorted(Path("/mnt/c/Users").glob("*/.gradle/wrapper/dists/gradle-9.*/**/bin/gradle.bat")):
+        if cand.is_file():
+            return to_win_path(cand)
+    raise FileNotFoundError("Windows gradle.bat (9.x) not found under C:\\Users\\*\\.gradle\\wrapper\\dists")
+
+
+def _find_win_jdk_home() -> str:
+    env_jdk = os.environ.get("LEGECLO_WIN_JAVA_HOME")
+    if env_jdk:
+        return env_jdk
+    # 8.3 short path avoids cmd.exe / gradle.bat space-quoting bugs in Program Files
+    if Path("/mnt/c/Program Files/BellSoft/LibericaJDK-23/bin/java.exe").is_file():
+        return r"C:\PROGRA~1\BellSoft\LibericaJDK-23"
+    for cand in sorted(Path("/mnt/c/Program Files").glob("*/*jdk*/bin/java.exe")):
+        return to_win_path(cand.parent.parent)
+    raise FileNotFoundError("Windows JDK 17/21/23 not found; set LEGECLO_WIN_JAVA_HOME")
+
+
 ANDROID_SDK = _find_android_sdk()
 APKTOOL_JAR = _find_cache_tool("LEGECLO_APKTOOL_JAR", "apktool.jar")
 KEYSTORE = _find_cache_tool("LEGECLO_KEYSTORE", "offline_release.jks")
-_platforms = sorted((ANDROID_SDK / "platforms").glob("android-*"))
-ANDROID_JAR = _platforms[-1] / "android.jar" if _platforms else ANDROID_SDK / "platforms" / "android-36" / "android.jar"
 _bt_dirs = sorted((ANDROID_SDK / "build-tools").glob("*"))
 BUILD_TOOLS = _bt_dirs[-1] if _bt_dirs else ANDROID_SDK / "build-tools" / "37.0.0"
-D8_JAR = BUILD_TOOLS / "lib" / "d8.jar"
 APKSIGNER_JAR = BUILD_TOOLS / "lib" / "apksigner.jar"
 ZIPALIGN_EXE = BUILD_TOOLS / ("zipalign.exe" if (BUILD_TOOLS / "zipalign.exe").is_file() else "zipalign")
+AAPT2_EXE = BUILD_TOOLS / ("aapt2.exe" if (BUILD_TOOLS / "aapt2.exe").is_file() else "aapt2")
 
 WORK_ROOT = Path("/tmp/legeclo_apk_build")
 LINUX_GO = Path("$LEGECLO_TOOLS_ROOT/go/bin/go")
-NDK_CLANG = Path("$LEGECLO_TOOLS_ROOT/ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang")
-
-
-def build_native_libs():
-    """Compile unified Android ARM64 native libraries (libv6hook.so + liblegeclo_core.so), both 16KB aligned."""
-    if not NDK_CLANG.is_file():
-        raise FileNotFoundError(f"Android NDK clang not found: {NDK_CLANG}")
-
-    # 1. libv6hook.so (android_hook/v6hook.c + hook_common/*.c)
-    hook_so = REPO / "android_hook" / "libv6hook.so"
-    run(
-        [
-            str(NDK_CLANG),
-            "-shared", "-fPIC", "-O2",
-            "-Wall", "-Wextra", "-Werror",
-            "-Wl,-z,max-page-size=16384",
-            "-o", str(hook_so),
-            str(REPO / "android_hook" / "v6hook.c"),
-            str(REPO / "hook_common" / "il2cpp_hooks.c"),
-            str(REPO / "hook_common" / "ingame_ui.c"),
-            "-llog", "-ldl", "-s",
-        ],
-        timeout=90,
-    )
-    print(f"[native] Built {hook_so} ({hook_so.stat().st_size:,} B)", flush=True)
-
-    # 2. liblegeclo_core.so (unified Go core -> Android ARM64 c-shared, 16KB aligned)
-    if not LINUX_GO.is_file():
-        raise FileNotFoundError(f"Cached Linux Go toolchain not found: {LINUX_GO}")
-    core_so = REPO / "android_hook" / "liblegeclo_core.so"
-    env = os.environ.copy()
-    env["CGO_ENABLED"] = "1"
-    env["GOOS"] = "android"
-    env["GOARCH"] = "arm64"
-    env["CC"] = str(NDK_CLANG)
-    print(f"+ {LINUX_GO} build -buildmode=c-shared -o {core_so} ./cmd/android_core", flush=True)
-    res = subprocess.run(
-        [
-            str(LINUX_GO),
-            "build",
-            "-buildmode=c-shared",
-            "-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384",
-            "-o", str(core_so),
-            "./cmd/android_core",
-        ],
-        cwd=str(REPO),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        timeout=180,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"Go android_core build failed ({res.returncode})")
-    hdr = core_so.with_suffix(".h")
-    if hdr.exists():
-        hdr.unlink()
-    print(f"[native] Built {core_so} ({core_so.stat().st_size:,} B)", flush=True)
+NDK_CLANG = Path(
+    "$LEGECLO_TOOLS_ROOT/ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+)
 
 
 def run(cmd, cwd=None, timeout=180):
@@ -141,54 +115,314 @@ def to_win_path(p: Path) -> str:
         drive = s[5].upper()
         rest = s[7:].replace("/", "\\")
         return f"{drive}:\\{rest}"
-    # Fallback via wslpath
     out = subprocess.check_output(["wslpath", "-w", s], stdin=subprocess.DEVNULL).decode().strip()
     return out
 
 
-def compile_java_to_dex(out_dex: Path):
-    javac_dir = WORK_ROOT / "javac_out"
-    dex_dir = WORK_ROOT / "dex_out"
-    shutil.rmtree(javac_dir, ignore_errors=True)
-    shutil.rmtree(dex_dir, ignore_errors=True)
-    javac_dir.mkdir(parents=True, exist_ok=True)
-    dex_dir.mkdir(parents=True, exist_ok=True)
+def build_native_libs():
+    """Compile unified Android ARM64 native libraries (libv6hook.so + liblegeclo_core.so), both 16KB aligned."""
+    if not NDK_CLANG.is_file():
+        raise FileNotFoundError(f"Android NDK clang not found: {NDK_CLANG}")
 
-    java_files = sorted((REPO / "android_server" / "src" / "com" / "legeclo" / "offline").glob("*.java"))
-    if not java_files:
-        raise FileNotFoundError("No Java files found under android_server/src/com/legeclo/offline")
-
+    hook_so = REPO / "android_hook" / "libv6hook.so"
     run(
         [
-            "javac",
-            "-source", "11",
-            "-target", "11",
-            "-encoding", "UTF-8",
-            "-cp", str(ANDROID_JAR),
-            "-d", str(javac_dir),
-            *[str(f) for f in java_files],
-        ],
-        timeout=60,
-    )
-
-    class_files = sorted(javac_dir.rglob("*.class"))
-    run(
-        [
-            "java",
-            "-cp", str(D8_JAR),
-            "com.android.tools.r8.D8",
-            "--min-api", "28",
-            "--lib", str(ANDROID_JAR),
-            "--output", str(dex_dir),
-            *[str(c) for c in class_files],
+            str(NDK_CLANG),
+            "-shared", "-fPIC", "-O2",
+            "-Wall", "-Wextra", "-Werror",
+            "-Wl,-z,max-page-size=16384",
+            "-o", str(hook_so),
+            str(REPO / "android_hook" / "v6hook.c"),
+            str(REPO / "hook_common" / "il2cpp_hooks.c"),
+            str(REPO / "hook_common" / "ingame_ui.c"),
+            "-llog", "-ldl", "-s",
         ],
         timeout=90,
     )
-    produced = dex_dir / "classes.dex"
-    if not produced.is_file():
-        raise FileNotFoundError("d8 did not produce classes.dex")
-    shutil.copy2(produced, out_dex)
-    print(f"[dex] Built {out_dex} ({out_dex.stat().st_size:,} B)", flush=True)
+    print(f"[native] Built {hook_so} ({hook_so.stat().st_size:,} B)", flush=True)
+
+    if not LINUX_GO.is_file():
+        raise FileNotFoundError(f"Cached Linux Go toolchain not found: {LINUX_GO}")
+    core_so = REPO / "android_hook" / "liblegeclo_core.so"
+    env = os.environ.copy()
+    env["CGO_ENABLED"] = "1"
+    env["GOOS"] = "android"
+    env["GOARCH"] = "arm64"
+    env["CC"] = str(NDK_CLANG)
+    print(f"+ {LINUX_GO} build -buildmode=c-shared -o {core_so} ./cmd/android_core", flush=True)
+    res = subprocess.run(
+        [
+            str(LINUX_GO),
+            "build",
+            "-buildmode=c-shared",
+            "-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384",
+            "-o", str(core_so),
+            "./cmd/android_core",
+        ],
+        cwd=str(REPO),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        timeout=180,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Go android_core build failed ({res.returncode})")
+    hdr = core_so.with_suffix(".h")
+    if hdr.exists():
+        hdr.unlink()
+    print(f"[native] Built {core_so} ({core_so.stat().st_size:,} B)", flush=True)
+
+
+def build_android_console_apk(skip_gradle: bool = False) -> Path:
+    """Run Phase 4 Gradle gate (detekt + Konsist tests + R8 release APK) for android_console/."""
+    if not skip_gradle:
+        gradle_bat = _find_win_gradle_bat()
+        jdk_home = _find_win_jdk_home()
+        jdk_home_slash = jdk_home.replace("\\", "/")
+        sdk_win = to_win_path(ANDROID_SDK)
+        console_win = to_win_path(CONSOLE_DIR)
+        cmd_str = (
+            f"set JAVA_HOME={jdk_home}&& "
+            f"set ANDROID_HOME={sdk_win}&& "
+            f"cd /d {console_win} && "
+            f"{gradle_bat} -Dorg.gradle.java.home={jdk_home_slash} "
+            f"detekt testDebugUnitTest assembleRelease --no-daemon"
+        )
+        run(["cmd.exe", "/c", cmd_str], timeout=300)
+    if not CONSOLE_RELEASE_APK.is_file():
+        raise FileNotFoundError(f"Compose release APK not found: {CONSOLE_RELEASE_APK}")
+    print(f"[compose] Using {CONSOLE_RELEASE_APK} ({CONSOLE_RELEASE_APK.stat().st_size:,} B)", flush=True)
+    return CONSOLE_RELEASE_APK
+
+
+def _parse_public_xml(path: Path) -> dict[tuple[str, str], str]:
+    root = ET.parse(path).getroot()
+    out: dict[tuple[str, str], str] = {}
+    for el in root.findall("public"):
+        out[(el.attrib["type"], el.attrib["name"])] = el.attrib["id"].lower()
+    return out
+
+
+def _xml_elem_res_type(tag: str, fname: str) -> str:
+    if tag == "item":
+        return fname.removesuffix(".xml").rstrip("s")
+    if tag == "declare-styleable":
+        return "styleable"
+    return tag
+
+
+def _merge_values_xml(base_xml: Path, cons_xml: Path, allowed_new_names: set[tuple[str, str]] | None):
+    """Merge non-conflicting resource elements from cons_xml into base_xml."""
+    cons_tree = ET.parse(cons_xml)
+    cons_root = cons_tree.getroot()
+    if not base_xml.exists():
+        base_xml.parent.mkdir(parents=True, exist_ok=True)
+        if allowed_new_names is None:
+            shutil.copy2(cons_xml, base_xml)
+            return
+        new_root = ET.Element(cons_root.tag, cons_root.attrib)
+        added = 0
+        for child in cons_root:
+            name = child.attrib.get("name", "")
+            rtype = child.attrib.get("type") or _xml_elem_res_type(child.tag, cons_xml.name)
+            if (rtype, name) in allowed_new_names:
+                new_root.append(child)
+                added += 1
+        if added > 0:
+            ET.indent(new_root, space="    ")
+            ET.ElementTree(new_root).write(base_xml, encoding="utf-8", xml_declaration=True)
+        return
+
+    base_tree = ET.parse(base_xml)
+    base_root = base_tree.getroot()
+    existing: set[tuple[str, str]] = set()
+    for el in base_root:
+        existing.add((el.tag, el.attrib.get("name", "")))
+    changed = False
+    for child in cons_root:
+        key = (child.tag, child.attrib.get("name", ""))
+        if key in existing:
+            continue
+        if allowed_new_names is not None:
+            rtype = child.attrib.get("type") or _xml_elem_res_type(child.tag, cons_xml.name)
+            if (rtype, key[1]) not in allowed_new_names:
+                continue
+        base_root.append(child)
+        existing.add(key)
+        changed = True
+    if changed:
+        ET.indent(base_root, space="    ")
+        base_tree.write(base_xml, encoding="utf-8", xml_declaration=True)
+
+
+def merge_compose_console(base_dir: Path, console_apk: Path) -> dict[str, tuple[str, str]]:
+    """
+    Merge Jetpack Compose M3 release APK into apktool-decoded base_dir:
+      1. Merge missing file + values* resources and allocate deterministic non-colliding public.xml IDs.
+      2. Remap all R$*.smali 0x7f resource IDs (including R$styleable array-data) and union any base R$ fields.
+      3. Strip exact overlapping .smali classes from base_dir/smali* and install Compose smali as smali_classes3.
+      4. Copy Compose native lib (libandroidx.graphics.path.so) + META-INF/services/* + kotlin builtins.
+    Returns expected_res: dict[new_id_hex_lower, (type, name)] for hard post-build verification.
+    """
+    cons_dir = WORK_ROOT / "cons_dec"
+    shutil.rmtree(cons_dir, ignore_errors=True)
+    run(["java", "-Xmx3g", "-jar", str(APKTOOL_JAR), "d", "-f", "-o", str(cons_dir), str(console_apk)], timeout=180)
+
+    # 1. Compute deterministic old_id -> new_id resource mapping
+    base_pub_path = base_dir / "res" / "values" / "public.xml"
+    cons_pub_path = cons_dir / "res" / "values" / "public.xml"
+    base_pub = _parse_public_xml(base_pub_path)
+    cons_pub = _parse_public_xml(cons_pub_path)
+
+    next_id_by_type: dict[str, int] = {}
+    for (rtype, _), id_hex in base_pub.items():
+        val = int(id_hex, 16)
+        next_id_by_type[rtype] = max(next_id_by_type.get(rtype, 0), val + 1)
+
+    old_to_new: dict[str, str] = {}
+    expected_res: dict[str, tuple[str, str]] = {}
+    new_pub_entries: list[tuple[str, str, str]] = []
+    only_new_keys: set[tuple[str, str]] = set()
+
+    for (rtype, name), old_id in sorted(cons_pub.items()):
+        if (rtype, name) in base_pub:
+            new_id = base_pub[(rtype, name)]
+        else:
+            if rtype not in next_id_by_type:
+                raise RuntimeError(f"Unexpected new resource type not present in base APK: {rtype}")
+            nid = next_id_by_type[rtype]
+            next_id_by_type[rtype] = nid + 1
+            new_id = f"0x{nid:08x}"
+            new_pub_entries.append((rtype, name, new_id))
+            only_new_keys.add((rtype, name))
+        old_to_new[old_id] = new_id
+        expected_res[new_id] = (rtype, name)
+
+    # Copy missing non-values resource files (color/, drawable*/, layout/)
+    copied_files = 0
+    for src in sorted((cons_dir / "res").rglob("*")):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(cons_dir / "res")
+        if rel.parts[0].startswith("values"):
+            continue
+        dst = base_dir / "res" / rel
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied_files += 1
+
+    # Merge values*/*.xml (skipping public.xml; only adding new keys so base game resources stay untouched)
+    for vdir in sorted((cons_dir / "res").glob("values*")):
+        if not vdir.is_dir():
+            continue
+        for xml_f in sorted(vdir.glob("*.xml")):
+            if xml_f.name == "public.xml":
+                continue
+            dst_xml = base_dir / "res" / vdir.name / xml_f.name
+            _merge_values_xml(dst_xml, xml_f, only_new_keys)
+
+    # Append newly allocated IDs to base_dir/res/values/public.xml
+    pub_tree = ET.parse(base_pub_path)
+    pub_root = pub_tree.getroot()
+    for rtype, name, new_id in new_pub_entries:
+        ET.SubElement(pub_root, "public", {"type": rtype, "name": name, "id": new_id})
+    ET.indent(pub_root, space="    ")
+    pub_tree.write(base_pub_path, encoding="utf-8", xml_declaration=True)
+    print(
+        f"[compose-res] Merged {len(new_pub_entries)} new resources ({copied_files} files), "
+        f"reused {len(cons_pub) - len(new_pub_entries)} shared base resources",
+        flush=True,
+    )
+
+    # 2. Remap all 0x7fXXXXXX resource IDs inside Compose R$*.smali files
+    cons_smali_dirs = sorted(cons_dir.glob("smali*"))
+    hex_re = re.compile(r"\b(0x7f[0-9a-f]{6})\b", re.I)
+    high16_re = re.compile(r"\bconst/high16(\s+[vp]\d+,\s*0x7f[0-9a-f]{6})\b", re.I)
+    cons_rel_map: dict[str, Path] = {}
+    remapped_hits = 0
+    for sdir in cons_smali_dirs:
+        for fp in sdir.rglob("*.smali"):
+            rel = fp.relative_to(sdir).as_posix()
+            cons_rel_map[rel] = fp
+            if "/R$" in f"/{rel}":
+                txt = fp.read_text(encoding="utf-8")
+
+                def _sub(m: re.Match) -> str:
+                    nonlocal remapped_hits
+                    k = m.group(1).lower()
+                    if k in old_to_new:
+                        remapped_hits += 1
+                        return old_to_new[k]
+                    return m.group(0)
+
+                new_txt = hex_re.sub(_sub, txt)
+                # Dalvik const/high16 requires low 16 bits == 0; remapped IDs may have non-zero low 16 bits.
+                new_txt = high16_re.sub(r"const\1", new_txt)
+                if new_txt != txt:
+                    fp.write_text(new_txt, encoding="utf-8")
+
+    # 3. Strip overlapping .smali from base_dir/smali* (preserving any extra base R$ static int fields!)
+    r_field_re = re.compile(r"^(\.field public static (?:final )?(\w+):I = (0x7f[0-9a-f]{6}))$", re.M)
+    stripped = 0
+    unioned_r_fields = 0
+    for b_sdir in sorted(base_dir.glob("smali*")):
+        for bfp in list(b_sdir.rglob("*.smali")):
+            rel = bfp.relative_to(b_sdir).as_posix()
+            if rel not in cons_rel_map:
+                continue
+            cfp = cons_rel_map[rel]
+            if "/R$" in f"/{rel}" and not rel.endswith("R$styleable.smali"):
+                b_txt = bfp.read_text(encoding="utf-8")
+                c_txt = cfp.read_text(encoding="utf-8")
+                existing_names = {m.group(2) for m in r_field_re.finditer(c_txt)}
+                extra_lines = []
+                for m in r_field_re.finditer(b_txt):
+                    if m.group(2) not in existing_names:
+                        extra_lines.append(m.group(1))
+                        existing_names.add(m.group(2))
+                if extra_lines:
+                    anchor = "# static fields\n"
+                    block = "\n".join(extra_lines) + "\n\n"
+                    if anchor in c_txt:
+                        c_txt = c_txt.replace(anchor, anchor + block, 1)
+                    else:
+                        c_txt = c_txt + "\n# static fields\n" + block
+                    cfp.write_text(c_txt, encoding="utf-8")
+                    unioned_r_fields += len(extra_lines)
+            bfp.unlink()
+            stripped += 1
+
+    # Install Compose smali tree(s) as smali_classes3 (+ smali_classes4 if ever multi-dex)
+    next_idx = 3
+    while (base_dir / f"smali_classes{next_idx}").exists():
+        next_idx += 1
+    for sdir in cons_smali_dirs:
+        dst_sdir = base_dir / f"smali_classes{next_idx}"
+        shutil.copytree(sdir, dst_sdir)
+        next_idx += 1
+
+    # 4. Copy Compose arm64 native lib + META-INF/services/* + kotlin builtins
+    gpath_so = cons_dir / "lib" / "arm64-v8a" / "libandroidx.graphics.path.so"
+    if not gpath_so.is_file():
+        raise FileNotFoundError(f"Expected Compose native library missing: {gpath_so}")
+    shutil.copy2(gpath_so, base_dir / "lib" / "arm64-v8a" / "libandroidx.graphics.path.so")
+
+    for sub in ("META-INF/services", "kotlin"):
+        src_u = cons_dir / "unknown" / sub
+        if src_u.is_dir():
+            for fp in sorted(src_u.rglob("*")):
+                if fp.is_file():
+                    dst_u = base_dir / "unknown" / fp.relative_to(cons_dir / "unknown")
+                    dst_u.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fp, dst_u)
+
+    print(
+        f"[compose-dex] Installed {len(cons_rel_map)} Compose classes into smali_classes3 "
+        f"(stripped {stripped} overlapping base classes, remapped {remapped_hits} R$ IDs, "
+        f"unioned {unioned_r_fields} base R$ fields)",
+        flush=True,
+    )
+    return expected_res
 
 
 def replace_smali_method(text: str, sig_prefix: str, new_body: str) -> str:
@@ -203,8 +437,6 @@ def replace_smali_method(text: str, sig_prefix: str, new_body: str) -> str:
 
 
 def patch_smali(base_dir: Path):
-    # 1. UnityPlayerActivity.onCreate -> invoke OfflineBootstrap.onUnityActivityCreate(this) before UnityPlayer init
-    #    UnityPlayerActivity.onResume -> invoke OfflineBootstrap.onUnityActivityResume(this) to keep :core BIND_IMPORTANT alive
     upa = base_dir / "smali_classes2" / "com" / "unity3d" / "player" / "UnityPlayerActivity.smali"
     s = upa.read_text(encoding="utf-8")
     hook_call = "    invoke-static {p0}, Lcom/legeclo/offline/OfflineBootstrap;->onUnityActivityCreate(Landroid/content/Context;)V\n\n"
@@ -215,14 +447,17 @@ def patch_smali(base_dir: Path):
         s = s.replace(target, hook_call + target, 1)
     resume_hook = "    invoke-static {p0}, Lcom/legeclo/offline/OfflineBootstrap;->onUnityActivityResume(Landroid/content/Context;)V\n\n"
     if "OfflineBootstrap;->onUnityActivityResume" not in s:
-        m_res = re.search(r"(\.method [^\n]* onResume\(\)V\n.*?invoke-super \{p0\}, Landroid/app/Activity;->onResume\(\)V\n)", s, re.DOTALL)
+        m_res = re.search(
+            r"(\.method [^\n]* onResume\(\)V\n.*?invoke-super \{p0\}, Landroid/app/Activity;->onResume\(\)V\n)",
+            s,
+            re.DOTALL,
+        )
         if not m_res:
             raise RuntimeError("UnityPlayerActivity.onResume() super call not found in UnityPlayerActivity.smali")
         s = s[: m_res.end()] + "\n" + resume_hook + s[m_res.end() :]
     upa.write_text(s, encoding="utf-8")
     print("[smali] Patched UnityPlayerActivity.smali (onCreate + onResume)", flush=True)
 
-    # 2. DmmGamesSdkBasement -> always initialized offline adult account, no outbound telemetry
     base_sdk = base_dir / "smali" / "com" / "dmm" / "games" / "android" / "sdk" / "basement" / "DmmGamesSdkBasement.smali"
     s = base_sdk.read_text(encoding="utf-8")
     s = replace_smali_method(s, "isInitialized()Z", "    .locals 1\n    const/4 v0, 0x1\n    return v0")
@@ -240,8 +475,9 @@ def patch_smali(base_dir: Path):
     base_sdk.write_text(s, encoding="utf-8")
     print("[smali] Patched DmmGamesSdkBasement.smali", flush=True)
 
-    # 3. DmmGamesStoreSdkBridgeActivity.launchActivity -> short-circuit INIT straight to onActivityResult(-1)
-    bridge_act = base_dir / "smali" / "com" / "dmm" / "games" / "android" / "bridge" / "sdk" / "store" / "DmmGamesStoreSdkBridgeActivity.smali"
+    bridge_act = (
+        base_dir / "smali" / "com" / "dmm" / "games" / "android" / "bridge" / "sdk" / "store" / "DmmGamesStoreSdkBridgeActivity.smali"
+    )
     s = bridge_act.read_text(encoding="utf-8")
     old_block = """    iget p2, v0, Lcom/dmm/games/android/bridge/sdk/store/DmmGamesStoreSdkBridgeActivity$Kind;->requestCode:I
 
@@ -261,7 +497,6 @@ def patch_smali(base_dir: Path):
 
 
 def inject_assets_and_libs(base_dir: Path):
-    # Network security config -> permit localhost cleartext
     nsc = base_dir / "res" / "xml" / "network_security_config.xml"
     nsc.parent.mkdir(parents=True, exist_ok=True)
     nsc.write_text(
@@ -278,23 +513,17 @@ def inject_assets_and_libs(base_dir: Path):
         encoding="utf-8",
     )
 
-    # Native libraries: libv6hook.so (IL2CPP hook) + liblegeclo_core.so (unified Go core)
-    lib_dst = base_dir / "lib" / "arm64-v8a" / "libv6hook.so"
-    shutil.copy2(REPO / "android_hook" / "libv6hook.so", lib_dst)
-    core_dst = base_dir / "lib" / "arm64-v8a" / "liblegeclo_core.so"
-    shutil.copy2(REPO / "android_hook" / "liblegeclo_core.so", core_dst)
+    shutil.copy2(REPO / "android_hook" / "libv6hook.so", base_dir / "lib" / "arm64-v8a" / "libv6hook.so")
+    shutil.copy2(REPO / "android_hook" / "liblegeclo_core.so", base_dir / "lib" / "arm64-v8a" / "liblegeclo_core.so")
 
-    # Verbatim JP 5.1.0 data.unity3d (TW/EN cores mounted dynamically via libunity.so VFS hook)
     data_dst = base_dir / "assets" / "bin" / "Data" / "data.unity3d"
     shutil.copy2(REPO / "generated" / "core_lang" / "android" / "ja" / "data.unity3d", data_dst)
 
-    # Master ZIPs + meta
     m_dst = base_dir / "assets" / "offline_master"
     m_dst.mkdir(parents=True, exist_ok=True)
     for fn in ("master_ja.zip", "master_zh_tw.zip", "master_en.zip", "master_meta.json"):
         shutil.copy2(REPO / "generated" / "master" / fn, m_dst / fn)
 
-    # Seeds (compress large master_load_*.json with gzip to save ~45 MB in APK)
     s_dst = base_dir / "assets" / "offline_seed"
     s_dst.mkdir(parents=True, exist_ok=True)
     for fn in (
@@ -320,7 +549,12 @@ def inject_assets_and_libs(base_dir: Path):
         with open(ratios_src, "rb") as fin, gzip.open(s_dst / "gacha_ratios_bundle.json.gz", "wb", compresslevel=6) as fout:
             shutil.copyfileobj(fin, fout)
 
-    # Official rescued trilingual misc static pages (jp_misc + el_tw_misc + el_en_misc, excluding large webfonts)
+    edcat_src = REPO / "generated" / "seed" / "editor_catalog.json"
+    if not edcat_src.is_file():
+        raise FileNotFoundError(f"editor_catalog.json missing: {edcat_src}")
+    with open(edcat_src, "rb") as fin, gzip.open(s_dst / "editor_catalog.json.gz", "wb", compresslevel=6) as fout:
+        shutil.copyfileobj(fin, fout)
+
     for sub, src_dir in (
         ("jp_misc", REPO / "assets_rescued" / "jp_misc"),
         ("el_tw_misc", ARCHIVE / "server_data" / "misc_static" / "el_tw_misc"),
@@ -339,7 +573,6 @@ def inject_assets_and_libs(base_dir: Path):
             dst_f.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(fp, dst_f)
 
-    # Official rescued JP in-game announcement HTMLs (30 KB total)
     jp_notif_dir = REPO / "assets_rescued" / "jp_notifications" / "notification.legend-clover.net"
     if jp_notif_dir.is_dir():
         notif_dst = base_dir / "assets" / "offline_notification" / "jp_notifications"
@@ -351,7 +584,6 @@ def inject_assets_and_libs(base_dir: Path):
             dst_f.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(fp, dst_f)
 
-    # Asset union dgs manifests + lcpack_manifest
     u_dst = base_dir / "assets" / "offline_asset_union"
     u_dst.mkdir(parents=True, exist_ok=True)
     for fn in ("fileInfo_dgs_ja.json", "fileInfo_dgs_zh_tw.json", "fileInfo_dgs_en.json", "overlay_manifest.json"):
@@ -360,24 +592,21 @@ def inject_assets_and_libs(base_dir: Path):
     if lc_man.is_file():
         shutil.copy2(lc_man, u_dst / "lcpack_manifest.json")
 
-    # Console locales only (no runtime UI string-guessing dictionaries)
     l_dst = base_dir / "assets" / "offline_locales"
     for lang in ("ja", "zh-TW", "en", "zh-CN"):
         (l_dst / lang).mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / "locales" / lang / "console.json", l_dst / lang / "console.json")
 
-    # Update apktool.yml versionCode / versionName
     yml_path = base_dir / "apktool.yml"
     yml = yml_path.read_text(encoding="utf-8")
     yml = re.sub(r"versionCode:\s*\d+", "versionCode: 186000", yml)
     yml = re.sub(r"versionName:\s*[^\n]+", "versionName: 6.0.0", yml)
     yml_path.write_text(yml, encoding="utf-8")
-    print("[assets] Injected libv6hook.so, patched data.unity3d, trilingual masters, seeds, locales", flush=True)
+    print("[assets] Injected libv6hook.so, liblegeclo_core.so, data.unity3d, masters, seeds, editor_catalog, locales", flush=True)
 
 
 def patch_manifest(manifest_path: Path, pkg_name: str, app_label: str):
     xml = manifest_path.read_text(encoding="utf-8")
-    # 1. Fix installLocation to internalOnly (prevents Android container errors) & add MANAGE_EXTERNAL_STORAGE
     xml = xml.replace('android:installLocation="preferExternal"', 'android:installLocation="internalOnly"')
     if "MANAGE_EXTERNAL_STORAGE" not in xml:
         xml = xml.replace(
@@ -386,13 +615,11 @@ def patch_manifest(manifest_path: Path, pkg_name: str, app_label: str):
             1,
         )
 
-    # 2. Permit cleartext traffic + largeHeap (prevents ART OOM on full_max saves & large Unity assets)
     if "android:usesCleartextTraffic" not in xml:
         xml = xml.replace("<application ", '<application android:usesCleartextTraffic="true" ', 1)
     if "android:largeHeap" not in xml:
         xml = xml.replace("<application ", '<application android:largeHeap="true" ', 1)
 
-    # 3. Move LAUNCHER filter to OfflineConsoleActivity; keep UnityPlayerActivity exported
     launcher_filter = (
         "            <intent-filter>\n"
         '                <category android:name="android.intent.category.LAUNCHER"/>\n'
@@ -403,11 +630,10 @@ def patch_manifest(manifest_path: Path, pkg_name: str, app_label: str):
     if launcher_filter not in xml:
         raise RuntimeError("Expected LAUNCHER intent-filter not found in AndroidManifest.xml")
 
-    console_activity = (
+    console_components = (
         f'        <activity android:exported="true" android:label="{app_label}" '
         'android:name="com.legeclo.offline.OfflineConsoleActivity" '
-        'android:screenOrientation="portrait" '
-        'android:theme="@android:style/Theme.Material.Light.NoActionBar">\n'
+        'android:theme="@style/Theme.LegecloConsole">\n'
         "            <intent-filter>\n"
         '                <action android:name="android.intent.action.MAIN"/>\n'
         '                <category android:name="android.intent.category.LAUNCHER"/>\n'
@@ -416,11 +642,18 @@ def patch_manifest(manifest_path: Path, pkg_name: str, app_label: str):
         '        <service android:exported="false" '
         'android:name="com.legeclo.offline.OfflineCoreService" '
         'android:process=":core"/>\n'
+        '        <provider android:authorities="jp.co.dmm.dmmgames.legeclox.androidx-startup" '
+        'android:exported="false" android:name="androidx.startup.InitializationProvider">\n'
+        '            <meta-data android:name="androidx.emoji2.text.EmojiCompatInitializer" android:value="androidx.startup"/>\n'
+        '            <meta-data android:name="androidx.lifecycle.ProcessLifecycleInitializer" android:value="androidx.startup"/>\n'
+        '            <meta-data android:name="androidx.profileinstaller.ProfileInstallerInitializer" android:value="androidx.startup"/>\n'
+        "        </provider>\n"
+        '        <uses-library android:name="androidx.window.extensions" android:required="false"/>\n'
+        '        <uses-library android:name="androidx.window.sidecar" android:required="false"/>\n'
     )
     xml = xml.replace(launcher_filter, "", 1)
-    xml = xml.replace("</application>", console_activity + "    </application>", 1)
+    xml = xml.replace("</application>", console_components + "    </application>", 1)
 
-    # 4. Rename package + all authorities/permissions for .offline coexist variant
     if pkg_name != "jp.co.dmm.dmmgames.legeclox":
         xml = xml.replace("jp.co.dmm.dmmgames.legeclox", pkg_name)
         xml = xml.replace('android:label="@string/app_name"', f'android:label="{app_label}"')
@@ -429,28 +662,116 @@ def patch_manifest(manifest_path: Path, pkg_name: str, app_label: str):
     print(f"[manifest] Configured package={pkg_name} label={app_label}", flush=True)
 
 
-def build_variant(base_dir: Path, dex_path: Path, pkg_name: str, app_label: str, out_apk: Path, ks_pass: str):
+def _dex_class_descriptors(dex_bytes: bytes) -> set[str]:
+    _, string_ids_off = struct.unpack_from("<II", dex_bytes, 56)
+    _, type_ids_off = struct.unpack_from("<II", dex_bytes, 64)
+    class_defs_size, class_defs_off = struct.unpack_from("<II", dex_bytes, 96)
+
+    def _get_str(idx: int) -> str:
+        p = struct.unpack_from("<I", dex_bytes, string_ids_off + idx * 4)[0]
+        while dex_bytes[p] & 0x80:
+            p += 1
+        p += 1
+        return dex_bytes[p : dex_bytes.index(0, p)].decode("utf-8", errors="replace")
+
+    out: set[str] = set()
+    for i in range(class_defs_size):
+        cidx = struct.unpack_from("<I", dex_bytes, class_defs_off + i * 32)[0]
+        didx = struct.unpack_from("<I", dex_bytes, type_ids_off + cidx * 4)[0]
+        out.add(_get_str(didx))
+    return out
+
+
+def verify_built_apk(apk_path: Path, expected_res: dict[str, tuple[str, str]]):
+    """Hard post-build integrity assertions: zero duplicate DEX classes, 100% Compose R IDs in resources.arsc, 16KB aligned."""
+    seen: dict[str, str] = {}
+    dups: list[tuple[str, str, str]] = []
+    with zipfile.ZipFile(apk_path) as zf:
+        names = set(zf.namelist())
+        for req_entry in (
+            "lib/arm64-v8a/libv6hook.so",
+            "lib/arm64-v8a/liblegeclo_core.so",
+            "lib/arm64-v8a/libandroidx.graphics.path.so",
+            "META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory",
+            "assets/offline_seed/editor_catalog.json.gz",
+        ):
+            if req_entry not in names:
+                raise AssertionError(f"Missing required APK entry in {apk_path.name}: {req_entry}")
+
+        dex_names = sorted(n for n in names if n.startswith("classes") and n.endswith(".dex"))
+        if len(dex_names) < 3:
+            raise AssertionError(f"Expected >= 3 DEX files in {apk_path.name}, got {dex_names}")
+        for dn in dex_names:
+            for desc in _dex_class_descriptors(zf.read(dn)):
+                if desc in seen:
+                    dups.append((desc, seen[desc], dn))
+                else:
+                    seen[desc] = dn
+
+    if dups:
+        sample = ", ".join(f"{d} ({a} & {b})" for d, a, b in dups[:10])
+        raise AssertionError(f"Found {len(dups)} duplicate DEX classes in {apk_path.name}: {sample}")
+
+    for must_cls in (
+        "Lcom/legeclo/offline/OfflineConsoleActivity;",
+        "Landroidx/compose/material3/AppBarKt;",
+        "Lcom/unity3d/player/UnityPlayerActivity;",
+    ):
+        if must_cls not in seen:
+            raise AssertionError(f"Required class missing from {apk_path.name}: {must_cls}")
+
+    # Verify 100% of remapped Compose R$ resource IDs exist in final resources.arsc
+    dump_out = subprocess.check_output(
+        [str(AAPT2_EXE), "dump", "resources", to_win_path(apk_path)],
+        stdin=subprocess.DEVNULL,
+        timeout=90,
+    ).decode("utf-8", errors="replace")
+    arsc_map: dict[str, str] = {}
+    for m in re.finditer(r"resource (0x7f[0-9a-f]{6}) (?:[^\s:]+:)?([^\s/]+/[^\s]+)", dump_out, re.I):
+        arsc_map[m.group(1).lower()] = m.group(2)
+
+    missing_res = []
+    mismatched_res = []
+    for res_id, (rtype, name) in expected_res.items():
+        actual = arsc_map.get(res_id)
+        if actual is None:
+            missing_res.append(f"{res_id} ({rtype}/{name})")
+        elif actual != f"{rtype}/{name}":
+            mismatched_res.append(f"{res_id}: expected {rtype}/{name}, got {actual}")
+
+    if missing_res or mismatched_res:
+        raise AssertionError(
+            f"Resource table mismatch in {apk_path.name}: missing={missing_res[:5]}, mismatched={mismatched_res[:5]}"
+        )
+
+    # Verify 16KB alignment
+    run([str(ZIPALIGN_EXE), "-c", "-P", "16", "4", to_win_path(apk_path)], timeout=60)
+    print(
+        f"[verify] PASS {apk_path.name}: {len(seen)} unique classes across {len(dex_names)} DEX, "
+        f"0 duplicates, {len(expected_res)}/{len(expected_res)} Compose R IDs verified in resources.arsc, 16KB aligned",
+        flush=True,
+    )
+
+
+def build_variant(
+    base_dir: Path,
+    expected_res: dict[str, tuple[str, str]],
+    pkg_name: str,
+    app_label: str,
+    out_apk: Path,
+    ks_pass: str,
+):
     manifest_path = base_dir / "AndroidManifest.xml"
     orig_manifest = manifest_path.read_text(encoding="utf-8")
     try:
         patch_manifest(manifest_path, pkg_name, app_label)
 
         unsigned_apk = WORK_ROOT / f"{out_apk.stem}_unsigned.apk"
-        aligned_apk = WORK_ROOT / f"{out_apk.stem}_aligned.apk"
-        for f in (unsigned_apk, aligned_apk):
-            if f.exists():
-                f.unlink()
+        if unsigned_apk.exists():
+            unsigned_apk.unlink()
 
-        run(["java", "-Xmx4g", "-jar", str(APKTOOL_JAR), "b", str(base_dir), "-o", str(unsigned_apk)], timeout=240)
+        run(["java", "-Xmx4g", "-jar", str(APKTOOL_JAR), "b", str(base_dir), "-o", str(unsigned_apk)], timeout=300)
 
-        # Append classes3.dex into unsigned APK
-        with zipfile.ZipFile(unsigned_apk, "a", compression=zipfile.ZIP_DEFLATED) as zf:
-            if "classes3.dex" in zf.namelist():
-                raise RuntimeError("Unexpected classes3.dex already exists in base APK")
-            zf.write(dex_path, "classes3.dex")
-
-        # zipalign with 16KB page alignment (-P 16) for modern Pixel / Android 15-17 devices
-        # Copy to a Windows-accessible staging directory so zipalign.exe runs cleanly
         stage_dir = REPO / "out" / "_apk_stage"
         stage_dir.mkdir(parents=True, exist_ok=True)
         stage_in = stage_dir / f"{out_apk.stem}_in.apk"
@@ -481,6 +802,7 @@ def build_variant(base_dir: Path, dex_path: Path, pkg_name: str, app_label: str,
         )
         run(["java", "-jar", str(APKSIGNER_JAR), "verify", "--print-certs", str(out_apk)], timeout=60)
         shutil.rmtree(stage_dir, ignore_errors=True)
+        verify_built_apk(out_apk, expected_res)
         print(f"[apk] Built & signed {out_apk} ({out_apk.stat().st_size:,} B)", flush=True)
     finally:
         manifest_path.write_text(orig_manifest, encoding="utf-8")
@@ -489,6 +811,7 @@ def build_variant(base_dir: Path, dex_path: Path, pkg_name: str, app_label: str,
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--keep-work", action="store_true")
+    parser.add_argument("--skip-gradle", action="store_true", help="Reuse existing android_console release APK")
     args = parser.parse_args()
 
     ks_pass = os.environ.get("LEGECLO_KS_PASS") or os.environ.get("LEGECLO_KEYSTORE_PASS")
@@ -499,18 +822,18 @@ def main():
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
 
     build_native_libs()
-    dex_path = WORK_ROOT / "classes3.dex"
-    compile_java_to_dex(dex_path)
+    console_apk = build_android_console_apk(skip_gradle=args.skip_gradle)
 
     base_dir = WORK_ROOT / "base"
     run(["java", "-Xmx4g", "-jar", str(APKTOOL_JAR), "d", "-f", "-o", str(base_dir), str(BASE_APK)], timeout=240)
     patch_smali(base_dir)
+    expected_res = merge_compose_console(base_dir, console_apk)
     inject_assets_and_libs(base_dir)
 
     out_dir = REPO / "out"
     build_variant(
         base_dir,
-        dex_path,
+        expected_res,
         pkg_name="jp.co.dmm.dmmgames.legeclox",
         app_label="れじぇくろ！X",
         out_apk=out_dir / "legeclo-v6.0.0-arm64.apk",
@@ -518,7 +841,7 @@ def main():
     )
     build_variant(
         base_dir,
-        dex_path,
+        expected_res,
         pkg_name="jp.co.dmm.dmmgames.legeclox.offline",
         app_label="れじぇくろ！X Offline",
         out_apk=out_dir / "legeclo-v6.0.0-offline-arm64.apk",

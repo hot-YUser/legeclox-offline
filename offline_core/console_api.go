@@ -23,6 +23,13 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		gs.handleConsoleGachaAPI(w, r)
 		return
 	}
+	if r.URL.Path == "/console/api/save/inspector" ||
+		r.URL.Path == "/console/api/save/catalog" ||
+		r.URL.Path == "/console/api/save/mutate" ||
+		r.URL.Path == "/console/api/save/undo" {
+		gs.handleSaveEditorAPI(w, r)
+		return
+	}
 
 	switch r.URL.Path {
 	case "/console/api/status":
@@ -41,28 +48,52 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			storyCnt = len(a)
 		}
 		activeSlotID := ""
+		ecoMode := "sandbox"
 		if gs.Slots != nil {
 			activeSlotID = gs.Slots.ActiveSlotID
+			if sm := gs.findSlotMetaLocked(activeSlotID); sm != nil {
+				ecoMode = normalizeEconomyMode(sm.EconomyMode, sm.Mode)
+			}
 		}
+		rank, masterRank, tutDone := 1, 0, false
+		if ud, ok := res["UserData"].(map[string]any); ok {
+			rank = toInt(ud["level"], 1)
+			masterRank = toInt(ud["master_rank"], 0)
+			if toInt(ud["tutorialStage"], 0) >= 100 {
+				tutDone = true
+			}
+		}
+		if tp, ok := res["TutorialProgress"].(map[string]any); ok && toInt(tp["Stage"], 0) >= 100 {
+			tutDone = true
+		}
+		mainPart, mainChapter := gs.computeMainProgressLocked(res)
 		slotsList := gs.listSlotsLocked()
+		resolvedCL := gs.resolvedConsoleLangLocked(r.Header.Get("Accept-Language"))
 		out := map[string]any{
-			"platform":       gs.Platform,
-			"port":           gs.Port,
-			"config":         gs.Cfg,
-			"main_chars":     mainCnt,
-			"supp_chars":     suppCnt,
-			"stories":        storyCnt,
-			"save_dir":       gs.SaveDir,
-			"active_slot_id": activeSlotID,
-			"slots":          slotsList,
-			"base_dir":       gs.BaseDir,
-			"assets_root":    gs.AssetsRoot,
-			"archive_dir":    gs.ArchiveDir,
-			"game_exe":       gs.GameExe,
-			"assets_base":    gs.IsBaseAssetsReady(),
-			"overlay_tw":     gs.hasOverlayDir("zh-TW"),
-			"overlay_en":     gs.hasOverlayDir("en"),
-			"logs":           gs.LogBuf,
+			"platform":              gs.Platform,
+			"port":                  gs.Port,
+			"config":                gs.Cfg,
+			"resolved_console_lang": resolvedCL,
+			"economy_mode":          ecoMode,
+			"rank":                  rank,
+			"master_rank":           masterRank,
+			"main_part":             mainPart,
+			"main_chapter":          mainChapter,
+			"tutorial_done":         tutDone,
+			"main_chars":            mainCnt,
+			"supp_chars":            suppCnt,
+			"stories":               storyCnt,
+			"save_dir":              gs.SaveDir,
+			"active_slot_id":        activeSlotID,
+			"slots":                 slotsList,
+			"base_dir":              gs.BaseDir,
+			"assets_root":           gs.AssetsRoot,
+			"archive_dir":           gs.ArchiveDir,
+			"game_exe":              gs.GameExe,
+			"assets_base":           gs.IsBaseAssetsReady(),
+			"overlay_tw":            gs.hasOverlayDir("zh-TW"),
+			"overlay_en":            gs.hasOverlayDir("en"),
+			"logs":                  gs.LogBuf,
 		}
 		gs.mu.Unlock()
 		if gs.Packs != nil {
@@ -72,10 +103,12 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 
 	case "/console/api/locales":
 		lang := r.URL.Query().Get("lang")
-		if lang == "" {
+		if lang == "" || strings.EqualFold(lang, "auto") {
 			gs.mu.RLock()
-			lang = gs.Cfg.ConsoleLang
+			lang = gs.resolvedConsoleLangLocked(r.Header.Get("Accept-Language"))
 			gs.mu.RUnlock()
+		} else if norm := normalizeConsoleLang(lang); norm != "" {
+			lang = norm
 		}
 		b, err := gs.CoreFS.ReadFile("locales", lang+"/console.json")
 		if err != nil {
@@ -103,12 +136,22 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nc.Language = gs.langKey(nc.Language)
-		if nc.SaveMode != "fresh" {
-			nc.SaveMode = "full_max"
-		}
+		nc.SaveMode = normalizeSlotMode(nc.SaveMode)
 		if nc.ConsoleLang == "" {
-			nc.ConsoleLang = "zh-TW"
+			nc.ConsoleLang = "auto"
+		} else if !strings.EqualFold(nc.ConsoleLang, "auto") {
+			if norm := normalizeConsoleLang(nc.ConsoleLang); norm != "" {
+				nc.ConsoleLang = norm
+			} else {
+				nc.ConsoleLang = "auto"
+			}
+		} else {
+			nc.ConsoleLang = "auto"
 		}
+		nc.HideRedDots = true
+		nc.ShowAllGachas = true
+		nc.UnlimitedStamina = true
+		nc.ShowConsoleShortcut = false
 		gs.Cfg = nc
 		gs.syncDefaultPlayerNameLocked()
 		_ = gs.saveConfigLocked()
@@ -127,14 +170,13 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		if mode == "" {
 			mode = gs.Cfg.SaveMode
 		}
-		if mode != "fresh" {
-			mode = "full_max"
-		}
+		mode = normalizeSlotMode(mode)
 		gs.Cfg.SaveMode = mode
 		gs.Cfg.UnlimitedStamina = true
 		if gs.Slots != nil {
 			if sm := gs.findSlotMetaLocked(gs.Slots.ActiveSlotID); sm != nil {
 				sm.Mode = mode
+				sm.EconomyMode = defaultEconomyForMode(mode)
 				if sm.PrefsEpoch <= 0 {
 					sm.PrefsEpoch = 1
 				}

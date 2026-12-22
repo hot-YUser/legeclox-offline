@@ -12,15 +12,16 @@ import (
 )
 
 type Config struct {
-	Language            string `json:"language"`                        // "ja", "zh-TW", "en"
-	ConsoleLang         string `json:"console_lang"`                    // "zh-TW", "ja", "en", "zh-CN"
-	SaveMode            string `json:"save_mode"`                       // "full_max", "fresh"
-	HideRedDots         bool   `json:"hide_red_dots"`                   // default true
-	ShowAllGachas       bool   `json:"show_all_gachas"`                 // default true
-	UiI18n              bool   `json:"ui_i18n"`                         // default true
-	UnlimitedStamina    bool   `json:"unlimited_stamina"`               // default true
-	ShowConsoleShortcut bool   `json:"show_console_shortcut"`           // Android in-game shortcut pill
-	AutoDownload        bool   `json:"auto_download"`                   // on-demand .lcpack fetch
+	Language            string   `json:"language"`                        // "ja", "zh-TW", "en"
+	ConsoleLang         string   `json:"console_lang"`                    // "auto", "zh-TW", "ja", "en", "zh-CN"
+	SaveMode            string   `json:"save_mode"`                       // "full_max", "part1_clear", "fresh"
+	HideRedDots         bool     `json:"hide_red_dots"`                   // always true in offline console
+	ShowAllGachas       bool     `json:"show_all_gachas"`                 // always true in offline console
+	UiI18n              bool     `json:"ui_i18n"`                         // default true
+	UnlimitedStamina    bool     `json:"unlimited_stamina"`               // always true in offline console
+	SkipOpeningMovie    bool     `json:"skip_opening_movie"`              // optional: skip cold-start OP video
+	ShowConsoleShortcut bool     `json:"show_console_shortcut"`           // deprecated legacy flag (kept for JSON compat)
+	AutoDownload        bool     `json:"auto_download"`                   // on-demand .lcpack fetch
 	AssetsBaseURL       string   `json:"assets_base_url,omitempty"`       // override GitHub Release v6.0 base URL
 	SocialServerURL     string   `json:"social_server_url,omitempty"`     // optional future private server for Friend/Guild/Chat/Ranking
 	RemoteServerURL     string   `json:"remote_server_url,omitempty"`     // optional future full private server URL
@@ -37,9 +38,9 @@ func DefaultConfig(sysLang, sysConsoleLang string) Config {
 	if gl == "" {
 		gl = "ja"
 	}
-	cl := sysConsoleLang
-	if cl == "" {
-		cl = "zh-TW"
+	cl := "auto"
+	if norm := normalizeConsoleLang(sysConsoleLang); norm != "" && sysConsoleLang != "" {
+		cl = "auto"
 	}
 	return Config{
 		Language:            gl,
@@ -49,8 +50,27 @@ func DefaultConfig(sysLang, sysConsoleLang string) Config {
 		ShowAllGachas:       true,
 		UiI18n:              true,
 		UnlimitedStamina:    true,
+		SkipOpeningMovie:    false,
 		ShowConsoleShortcut: false,
 		AutoDownload:        true,
+	}
+}
+
+func normalizeConsoleLang(lang string) string {
+	s := strings.ToLower(strings.TrimSpace(lang))
+	switch {
+	case s == "" || s == "auto":
+		return ""
+	case strings.HasPrefix(s, "zh-cn") || strings.HasPrefix(s, "zh_cn") || strings.HasPrefix(s, "zh-hans") || s == "cn":
+		return "zh-CN"
+	case strings.HasPrefix(s, "zh") || s == "tw":
+		return "zh-TW"
+	case strings.HasPrefix(s, "ja") || s == "jp":
+		return "ja"
+	case strings.HasPrefix(s, "en"):
+		return "en"
+	default:
+		return ""
 	}
 }
 
@@ -121,19 +141,22 @@ type GameState struct {
 	ArchiveDir  string // legacy read-only archive/shared root
 	SaveDir     string // writable save/config directory
 	LocalResDir string // writable local resource dir for root manifest
-	GameExe     string // path to legeclox_cl.exe (Windows only)
-	Port        int
-	Cfg         Config
-	MasterMeta  MasterMeta
-	Overlay     OverlayManifest
-	DgsOverlay  map[string]map[string]bool
-	UserData    map[string]any // root object matching {"result": { ... }}
-	GachaHist   []any
-	Catalog      map[string]any
-	StatusTables *StatusTables  // exact JP 5.1.0 progression & status tables
-	Era          *EraCatalog    // auto-derived Guild Ex 1-57 schedules, char/equip/amulet versions, 125 events
-	GachaIdx     *GachaIndex    // auto-derived 976-pool trilingual + exact-version gacha finder index
-	Slots       *SlotsIndex    // multi-slot save manager index
+	GameExe        string // path to legeclox_cl.exe (Windows only)
+	Port           int
+	SysConsoleLang string // OS/device default console locale ("zh-TW", "ja", "en", "zh-CN")
+	Cfg            Config
+	MasterMeta     MasterMeta
+	Overlay        OverlayManifest
+	DgsOverlay     map[string]map[string]bool
+	UserData       map[string]any // root object matching {"result": { ... }}
+	GachaHist      []any
+	Catalog        map[string]any
+	StatusTables   *StatusTables  // exact JP 5.1.0 progression & status tables
+	Era            *EraCatalog    // auto-derived Guild Ex 1-57 schedules, char/equip/amulet versions, 125 events
+	GachaIdx       *GachaIndex    // auto-derived 976-pool trilingual + exact-version gacha finder index
+	EditorCat      *EditorCatalog // auto-derived trilingual Save Progress Editor catalog
+	fullMaxTpl     map[string]any // lazy-cached authoritative full_max_user_data.json result map
+	Slots          *SlotsIndex    // multi-slot save manager index
 	GachaRatios map[string]any // bundled 92 live-captured official gacha providing ratios
 	ActiveBtl           map[string]string // battleId -> questId
 	LastBattleWinQID    string            // questId just cleared by battle/win so trailing quest/end does not double-count
@@ -170,22 +193,27 @@ func NewGameState(opts Options) (*GameState, error) {
 		localResDir = filepath.Join(filepath.Dir(opts.GameExe), "legeclox_cl_Data", "resource")
 	}
 
+	sysCL := normalizeConsoleLang(opts.SysConsoleLang)
+	if sysCL == "" {
+		sysCL = "zh-TW"
+	}
 	gs := &GameState{
-		Platform:    plat,
-		CoreFS:      coreFS,
-		BaseDir:     coreFS.SourceDesc(),
-		AssetsRoot:  assetsRoot,
-		ArchiveDir:  opts.ArchiveDir,
-		SaveDir:     opts.SaveDir,
-		LocalResDir: localResDir,
-		GameExe:     opts.GameExe,
-		Port:        opts.Port,
-		Cfg:         DefaultConfig(opts.SysGameLang, opts.SysConsoleLang),
-		DgsOverlay:  map[string]map[string]bool{},
-		GachaHist:   []any{},
-		ActiveBtl:   map[string]string{},
-		LogBuf:      make([]RequestLogEntry, 0, 200),
-		MasterCache: map[string][]byte{},
+		Platform:       plat,
+		CoreFS:         coreFS,
+		BaseDir:        coreFS.SourceDesc(),
+		AssetsRoot:     assetsRoot,
+		ArchiveDir:     opts.ArchiveDir,
+		SaveDir:        opts.SaveDir,
+		LocalResDir:    localResDir,
+		GameExe:        opts.GameExe,
+		Port:           opts.Port,
+		SysConsoleLang: sysCL,
+		Cfg:            DefaultConfig(opts.SysGameLang, opts.SysConsoleLang),
+		DgsOverlay:     map[string]map[string]bool{},
+		GachaHist:      []any{},
+		ActiveBtl:      map[string]string{},
+		LogBuf:         make([]RequestLogEntry, 0, 200),
+		MasterCache:    map[string][]byte{},
 	}
 
 	// Load master_meta.json
@@ -223,6 +251,13 @@ func NewGameState(opts Options) (*GameState, error) {
 			gs.GachaIdx = &gi
 		}
 	}
+	if b, err := coreFS.ReadFile("seed", "editor_catalog.json"); err == nil {
+		var ec EditorCatalog
+		if json.Unmarshal(b, &ec) == nil {
+			ec.buildLookup()
+			gs.EditorCat = &ec
+		}
+	}
 	if b, err := coreFS.ReadFile("seed", "gacha_ratios_bundle.json"); err == nil {
 		_ = json.Unmarshal(b, &gs.GachaRatios)
 	}
@@ -232,9 +267,16 @@ func NewGameState(opts Options) (*GameState, error) {
 	if b, err := os.ReadFile(cfgPath); err == nil {
 		_ = json.Unmarshal(b, &gs.Cfg)
 		gs.Cfg.Language = gs.langKey(gs.Cfg.Language)
-		if gs.Cfg.SaveMode != "fresh" {
+		if gs.Cfg.SaveMode != "fresh" && gs.Cfg.SaveMode != "part1_clear" {
 			gs.Cfg.SaveMode = "full_max"
 		}
+		if gs.Cfg.ConsoleLang == "" {
+			gs.Cfg.ConsoleLang = "auto"
+		}
+		gs.Cfg.HideRedDots = true
+		gs.Cfg.ShowAllGachas = true
+		gs.Cfg.UnlimitedStamina = true
+		gs.Cfg.ShowConsoleShortcut = false
 	} else {
 		_ = gs.saveConfigLocked()
 	}
@@ -315,9 +357,47 @@ func (gs *GameState) langFileSuffix(lang string) string {
 	}
 }
 
+func (gs *GameState) resolvedConsoleLangLocked(acceptLang string) string {
+	if cl := normalizeConsoleLang(gs.Cfg.ConsoleLang); cl != "" {
+		return cl
+	}
+	if acceptLang != "" {
+		for _, tok := range strings.Split(acceptLang, ",") {
+			tag := strings.TrimSpace(strings.Split(tok, ";")[0])
+			if cl := normalizeConsoleLang(tag); cl != "" {
+				return cl
+			}
+		}
+	}
+	if gs.SysConsoleLang != "" {
+		return gs.SysConsoleLang
+	}
+	return "zh-TW"
+}
+
+func (gs *GameState) loadFullMaxTemplateLocked() (map[string]any, error) {
+	if gs.fullMaxTpl != nil {
+		return gs.fullMaxTpl, nil
+	}
+	b, err := gs.CoreFS.ReadFile("seed", "full_max_user_data.json")
+	if err != nil {
+		return nil, fmt.Errorf("read full_max_user_data.json: %w", err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(b, &root); err != nil {
+		return nil, fmt.Errorf("parse full_max_user_data.json: %w", err)
+	}
+	res, _ := root["result"].(map[string]any)
+	if res == nil {
+		res = root
+	}
+	gs.fullMaxTpl = res
+	return res, nil
+}
+
 func (gs *GameState) loadSeedLocked(mode string) error {
 	seedFile := "full_max_user_data.json"
-	if mode == "fresh" {
+	if mode == "fresh" || mode == "part1_clear" {
 		seedFile = "fresh_start_user_data.json"
 	}
 	b, err := gs.CoreFS.ReadFile("seed", seedFile)
@@ -329,6 +409,11 @@ func (gs *GameState) loadSeedLocked(mode string) error {
 		return fmt.Errorf("parse seed %s: %w", seedFile, err)
 	}
 	gs.UserData = obj
+	if mode == "part1_clear" {
+		if err := gs.applyPart1ClearPresetLocked(); err != nil {
+			return err
+		}
+	}
 	gs.enforceInfiniteCapsLocked()
 	return gs.saveUserDataLocked()
 }
@@ -378,9 +463,9 @@ func (gs *GameState) writeHookIniLocked() {
 		dataDir = filepath.Dir(gs.GameExe)
 	}
 	content := fmt.Sprintf(
-		"port=%d\nlang=%s\nui_i18n=%d\nhide_red_dots=%d\nassets_root=%s\narchive_dir=%s\ndata_dir=%s\n",
+		"port=%d\nlang=%s\nui_i18n=%d\nhide_red_dots=%d\nskip_opening_movie=%d\nassets_root=%s\narchive_dir=%s\ndata_dir=%s\n",
 		gs.Port, gs.langKey(gs.Cfg.Language), boolToInt(gs.Cfg.UiI18n), boolToInt(gs.Cfg.HideRedDots),
-		gs.AssetsRoot, gs.ArchiveDir, dataDir,
+		boolToInt(gs.Cfg.SkipOpeningMovie), gs.AssetsRoot, gs.ArchiveDir, dataDir,
 	)
 	_ = os.WriteFile(iniPath, []byte(content), 0o644)
 }

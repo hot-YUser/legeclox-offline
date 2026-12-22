@@ -9,6 +9,7 @@ HookConfig g_hcfg = {
     18590,
     "ja",
     1,
+    0,
     "winr",
     "",
     "",
@@ -423,6 +424,36 @@ static void* hook_PathUtility_GetOpeningMoviePath(void* method) {
         snprintf(def_path, sizeof(def_path), "Movie/native/openingPv.usm.bytes");
     }
     return p_string_new(def_path);
+}
+
+// ---- 2d2. Optional Skip Opening PV Movie (Alter.UI.TitleMovieBehaviour) ----
+static void* g_tmb_mi_finish = NULL;
+static volatile int g_tmb_pending_skip = 0;
+
+static void hook_TitleMovieBehaviour_Setup(void* self, void* method) {
+    (void)method;
+    if (!self) return;
+    if (p_comp_get_go && p_go_set_active) {
+        void* go = p_comp_get_go(self, NULL);
+        if (go) p_go_set_active(go, 1, NULL);
+    }
+    g_tmb_pending_skip = 1;
+    plat_log("[v6hook] TitleMovieBehaviour.Setup bypassed opening movie (skip_opening_movie=1)");
+}
+
+static void hook_TitleMovieBehaviour_Update(void* self, void* method) {
+    (void)method;
+    if (!self) return;
+    if (!__sync_bool_compare_and_swap(&g_tmb_pending_skip, 1, 0)) return;
+    if (g_tmb_mi_finish && p_runtime_invoke) {
+        void* exc = NULL;
+        p_runtime_invoke(g_tmb_mi_finish, self, NULL, &exc);
+        if (exc) {
+            plat_log("[v6hook] WARN TitleMovieBehaviour.<Update>b__11_1 exc=%p", exc);
+        } else {
+            plat_log("[v6hook] TitleMovieBehaviour jumped directly to Title screen");
+        }
+    }
 }
 
 // ---- 2e. Unified Zero-Copy Asset Overlay & Read-Only Archive Protection ----
@@ -1244,6 +1275,22 @@ void hook_common_install_all(void* il2cpp_lib) {
         if (m_op && *(void**)m_op) {
             int ok = plat_patch_jmp(*(void**)m_op, (void*)hook_PathUtility_GetOpeningMoviePath);
             plat_log("[v6hook] Hooked PathUtility.GetOpeningMoviePath ok=%d", ok);
+        }
+    }
+    if (g_hcfg.skip_opening_movie) {
+        void* tmb_cls = p_class_from_name(img, "Alter.UI", "TitleMovieBehaviour");
+        if (tmb_cls) {
+            void* m_su = p_class_get_method_from_name(tmb_cls, "Setup", 0);
+            void* m_up = p_class_get_method_from_name(tmb_cls, "Update", 0);
+            g_tmb_mi_finish = p_class_get_method_from_name(tmb_cls, "<Update>b__11_1", 0);
+            if (m_su && *(void**)m_su && m_up && *(void**)m_up && g_tmb_mi_finish) {
+                int ok1 = plat_patch_jmp(*(void**)m_su, (void*)hook_TitleMovieBehaviour_Setup);
+                int ok2 = plat_patch_jmp(*(void**)m_up, (void*)hook_TitleMovieBehaviour_Update);
+                plat_log("[v6hook] Hooked TitleMovieBehaviour skip_opening_movie ok=%d/%d", ok1, ok2);
+            } else {
+                plat_log("[v6hook] WARN TitleMovieBehaviour methods incomplete (su=%p up=%p fin=%p)",
+                         m_su, m_up, g_tmb_mi_finish);
+            }
         }
     }
 

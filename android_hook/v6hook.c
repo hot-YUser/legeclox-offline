@@ -432,7 +432,7 @@ static void apply_str_arg(JNIEnv* env, jstring js, char* dst, size_t dst_sz, int
 
 JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_armUnityInit(
         JNIEnv* env, jclass cls, jint port, jstring lang, jstring extDir,
-        jint hideRedDots, jstring il2cppPath, jstring unityPath, jstring apkPath, jstring langCoreZip) {
+        jint hideRedDots, jint skipOpeningMovie, jstring il2cppPath, jstring unityPath, jstring apkPath, jstring langCoreZip) {
     (void)cls;
     if (!g_jvm && env) {
         (*env)->GetJavaVM(env, &g_jvm);
@@ -456,10 +456,11 @@ JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_armUnityInit(
     apply_str_arg(env, extDir, g_hcfg.assets_root, sizeof(g_hcfg.assets_root), 1);
     snprintf(g_hcfg.archive_dir, sizeof(g_hcfg.archive_dir), "%s", g_hcfg.assets_root);
     g_hcfg.hide_red_dots = hideRedDots ? 1 : 0;
+    g_hcfg.skip_opening_movie = skipOpeningMovie ? 1 : 0;
 
     if (hook_common_is_installed()) {
-        plat_log("[v6hook] Hooks already installed; refreshed runtime config lang=%s hide_red_dots=%d",
-                 g_hcfg.lang, g_hcfg.hide_red_dots);
+        plat_log("[v6hook] Hooks already installed; refreshed runtime config lang=%s hide_red_dots=%d skip_op=%d",
+                 g_hcfg.lang, g_hcfg.hide_red_dots, g_hcfg.skip_opening_movie);
         return;
     }
 
@@ -504,10 +505,11 @@ JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_armUnityInit(
 }
 
 JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_updateConfig(
-        JNIEnv* env, jclass cls, jstring lang, jint hideRedDots) {
+        JNIEnv* env, jclass cls, jstring lang, jint hideRedDots, jint skipOpeningMovie) {
     (void)cls;
     apply_str_arg(env, lang, g_hcfg.lang, sizeof(g_hcfg.lang), 0);
     g_hcfg.hide_red_dots = hideRedDots ? 1 : 0;
-    plat_log("[v6hook] Updated runtime config -> lang=%s hide_red_dots=%d",
-             g_hcfg.lang, g_hcfg.hide_red_dots);
+    g_hcfg.skip_opening_movie = skipOpeningMovie ? 1 : 0;
+    plat_log("[v6hook] Updated runtime config -> lang=%s hide_red_dots=%d skip_op=%d",
+             g_hcfg.lang, g_hcfg.hide_red_dots, g_hcfg.skip_opening_movie);
 }

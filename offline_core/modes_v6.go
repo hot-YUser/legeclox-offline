@@ -1235,8 +1235,8 @@ func (gs *GameState) handleTutorialProgress(w http.ResponseWriter, r *http.Reque
 	gs.addLog(r.Method, "/v1/tutorial/progress", 200)
 }
 
-func (gs *GameState) handleTutorialSkip(w http.ResponseWriter, r *http.Request) {
-	gs.mu.Lock()
+// applyTutorialSkipLocked completes the prologue using official GroundRule.csv skip rewards (idempotent).
+func (gs *GameState) applyTutorialSkipLocked() (map[string]any, map[string]any, []any) {
 	res := gs.resultMapLocked()
 	gs.grantTutorialSavePointLocked("SAVEPOINT_4")
 	gs.grantTutorialSavePointLocked("SAVEPOINT_15")
@@ -1301,6 +1301,12 @@ func (gs *GameState) handleTutorialSkip(w http.ResponseWriter, r *http.Request) 
 	gs.markContentsReleaseReadLocked(50, 500, 1, 100)
 	gs.evaluateUnlockContentsLocked()
 	gs.enforceInfiniteCapsLocked()
+	return ud, tp, clearedList
+}
+
+func (gs *GameState) handleTutorialSkip(w http.ResponseWriter, r *http.Request) {
+	gs.mu.Lock()
+	ud, tp, clearedList := gs.applyTutorialSkipLocked()
 	aren, _ := gs.findCharLocked("Ch000100101", 0)
 	jeanne, _ := gs.findCharLocked("Ch000200102", 0)
 	michael, _ := gs.findCharLocked("Ch004900204", 0)
