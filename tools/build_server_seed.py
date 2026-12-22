@@ -33,6 +33,9 @@ TW_MASTER_LOAD = os.path.join(ARCHIVE, "live_api_captures/master_load_master_dat
 EN_MASTER_LOAD = os.path.join(ARCHIVE, "live_api_captures/en/master_load_master_data.json")
 TW_ANN = os.path.join(ARCHIVE, "live_api_captures/announcement_get_all_dgs.json")
 EN_ANN = os.path.join(ARCHIVE, "live_api_captures/en/announcement_get_all_dgs.json")
+JP_ANN = "$LEGECLO_OFFLINE_DIR/assets_rescued/jp_notifications/announcement_get_all_dgs.json"
+JP_FILEINFO_DGS = os.path.join(ARCHIVE, "jp/fileInfo_dgs.json")
+EN_MASTER_ZIP = os.path.join(ARCHIVE, "en/master_en_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
 OUT_DIR = "$LEGECLO_OFFLINE_DIR/generated/seed"
 PW = b"ajR%Lv3x-_6W$c@E"
 
@@ -642,6 +645,374 @@ ASSETLESS_GACHA_GROUPS = {
 }
 
 
+# Official JP SoldierType names (verbatim from JP 5.1.0 ItemList.csv 選べる{Class}ピックアップガチャ)
+JP_SOLDIER_NAMES = {
+    1: "ソルジャー",
+    2: "ランサー",
+    3: "ライダー",
+    4: "セイント",
+    5: "ソーサラー",
+    6: "シューター",
+    7: "エアリアル",
+    8: "アサシン",
+}
+
+# Official JP button_sales_text ribbons (verbatim from JP ItemList.csv / ShopProductList.csv / gacha_info.html / DMM JP)
+JP_BUTTON_SALES_MAP = {
+    "必出1隻SR以上角色": "SR以上1体確定",
+    "每日限購1次": "1日1回限定",
+    "期間中限購1次": "期間中1回限定",
+    "限購1次": "1回限定",
+    "限購1次！必出1隻SR以上角色": "1回限定！SR以上1体確定",
+    "必出1隻SSR角色": "SSR1体確定",
+    "必出1隻SSR校色": "SSR1体確定",
+    "必出1隻SSR主戰角色": "SSRメイン1体確定",
+    "必出1隻SSR後援角色": "SSRサポート1体確定",
+    "必出SSR角色": "SSRキャラ確定",
+    "必出SSR主戰角色": "SSRメイン確定",
+    "必出SSR後援角色": "SSRサポート確定",
+}
+
+# Unambiguous Traditional-Chinese-only glyphs / TW-only gacha phrases (never valid in JP 5.1.0 gacha text)
+_TW_ONLY_RE = re.compile(
+    r"[轉蛋會嗎們這體獎發圖實與對戰經滿禮賣隻處勵寶從歐齊]|週年|精選|必出|限購|免費|魔寶石|主戰|後援|票券|角色|上升|為止|每天"
+)
+
+
+def load_official_jp_gacha_context(zf):
+    """Load strictly official JP & EN reference datasets for zero-self-translation gacha localization."""
+    jp_items = {
+        (r.get("ItemId") or "").strip(): {
+            "name": (r.get("Name") or "").strip(),
+            "desc": (r.get("Description") or "").strip(),
+        }
+        for r in read_csv_dicts(zf, "Item/ItemList.csv")
+        if (r.get("ItemId") or "").strip()
+    }
+    jp_char_rows = {
+        (r.get("CharacterID") or "").strip(): r
+        for r in read_csv_dicts(zf, "Character/Character.csv")
+        if (r.get("CharacterID") or "").strip()
+    }
+    jp_tenmei = {
+        safe_int(r.get("TenmeiType"), 0): (r.get("Name") or "").strip()
+        for r in read_csv_dicts(zf, "ForceType/TenmeiType.csv")
+        if safe_int(r.get("TenmeiType"), 0) > 0 and (r.get("Name") or "").strip()
+    }
+    jp_banner_set = set()
+    if os.path.exists(JP_FILEINFO_DGS):
+        fi = json.load(open(JP_FILEINFO_DGS, "r", encoding="utf-8"))
+        jp_banner_set = {
+            e["Name"].lower()
+            for e in fi.get("List", [])
+            if isinstance(e, dict) and (e.get("Name") or "").lower().startswith("ui/gacha/banner/")
+        }
+    wp_posts = []
+    wp_dir = os.path.join(ARCHIVE, "web", "api_json")
+    for idx in (1, 2, 3):
+        fp = os.path.join(wp_dir, f"wp_posts_{idx}.json")
+        if not os.path.exists(fp):
+            continue
+        for p in json.load(open(fp, "r", encoding="utf-8")):
+            title = html.unescape(re.sub(r"<[^>]+>", "", (p.get("title") or {}).get("rendered", ""))).strip()
+            raw = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", (p.get("content") or {}).get("rendered", ""), flags=re.S | re.I)
+            plain = html.unescape(re.sub(r"<[^>]+>", "\n", raw))
+            lines = [re.sub(r"\s+", " ", ln).strip() for ln in plain.splitlines() if ln.strip()]
+            wp_posts.append((p.get("id", 0), (p.get("date") or "")[:10], title, "\n".join(lines), lines))
+    en_items = {}
+    if os.path.exists(EN_MASTER_ZIP):
+        with zipfile.ZipFile(EN_MASTER_ZIP) as ze:
+            for r in read_csv_dicts(ze, "Item/ItemList.csv"):
+                iid = (r.get("ItemId") or "").strip()
+                if iid:
+                    en_items[iid] = (r.get("Name") or "").strip()
+    return {
+        "jp_items": jp_items,
+        "jp_char_rows": jp_char_rows,
+        "jp_tenmei": jp_tenmei,
+        "jp_banner_set": jp_banner_set,
+        "wp_posts": wp_posts,
+        "en_items": en_items,
+    }
+
+
+def _clean_jp_gacha_name_from_ticket(tname: str) -> str:
+    s = (tname or "").strip()
+    s = re.sub(r"[\s　]*(?:10連)?無料券\d*(?:（[^）]*）)?$", "", s)
+    s = re.sub(r"[\s　]*ガチャチケット\d*(?:（[^）]*）)?$", "ガチャ", s)
+    s = re.sub(r"[\s　]*チケット\d*(?:（[^）]*）)?$", "ガチャ", s)
+    return s.strip()
+
+
+def _clean_jp_gacha_name_from_button(bid: str) -> str:
+    s = (bid or "").strip()
+    if not s or s.startswith(("無償", "有償", "フレンド", "無料", "チュートリアル")):
+        return ""
+    s = re.sub(r"_(?:10回引く|1回引く|10連|1連|単発).*$", "", s)
+    s = re.sub(r"_\d+\.\d+\.\d+.*$", "", s)
+    s = re.sub(r"ガチャチケット$", "ガチャ", s)
+    s = re.sub(r"チケット$", "ガチャ", s)
+    s = re.sub(r"無料券$", "", s)
+    s = s.strip("_ 　")
+    if s and "ガチャ" not in s:
+        s += "ガチャ"
+    return s
+
+
+def _clean_jp_ticket_desc(tdesc: str) -> str:
+    s = (tdesc or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"（[^）]*(?:期限付き|まで有効)）", "", s)
+    s = re.sub(r"\([^)]*(?:期限付き|まで有効)\)", "", s)
+    merged = []
+    for raw_ln in s.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if merged and not ln.startswith("※") and not merged[-1].endswith(("。", "！", "!", "」")):
+            merged[-1] += ln
+        else:
+            merged.append(ln)
+    return "@@@".join(merged[:3])
+
+
+def _localize_jp_native_gachas(mg, jp_ctx, char_names_jp):
+    """Localize all JP-banner pre-4.5 gachas in master_load_ja.json using strictly official JP archive sources,
+    while preserving TW/Global-exclusive banners (no JP banner PNG) verbatim in TW for the trilingual union."""
+    jp_items = jp_ctx["jp_items"]
+    jp_char_rows = jp_ctx["jp_char_rows"]
+    jp_tenmei = jp_ctx["jp_tenmei"]
+    jp_banner_set = jp_ctx["jp_banner_set"]
+    wp_posts = jp_ctx["wp_posts"]
+
+    gs_to_gg = {
+        (s.get("gacha_id") or "").strip(): (s.get("gacha_group_id") or "").strip()
+        for s in mg.get("gacha_group_setting", [])
+        if s.get("gacha_id") and s.get("gacha_group_id")
+    }
+    btn_by_id = {
+        (b.get("button_id") or "").strip(): b
+        for b in mg.get("gacha_button_setting", [])
+        if b.get("button_id")
+    }
+    sel_by_gg = {}
+    for row in mg.get("select_pick_character_list", []):
+        ggid = (row.get("gacha_group_id") or "").strip()
+        mid = (row.get("reward_item_id") or row.get("master_character_id") or "").strip()
+        if ggid and mid in jp_char_rows:
+            sel_by_gg.setdefault(ggid, []).append(mid)
+
+    # Collect raw ticket items & button IDs per gacha_group_id BEFORE free-gacha button overwrite
+    gg_tkts = {}
+    gg_btns = {}
+    for di in mg.get("gacha_detail_info", []):
+        ggid = gs_to_gg.get((di.get("gacha_id") or "").strip(), "")
+        if not ggid:
+            continue
+        bs = (di.get("button_setting") or "").strip()
+        if bs:
+            gg_btns.setdefault(ggid, []).append(bs)
+            pr = (btn_by_id.get(bs, {}).get("price") or {}).get("master_id", "")
+            if pr in jp_items and pr not in ("Item_Stone_Free", "Item_Stone_Paid", ""):
+                gg_tkts.setdefault(ggid, []).append(pr)
+
+    banner_to_tkt = {}
+    for gg in mg.get("gacha_group", []):
+        ggid = (gg.get("gacha_group_id") or "").strip()
+        bid = (gg.get("banner_resource_id") or "").strip().lower()
+        if bid and ggid in gg_tkts and bid not in banner_to_tkt:
+            banner_to_tkt[bid] = gg_tkts[ggid][0]
+
+    # Fixed verbatim official JP names/descriptions from jp_misc (7001/7002.html, gacha_info.html), ItemList.csv & wp_posts
+    FIXED_JP = {
+        "Other_Tutorial1": (
+            "チュートリアルガチャ",
+            "1回限定！無料10連ガチャ！",
+        ),
+        "Other_Normal1": (
+            "ノーマルガチャ",
+            "フレンドコインを使用してガチャを引くことで@@@アイテムやキャラを入手することができます。",
+        ),
+        "Other_Premium1": (
+            "プレミアムガチャ",
+            "魔宝石を使用してガチャを引くことで@@@キャラを入手することができます。",
+        ),
+        "Special_Chara1": (
+            "リリース記念ガチャ",
+            "リリース記念ガチャ@@@<color=#ff4040>10連目はSSRキャラが1体確定！</color>",
+        ),
+        "Sp00004": (
+            "ハーフアニバーサリー記念 SSRメイン1体確定10連ガチャ",
+            "<color=orange>ハーフアニバーサリー記念</color>@@@<color=#ff4040>SSRメインキャラが1体以上確定する10連ガチャ！</color>",
+        ),
+        "Sp00005": (
+            "ハーフアニバーサリー記念 SSRサポート1体確定10連ガチャ",
+            "<color=orange>ハーフアニバーサリー記念</color>@@@<color=#ff4040>SSRサポートキャラが1体以上確定する10連ガチャ！</color>",
+        ),
+        "Sp00007": (
+            "リリース300日突破記念 SSR1体確定10連ガチャ",
+            "<color=orange>リリース300日突破記念</color>@@@<color=#ff4040>SSRキャラが1体以上確定する10連ガチャ！</color>",
+        ),
+        "Sp00011": (
+            "人気投票ピックアップガチャ",
+            "<color=orange>人気投票ピックアップガチャ</color>@@@開催期間中はピックアップ対象キャラの出現率がアップします。",
+        ),
+        "Sp00013": (
+            "リリース500日記念 SSR1体確定10連ガチャ",
+            "<color=orange>リリース500日記念</color>@@@<color=#ff4040>SSRキャラが1体以上確定する10連ガチャ！</color>",
+        ),
+    }
+    PITY_100_GGIDS = {"Sp00016", "Sp00019", "Sp00023", "Sp00026", "Sp00029", "Sp00033", "Sp00034"}
+
+    def _find_wp_match(pickups):
+        pnames = [
+            char_names_jp[c].split("（")[0].strip()
+            for c in pickups
+            if c in char_names_jp and len(char_names_jp[c].split("（")[0].strip()) >= 2
+        ]
+        if not pnames:
+            return "", ""
+        req = pnames[:2]
+        for _pid, _dt, _title, plain, lines in wp_posts:
+            if "ガチャ" not in plain or not all(pn in plain for pn in req):
+                continue
+            gname = ""
+            gdesc = ""
+            for ln in lines:
+                if not gname:
+                    m = re.search(r"「([^「」]{4,45}ガチャ[^「」]{0,20})」", ln)
+                    if m and not any(
+                        bad in m.group(1)
+                        for bad in ("無料", "キャンペーン", "1日1回", "最大", "チケット", "セット", "パック", "事前登録", "ログイン", "交換")
+                    ):
+                        gname = m.group(1)
+                if not gdesc and 14 <= len(ln) <= 110 and not ln.startswith(("※", "・")):
+                    if ("出現率がアップ" in ln or "出現率UP" in ln) and ("ガチャ" in ln or "出現率" in ln):
+                        gdesc = ln
+            if gname or gdesc:
+                return gname, gdesc
+        return "", ""
+
+    jp_native_ggids = set()
+    localized_cnt = 0
+    for gg in mg.get("gacha_group", []):
+        ggid = (gg.get("gacha_group_id") or "").strip()
+        bid = (gg.get("banner_resource_id") or "").strip()
+        if not bid or f"ui/gacha/banner/{bid.lower()}.png" not in jp_banner_set:
+            continue  # TW/Global-exclusive union banner -> keep official TW verbatim
+        jp_native_ggids.add(ggid)
+
+        cur_name = (gg.get("name") or "").strip()
+        cur_desc = (gg.get("description") or "").strip()
+        already_pure_jp = (
+            bool(re.search(r"[\u3040-\u309f]", cur_desc))
+            and not _TW_ONLY_RE.search(cur_name)
+            and not _TW_ONLY_RE.search(cur_desc)
+        )
+        if already_pure_jp:
+            if _TW_ONLY_RE.search(gg.get("gacha_tab_name") or ""):
+                gg["gacha_tab_name"] = cur_name[:24]
+            continue
+
+        if ggid in FIXED_JP:
+            jp_name, jp_desc = FIXED_JP[ggid]
+        else:
+            intros = [
+                (x.get("master_id") or "").strip()
+                for x in (gg.get("individual_introduction_id_list") or [])
+                if (x.get("master_id") or "").strip() in char_names_jp
+            ]
+            if not intros:
+                intros = [
+                    c for c in (gg.get("gacha_top_display_character_id_list") or [])
+                    if c in char_names_jp
+                ]
+            direct_tkts = gg_tkts.get(ggid) or []
+            shared_tkt = banner_to_tkt.get(bid.lower(), "")
+            tkt_id = direct_tkts[0] if direct_tkts else shared_tkt
+            tkt_info = jp_items.get(tkt_id) if tkt_id else None
+
+            # 1. Determine official JP gacha name
+            jp_name = ""
+            if tkt_info and tkt_info["name"] and "ガチャ" in tkt_info["name"]:
+                jp_name = _clean_jp_gacha_name_from_ticket(tkt_info["name"])
+            if not jp_name:
+                for bs in gg_btns.get(ggid, ()):
+                    cand = _clean_jp_gacha_name_from_button(bs)
+                    if cand:
+                        jp_name = cand
+                        break
+            wp_name, wp_desc = ("", "")
+            if not jp_name or (gg.get("gacha_type") != 3 and not ggid.startswith(("Sp", "Other_Ticket"))):
+                wp_name, wp_desc = _find_wp_match(intros)
+            if not jp_name and wp_name:
+                jp_name = wp_name
+
+            is_select = safe_int(gg.get("gacha_type"), 1) == 3
+            if not jp_name:
+                if is_select:
+                    cands = sel_by_gg.get(ggid, [])
+                    stypes = sorted({safe_int(jp_char_rows[c].get("SoldierType"), 0) for c in cands if c in jp_char_rows} - {0})
+                    ttypes = sorted({safe_int(jp_char_rows[c].get("TenmeiType"), 0) for c in cands if c in jp_char_rows} - {0})
+                    if len(stypes) == 1 and stypes[0] in JP_SOLDIER_NAMES:
+                        jp_name = f"選べる{JP_SOLDIER_NAMES[stypes[0]]}ピックアップガチャ"
+                    elif len(ttypes) == 1 and ttypes[0] in jp_tenmei:
+                        jp_name = f"選べるピックアップガチャ（{jp_tenmei[ttypes[0]]}）"
+                    else:
+                        jp_name = "選べるピックアップガチャ"
+                elif intros:
+                    p_short = "/".join(char_names_jp[c].split("（")[0] for c in intros[:3])
+                    jp_name = f"ピックアップガチャ（{p_short}）"
+                else:
+                    jp_name = "ピックアップガチャ"
+
+            # 2. Determine official JP gacha description (zero self-translation)
+            jp_desc = ""
+            if ggid.startswith(("Other_Ticket", "Sp")) and direct_tkts and jp_items.get(direct_tkts[0], {}).get("desc"):
+                jp_desc = _clean_jp_ticket_desc(jp_items[direct_tkts[0]]["desc"])
+                if ggid in PITY_100_GGIDS and "100連目" not in jp_desc:
+                    jp_desc += "@@@<color=#ff4040>100連目にはSSRキャラが1体確定で出現します！</color>"
+            elif is_select:
+                sel_lim = max(1, safe_int(gg.get("select_limit"), 2))
+                lines_d = []
+                if jp_name != "選べるピックアップガチャ":
+                    lines_d.append(f"<color=orange>{jp_name}</color>")
+                lines_d.append(f"ピックアップキャラを{sel_lim}体選択できるガチャです。")
+                if intros and len(intros) <= 4:
+                    pu_str = "・".join(char_names_jp[c] for c in intros[:4])
+                    lines_d.append(f"<color=#ff4040>{pu_str}</color>")
+                else:
+                    lines_d.append("開催期間中は、選んだキャラの出現率がアップします！")
+                jp_desc = "@@@".join(lines_d[:3])
+            else:
+                lines_d = [f"<color=orange>{jp_name}</color>"]
+                if intros:
+                    pu_str = "・".join(f"「{char_names_jp[c]}」" for c in intros[:3])
+                    lines_d.append(f"ピックアップ対象：{pu_str}")
+                lines_d.append(wp_desc or "開催期間中はピックアップ対象キャラの出現率がアップします。")
+                jp_desc = "@@@".join(lines_d[:3])
+
+        gg["name"] = jp_name
+        gg["description"] = jp_desc
+        if _TW_ONLY_RE.search(gg.get("gacha_tab_name") or ""):
+            gg["gacha_tab_name"] = jp_name[:24]
+        localized_cnt += 1
+
+    # Replace TW button_sales_text with exact official JP ribbons on all JP-banner gachas
+    sales_replaced = 0
+    for di in mg.get("gacha_detail_info", []):
+        ggid = gs_to_gg.get((di.get("gacha_id") or "").strip(), "")
+        if ggid not in jp_native_ggids:
+            continue
+        st = (di.get("button_sales_text") or "").strip()
+        if st in JP_BUTTON_SALES_MAP:
+            di["button_sales_text"] = JP_BUTTON_SALES_MAP[st]
+            sales_replaced += 1
+
+    return jp_native_ggids, localized_cnt, sales_replaced
+
+
 def load_official_jp_news_descriptions(char_names_jp):
     """Extract official verbatim JP gacha intro sentences from archived web/news/post_214..261.html."""
     news_dir = os.path.join(ARCHIVE, "web", "news")
@@ -709,6 +1080,7 @@ def build_master_load_for_lang(
     valid_item_ids=None,
     fileinfo_paths=None,
     jp_reward_csvs=None,
+    jp_gacha_ctx=None,
 ):
     data = json.load(open(src_path, "r", encoding="utf-8"))
     mg = data["result"]["master_gacha"]
@@ -719,6 +1091,25 @@ def build_master_load_for_lang(
         gg for gg in mg.get("gacha_group", [])
         if gg.get("gacha_group_id", "") not in ASSETLESS_GACHA_GROUPS
     ]
+
+    # 0b. Language-specific official gacha text fixes (BEFORE free-gacha button overwrite so raw JP ticket IDs remain intact):
+    #     - ja: localize all 790 JP-banner pre-4.5 gachas from strictly official JP sources (preserving 131 TW/Global-exclusive union pools)
+    #     - en: fix official EN server's 2 leaked TW Chinese titles (NPick00070/NPick00071) from official EN ItemList.csv
+    jp_native_ggids = set()
+    jp_loc_cnt = 0
+    jp_sales_cnt = 0
+    if lang == "ja" and jp_gacha_ctx:
+        jp_native_ggids, jp_loc_cnt, jp_sales_cnt = _localize_jp_native_gachas(mg, jp_gacha_ctx, char_names_jp)
+    elif lang == "en" and jp_gacha_ctx:
+        en_items = jp_gacha_ctx.get("en_items") or {}
+        en_name_fixes = {
+            "NPick00070": re.sub(r"\s*10x\s+Free\s+ticket$", "", en_items.get("Item_Ticket_Gacha_R10_69", ""), flags=re.I).strip(),
+            "NPick00071": re.sub(r"\s*10x\s+Free\s+ticket$", "", en_items.get("Item_Ticket_Gacha_R10_70", ""), flags=re.I).strip(),
+        }
+        for gg in mg.get("gacha_group", []):
+            ggid = gg.get("gacha_group_id", "")
+            if ggid in en_name_fixes and en_name_fixes[ggid]:
+                gg["name"] = en_name_fixes[ggid]
 
     # 1. Extend all gacha schedule dates to 9999/12/30 (preserving / vs -), unlock infinite SelectPick re-selects,
     #    and convert all top free gachas (originally is_free=True with invisible ticket costs & finite max_roll_number)
@@ -1247,8 +1638,44 @@ def build_master_load_for_lang(
         ev115_ids = [rid for rid in rl_tables_by_id if rid.startswith("Reward_Event_Story_115_")]
         assert len(ev115_ids) >= 50, f"[Reward Invariant] Missing Reward_Event_Story_115_* ({len(ev115_ids)})"
 
+    # 6. Hard language-purity assertions for JP-banner gachas in ja & fixed EN titles
+    if lang == "ja" and jp_gacha_ctx:
+        jp_banner_set = jp_gacha_ctx["jp_banner_set"]
+        all_jp_banner_ggids = {
+            gg.get("gacha_group_id", "")
+            for gg in mg.get("gacha_group", [])
+            if f"ui/gacha/banner/{(gg.get('banner_resource_id') or '').strip().lower()}.png" in jp_banner_set
+        }
+        assert len(all_jp_banner_ggids) >= 850, f"[JP Gacha Invariant] Expected >=850 JP-banner gachas, got {len(all_jp_banner_ggids)}"
+        for gg in mg.get("gacha_group", []):
+            ggid = gg.get("gacha_group_id", "")
+            if ggid not in all_jp_banner_ggids:
+                continue
+            for fld in ("name", "description"):
+                val = (gg.get(fld) or "").strip()
+                assert val, f"[JP Gacha Invariant] Empty {fld} on JP-banner gacha {ggid}"
+                m_bad = _TW_ONLY_RE.search(val)
+                assert not m_bad, f"[JP Gacha Invariant] TW char {m_bad.group(0)!r} leaked into {ggid}.{fld}={val!r}"
+            if not ggid.startswith("Sp"):
+                assert "無料券" not in gg["name"] and "キャンペーン" not in gg["name"] and "1日1回10連無料" not in gg["name"], (
+                    f"[JP Gacha Invariant] Suspicious non-Sp banner title {ggid}: {gg['name']!r}"
+                )
+        gs_map_chk = {s.get("gacha_id", ""): s.get("gacha_group_id", "") for s in mg.get("gacha_group_setting", [])}
+        for di in mg.get("gacha_detail_info", []):
+            ggid = gs_map_chk.get(di.get("gacha_id", ""), "")
+            if ggid not in all_jp_banner_ggids:
+                continue
+            st = (di.get("button_sales_text") or "").strip()
+            m_bad = _TW_ONLY_RE.search(st)
+            assert not m_bad, f"[JP Gacha Invariant] TW button_sales_text {st!r} leaked into {ggid}"
+    elif lang == "en":
+        gg_en_map = {gg.get("gacha_group_id", ""): gg.get("name", "") for gg in mg.get("gacha_group", [])}
+        assert gg_en_map.get("NPick00070") == "Yin & Yang Cheering Squad Gacha", f"EN NPick00070 name={gg_en_map.get('NPick00070')!r}"
+        assert gg_en_map.get("NPick00071") == "The Great Grand Wizard Gacha", f"EN NPick00071 name={gg_en_map.get('NPick00071')!r}"
+
     print(
         f"  [master_load/{lang}] groups={len(mg['gacha_group'])}, "
+        f"jp_localized={jp_loc_cnt} (sales={jp_sales_cnt}), "
         f"backfilled_blank={backfilled_blank}, synthesized_fsp={synthesized_fsp}, "
         f"synthesized_display_parts={synthesized_dp}, "
         f"merged_rewards=+{added_rl}/+{added_dec}/+{added_rnd}/+{added_disp} (invariants PASS)"
@@ -1265,7 +1692,7 @@ def build_announcements(src_path, lang):
         p["publish_end_at"] = FOREVER_UNIX
         p["read_flag"] = True  # default no red dots!
         u = p.get("url", "")
-        if "cloudfront.net/" in u:
+        if "cloudfront.net/" in u or "notification.legend-clover.net/" in u:
             # Rewrite to placeholder replaced at runtime by server base URL
             host_and_path = u.split("https://", 1)[-1]
             p["url"] = "{{BASE_URL}}/notification/" + lang + "/" + host_and_path
@@ -2638,6 +3065,7 @@ def main():
     )
 
     jp_news_descs = load_official_jp_news_descriptions(char_names_jp)
+    jp_gacha_ctx = load_official_jp_gacha_context(zf)
 
     # Load generated master_zh_tw.zip ItemList & ALL 6 fileInfo manifests for strict build-time gacha invariants
     valid_item_ids = None
@@ -2666,6 +3094,7 @@ def main():
             valid_item_ids=valid_item_ids,
             fileinfo_paths=fileinfo_by_lang.get(lang),
             jp_reward_csvs=jp_reward_csvs,
+            jp_gacha_ctx=jp_gacha_ctx,
         )
         ml_by_lang[lang] = ml
         dump_json(f"master_load_{lang.lower().replace('-', '_')}.json", ml)
@@ -3171,9 +3600,15 @@ def main():
     assert "NPick00270" not in gacha_guarantees
     dump_json("game_catalog.json", catalog)
 
-    # Build trilingual announcements
-    for lang, src in [("ja", TW_ANN), ("zh-TW", TW_ANN), ("en", EN_ANN)]:
+    # Build trilingual announcements (official JP rescued 2026-12-22 + official TW + official EN)
+    for lang, src in [("ja", JP_ANN), ("zh-TW", TW_ANN), ("en", EN_ANN)]:
         an = build_announcements(src, lang)
+        if lang == "ja":
+            jp_parts = an.get("result", {}).get("announce_list", {}).get("announce_parts_list", [])
+            assert len(jp_parts) == 7, f"Expected 7 official JP announcements, got {len(jp_parts)}"
+            for p_it in jp_parts:
+                assert "/notification/ja/notification.legend-clover.net/" in (p_it.get("url") or ""), f"Bad JP ann URL: {p_it.get('url')}"
+                assert not _TW_ONLY_RE.search(p_it.get("title") or ""), f"TW char in JP announcement: {p_it.get('title')}"
         dump_json(f"announcements_{lang.lower().replace('-', '_')}.json", an)
 
     print("ALL SERVER SEEDS BUILT SUCCESSFULLY!")

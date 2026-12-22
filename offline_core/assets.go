@@ -229,11 +229,14 @@ func (gs *GameState) serveAssets(w http.ResponseWriter, r *http.Request) {
 
 func rewriteOfflineMiscHTML(raw []byte) []byte {
 	s := string(raw)
-	if !strings.Contains(s, "googleapis.com") {
+	if !strings.Contains(s, "googleapis.com") && !strings.Contains(s, "misc.legend-clover.net") && !strings.Contains(s, "cloudfront.net") {
 		return raw
 	}
 	s = strings.ReplaceAll(s, "https://ajax.googleapis.com/ajax/libs/jquery/1.12.4/jquery.min.js", "/misc/contents/script/jquery.min.js")
 	s = strings.ReplaceAll(s, "http://ajax.googleapis.com/ajax/libs/jquery/1.12.4/jquery.min.js", "/misc/contents/script/jquery.min.js")
+	s = strings.ReplaceAll(s, "https://misc.legend-clover.net/", "/misc/")
+	s = strings.ReplaceAll(s, "https://d2p2lum6foi5jf.cloudfront.net/", "/misc/")
+	s = strings.ReplaceAll(s, "https://d25petdzepvsyd.cloudfront.net/", "/misc/")
 	return []byte(s)
 }
 
@@ -323,10 +326,12 @@ func (gs *GameState) serveMisc(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// CoreDataFS embedded fallback (jp_misc bundled in core_data.zip & APK assets/offline_misc/jp_misc/)
-	if raw, err := gs.CoreFS.ReadFile("misc", "jp_misc/"+relSlash); err == nil {
-		serveBytes(raw)
-		return
+	// CoreDataFS embedded fallback (trilingual el_tw_misc / el_en_misc -> jp_misc in core_data.zip & APK assets/offline_misc/)
+	for _, sub := range subs {
+		if raw, err := gs.CoreFS.ReadFile("misc", sub+"/"+relSlash); err == nil {
+			serveBytes(raw)
+			return
+		}
 	}
 
 	low := strings.ToLower(relSlash)
@@ -341,17 +346,47 @@ func (gs *GameState) serveMisc(w http.ResponseWriter, r *http.Request) {
 }
 
 func (gs *GameState) serveNotification(w http.ResponseWriter, r *http.Request) {
-	rel := strings.TrimPrefix(filepath.Clean("/"+strings.TrimPrefix(r.URL.Path, "/notification/")), "/")
-	relFS := filepath.FromSlash(rel)
+	relSlash := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+strings.TrimPrefix(r.URL.Path, "/notification/"))), "/")
 	gs.mu.RLock()
-	lang := gs.langKey(gs.Cfg.Language)
+	reqLang := gs.langKey(gs.Cfg.Language)
 	gs.mu.RUnlock()
 
+	// Strip optional leading language segment (/notification/{ja|zh-TW|en}/{host}/...)
+	if idx := strings.IndexByte(relSlash, '/'); idx > 0 {
+		switch strings.ToLower(relSlash[:idx]) {
+		case "ja":
+			reqLang = "ja"
+			relSlash = relSlash[idx+1:]
+		case "zh-tw", "zh_tw", "tw":
+			reqLang = "zh-TW"
+			relSlash = relSlash[idx+1:]
+		case "en":
+			reqLang = "en"
+			relSlash = relSlash[idx+1:]
+		}
+	}
+	relFS := filepath.FromSlash(relSlash)
+	isHTML := strings.HasSuffix(strings.ToLower(relSlash), ".html") || strings.HasSuffix(strings.ToLower(relSlash), ".htm")
+
+	serveNotifBytes := func(raw []byte) {
+		if isHTML {
+			raw = rewriteOfflineMiscHTML(raw)
+		}
+		w.Header().Set("Content-Type", miscContentType(relSlash))
+		gs.addLog(r.Method, r.URL.Path, 200)
+		http.ServeContent(w, r, filepath.Base(relSlash), time.Time{}, bytes.NewReader(raw))
+	}
+
+	jaCands := []string{}
 	twCands := []string{}
 	enCands := []string{}
 	if gs.AssetsRoot != "" {
+		jaCands = append(jaCands, filepath.Join(gs.AssetsRoot, "common", "notification", "ja", relFS))
 		twCands = append(twCands, filepath.Join(gs.AssetsRoot, "common", "notification", "tw", relFS))
 		enCands = append(enCands, filepath.Join(gs.AssetsRoot, "common", "notification", "en", relFS))
+	}
+	if dir := gs.CoreFS.DirRoot(); dir != "" {
+		jaCands = append(jaCands, filepath.Join(dir, "assets_rescued", "jp_notifications", relFS))
 	}
 	if gs.ArchiveDir != "" {
 		twCands = append(twCands,
@@ -362,16 +397,29 @@ func (gs *GameState) serveNotification(w http.ResponseWriter, r *http.Request) {
 			filepath.Join(gs.ArchiveDir, "server_data", "live_api_captures", "en", "notification_assets", relFS),
 		)
 	}
-	ordered := append(twCands, enCands...)
-	if lang == "en" {
-		ordered = append(enCands, twCands...)
+
+	var ordered []string
+	switch reqLang {
+	case "ja":
+		ordered = append(append(jaCands, twCands...), enCands...)
+	case "en":
+		ordered = append(append(enCands, twCands...), jaCands...)
+	default:
+		ordered = append(append(twCands, enCands...), jaCands...)
 	}
+
 	for _, c := range ordered {
 		if isFile(c) {
-			gs.addLog(r.Method, r.URL.Path, 200)
-			http.ServeFile(w, r, c)
-			return
+			if raw, err := os.ReadFile(c); err == nil {
+				serveNotifBytes(raw)
+				return
+			}
 		}
+	}
+	// CoreDataFS embedded JP notifications (bundled in core_data.zip & APK assets/offline_notification/jp_notifications/)
+	if raw, err := gs.CoreFS.ReadFile("notification", "jp_notifications/"+relSlash); err == nil {
+		serveNotifBytes(raw)
+		return
 	}
 	gs.addLog(r.Method, r.URL.Path, 404)
 	http.NotFound(w, r)

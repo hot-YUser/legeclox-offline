@@ -153,7 +153,7 @@ func (c *CoreDataFS) dirPath(category, rel string) string {
 	if category == "locales" {
 		return filepath.Join(c.dirRoot, "locales", filepath.FromSlash(rel))
 	}
-	if category == "misc" {
+	if category == "misc" || category == "notification" {
 		return filepath.Join(c.dirRoot, "assets_rescued", filepath.FromSlash(rel))
 	}
 	return filepath.Join(c.dirRoot, "generated", category, filepath.FromSlash(rel))

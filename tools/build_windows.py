@@ -104,16 +104,31 @@ def build_core_data_zip(out_zip: Path):
                 compress_type=zipfile.ZIP_STORED,
             )
 
-        # Official rescued JP misc static pages (gacha_info, medal_info, 93 Help HTMLs + offline jQuery)
-        jp_misc_dir = REPO / "assets_rescued" / "jp_misc"
-        if jp_misc_dir.is_dir():
-            for fp in sorted(jp_misc_dir.rglob("*")):
+        # Official rescued trilingual misc static pages (jp_misc + el_tw_misc + el_en_misc, excluding large webfonts)
+        misc_sources = [
+            ("jp_misc", REPO / "assets_rescued" / "jp_misc"),
+            ("el_tw_misc", ARCHIVE / "server_data" / "misc_static" / "el_tw_misc"),
+            ("el_en_misc", ARCHIVE / "server_data" / "misc_static" / "el_en_misc"),
+        ]
+        for sub, src_dir in misc_sources:
+            if not src_dir.is_dir():
+                continue
+            for fp in sorted(src_dir.rglob("*")):
                 if not fp.is_file():
                     continue
-                rel = fp.relative_to(jp_misc_dir).as_posix()
+                rel = fp.relative_to(src_dir).as_posix()
                 if rel.startswith("contents/fonts/"):
                     continue  # Large webfonts live in common-core.lcpack
-                zf.write(fp, f"offline_misc/jp_misc/{rel}")
+                zf.write(fp, f"offline_misc/{sub}/{rel}")
+
+        # Official rescued JP in-game announcement HTMLs (30 KB total)
+        jp_notif_dir = REPO / "assets_rescued" / "jp_notifications" / "notification.legend-clover.net"
+        if jp_notif_dir.is_dir():
+            for fp in sorted(jp_notif_dir.rglob("*")):
+                if not fp.is_file():
+                    continue
+                rel = fp.relative_to(jp_notif_dir.parent).as_posix()
+                zf.write(fp, f"offline_notification/jp_notifications/{rel}")
 
         # Asset union manifests + lcpack_manifest
         u_dir = REPO / "generated" / "asset_union"

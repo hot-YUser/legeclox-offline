@@ -319,17 +319,34 @@ def inject_assets_and_libs(base_dir: Path):
         with open(ratios_src, "rb") as fin, gzip.open(s_dst / "gacha_ratios_bundle.json.gz", "wb", compresslevel=6) as fout:
             shutil.copyfileobj(fin, fout)
 
-    # Official rescued JP misc static pages (gacha_info, medal_info, 93 Help HTMLs + offline jQuery)
-    jp_misc_src = REPO / "assets_rescued" / "jp_misc"
-    if jp_misc_src.is_dir():
-        misc_dst = base_dir / "assets" / "offline_misc" / "jp_misc"
-        for fp in sorted(jp_misc_src.rglob("*")):
+    # Official rescued trilingual misc static pages (jp_misc + el_tw_misc + el_en_misc, excluding large webfonts)
+    for sub, src_dir in (
+        ("jp_misc", REPO / "assets_rescued" / "jp_misc"),
+        ("el_tw_misc", ARCHIVE / "server_data" / "misc_static" / "el_tw_misc"),
+        ("el_en_misc", ARCHIVE / "server_data" / "misc_static" / "el_en_misc"),
+    ):
+        if not src_dir.is_dir():
+            continue
+        misc_dst = base_dir / "assets" / "offline_misc" / sub
+        for fp in sorted(src_dir.rglob("*")):
             if not fp.is_file():
                 continue
-            rel = fp.relative_to(jp_misc_src)
+            rel = fp.relative_to(src_dir)
             if rel.as_posix().startswith("contents/fonts/"):
                 continue
             dst_f = misc_dst / rel
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fp, dst_f)
+
+    # Official rescued JP in-game announcement HTMLs (30 KB total)
+    jp_notif_dir = REPO / "assets_rescued" / "jp_notifications" / "notification.legend-clover.net"
+    if jp_notif_dir.is_dir():
+        notif_dst = base_dir / "assets" / "offline_notification" / "jp_notifications"
+        for fp in sorted(jp_notif_dir.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(jp_notif_dir.parent)
+            dst_f = notif_dst / rel
             dst_f.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(fp, dst_f)
 

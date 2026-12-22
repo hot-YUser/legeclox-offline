@@ -960,12 +960,157 @@ def transplant_fonts(env_jp, env_oth, lang: str, tmp_node) -> list[str]:
     return patched
 
 
+def install_jp_tw_union_fallback_font(env_jp, env_tw, tmp_node) -> list[str]:
+    """Keep 100% of JP 5.1.0 native fonts/static tables untouched, and attach official TW
+    ResourceHanRoundedTW-Bold into the unused 0-byte FOT-ChiaroStd-B Font slot in resources.assets
+    wired to TMP Settings global m_fallbackFontAssets. Eliminates tofu boxes (e.g. 太公望（□□隊隊員）)
+    on TW/Global-exclusive union gachas in JP mode without altering a single Japanese glyph."""
+    tw_rounded = None
+    for o in env_tw.objects:
+        if o.type.name == "Font":
+            d = o.read()
+            if d.m_Name == "ResourceHanRoundedTW-Bold":
+                b = bytes(d.m_FontData)
+                if len(b) > 5_000_000:
+                    tw_rounded = b
+                    break
+    assert tw_rounded and len(tw_rounded) > 5_000_000, "Official ResourceHanRoundedTW-Bold missing in TW APK"
+
+    patched = []
+    res_af = env_jp.file.files.get("resources.assets")
+    assert res_af is not None, "resources.assets missing in JP data.unity3d"
+
+    tw_fb_pid = None
+    for pid, o in res_af.objects.items():
+        if o.type.name == "Font":
+            d = o.read()
+            if d.m_Name == "FOT-ChiaroStd-B":
+                d.m_FontData = tw_rounded
+                d.save()
+                tw_fb_pid = pid
+                patched.append(f"resources.assets Font FOT-ChiaroStd-B(pid={pid})<-ResourceHanRoundedTW-Bold({len(tw_rounded):,})")
+                break
+    assert tw_fb_pid is not None, "Unused FOT-ChiaroStd-B slot not found in JP resources.assets"
+
+    s0 = env_jp.file.files.get("sharedassets0.assets")
+    ref_fb_tt = None
+    if s0:
+        _, fb_o = _find_mb_by_name(s0, "FOT-HummingStd-B Group1_FallBack")
+        if fb_o:
+            ref_fb_tt = fb_o.read_typetree(tmp_node)
+
+    lib_fb_pid, lib_fb_o = _find_mb_by_name(res_af, "LiberationSans SDF - Fallback")
+    _, ts_o = _find_mb_by_name(res_af, "TMP Settings")
+    assert lib_fb_o is not None and ts_o is not None, "LiberationSans SDF - Fallback or TMP Settings missing in JP"
+
+    ltt = lib_fb_o.read_typetree(tmp_node)
+    ltt["m_AtlasPopulationMode"] = 1
+    ltt["m_SourceFontFile"] = {"m_FileID": 0, "m_PathID": tw_fb_pid}
+    ltt["m_CharacterTable"] = []
+    ltt["m_GlyphTable"] = []
+    ltt["m_UsedGlyphRects"] = []
+    ltt["m_AtlasWidth"] = 2048
+    ltt["m_AtlasHeight"] = 2048
+    ltt["m_AtlasPadding"] = 4
+    ltt["m_AtlasRenderMode"] = 4165
+    ltt["m_IsMultiAtlasTexturesEnabled"] = True
+    ltt["m_ClearDynamicDataOnBuild"] = True
+    ltt["m_FreeGlyphRects"] = [{"m_X": 0, "m_Y": 0, "m_Width": 2047, "m_Height": 2047}]
+    if ref_fb_tt:
+        for fk in ("m_FaceInfo", "m_fontInfo", "m_CreationSettings", "m_AtlasWidth", "m_AtlasHeight", "m_AtlasPadding", "m_AtlasRenderMode", "m_FreeGlyphRects"):
+            if fk in ref_fb_tt:
+                ltt[fk] = ref_fb_tt[fk]
+    lib_fb_o.save_typetree(ltt, tmp_node)
+
+    for atex_ref in ltt.get("m_AtlasTextures", []):
+        tpid = atex_ref.get("m_PathID", 0)
+        if atex_ref.get("m_FileID", 0) == 0 and tpid in res_af.objects:
+            tobj = res_af.objects[tpid]
+            if tobj.type.name == "Texture2D":
+                ttt = tobj.read_typetree()
+                ttt["m_Width"] = 0
+                ttt["m_Height"] = 0
+                ttt["m_CompleteImageSize"] = 0
+                ttt["m_TextureFormat"] = 1  # Alpha8
+                ttt["m_MipCount"] = 1
+                ttt["image data"] = b""
+                if "m_StreamData" in ttt and isinstance(ttt["m_StreamData"], dict):
+                    ttt["m_StreamData"]["offset"] = 0
+                    ttt["m_StreamData"]["size"] = 0
+                    ttt["m_StreamData"]["path"] = ""
+                tobj.save_typetree(ttt)
+                patched.append(f"cleared JP fallback atlas Texture2D pid={tpid} -> 0x0 Alpha8")
+
+    mat_ref = ltt.get("material", {})
+    mpid = mat_ref.get("m_PathID", 0)
+    if mat_ref.get("m_FileID", 0) == 0 and mpid in res_af.objects:
+        mobj = res_af.objects[mpid]
+        if mobj.type.name == "Material":
+            mtt = mobj.read_typetree()
+            overrides = {
+                "_TextureWidth": 2048.0,
+                "_TextureHeight": 2048.0,
+                "_GradientScale": 5.0,
+                "_ScaleRatioA": 0.8,
+                "_ScaleRatioB": 0.65,
+                "_ScaleRatioC": 0.65,
+            }
+            mfloats = mtt.get("m_SavedProperties", {}).get("m_Floats", [])
+            new_floats = []
+            for item in mfloats:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    k, v = item
+                    new_floats.append((k, overrides.get(k, v)))
+                elif isinstance(item, dict) and "first" in item:
+                    item["second"] = overrides.get(item["first"], item["second"])
+                    new_floats.append(item)
+                else:
+                    new_floats.append(item)
+            mtt["m_SavedProperties"]["m_Floats"] = new_floats
+            mobj.save_typetree(mtt)
+            patched.append(f"synced JP fallback Material pid={mpid} SDF params (2048, GradientScale=5)")
+
+    ts_raw = ts_o.get_raw_data()
+    sp_idx = ts_raw.find(b"Sprite Assets/")
+    assert sp_idx > 28, "TMP Settings Sprite Assets/ anchor not found in JP"
+    fb_off = sp_idx - 24
+    cur_cnt = struct.unpack_from("<I", ts_raw, fb_off)[0]
+    assert cur_cnt == 0, f"Unexpected existing JP TMP Settings fallback count: {cur_cnt}"
+    new_ts = ts_raw[:fb_off] + struct.pack("<Iiq", 1, 0, lib_fb_pid) + ts_raw[fb_off + 4 :]
+    ts_o.set_raw_data(new_ts)
+    patched.append(f"JP TMP Settings global fallback <- LiberationSans SDF - Fallback(pid={lib_fb_pid})->ResourceHanRoundedTW-Bold(pid={tw_fb_pid})")
+    return patched
+
+
 def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None, out_path: Path) -> dict:
     t0 = time.time()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if lang == "ja":
-        shutil.copy2(jp_u3d_path, out_path)
-        return {"plat": plat, "lang": lang, "size": out_path.stat().st_size, "verbatim": True, "sec": round(time.time() - t0, 1)}
+        assert oth_u3d_path is not None and oth_u3d_path.is_file(), "TW data.unity3d required for JP TW-union fallback font"
+        print(f"[{plat}/ja] Installing TW union secondary fallback font (100% native JP untouched)...", flush=True)
+        env_jp = UnityPy.load(str(jp_u3d_path))
+        env_tw = UnityPy.load(str(oth_u3d_path))
+        tmp_node = load_tmp_fontasset_typetree()
+        fonts = install_jp_tw_union_fallback_font(env_jp, env_tw, tmp_node)
+        tmp_out = Path(tempfile.gettempdir()) / f"legeclo_u3d_{plat}_ja.unity3d"
+        with open(tmp_out, "wb") as f:
+            f.write(env_jp.file.save(packer="lz4"))
+        # Round-trip verify fallback slot + untouched JP SpriteAtlases
+        venv = UnityPy.load(str(tmp_out))
+        assert sum(1 for o in venv.objects if o.type.name == "SpriteAtlas") == 19
+        res_af = venv.file.files["resources.assets"]
+        chk_chiaro = [len(bytes(o.read().m_FontData)) for o in res_af.objects.values() if o.type.name == "Font" and o.read().m_Name == "FOT-ChiaroStd-B"]
+        assert chk_chiaro and chk_chiaro[0] > 5_000_000, f"JP fallback font round-trip failed: {chk_chiaro}"
+        _, ts_v = _find_mb_by_name(res_af, "TMP Settings")
+        ts_raw = ts_v.get_raw_data()
+        # Inserting 12 bytes (1 PPtr) before Sprite Assets/ shifts the anchor from -24 to -36
+        assert struct.unpack_from("<I", ts_raw, ts_raw.find(b"Sprite Assets/") - 36)[0] == 1
+        del venv
+        shutil.copy2(tmp_out, out_path)
+        tmp_out.unlink(missing_ok=True)
+        dt = round(time.time() - t0, 1)
+        print(f"[{plat}/ja] DONE in {dt}s ({out_path.stat().st_size:,} B): {fonts[-1]}", flush=True)
+        return {"plat": plat, "lang": lang, "size": out_path.stat().st_size, "fonts": fonts, "sec": dt}
 
     is_pc = plat == "pc"
     print(f"[{plat}/{lang}] Loading JP 5.1.0 & official {lang} 4.3.0 data.unity3d...", flush=True)
@@ -1062,7 +1207,7 @@ def main():
             if "android" in plats:
                 with zipfile.ZipFile(JP_APK) as z:
                     jp_and.write_bytes(z.read("assets/bin/Data/data.unity3d"))
-            if "zh-TW" in langs:
+            if "zh-TW" in langs or "ja" in langs:
                 with zipfile.ZipFile(TW_APK) as z:
                     tw_and.write_bytes(z.read("assets/bin/Data/data.unity3d"))
             if "en" in langs:
@@ -1072,7 +1217,7 @@ def main():
             for plat in plats:
                 jp_src = jp_and if plat == "android" else JP_PC_U3D
                 for lang in langs:
-                    oth_src = None if lang == "ja" else (tw_and if lang == "zh-TW" else en_and)
+                    oth_src = tw_and if lang in ("ja", "zh-TW") else en_and
                     out_p = OUT_ROOT / plat / lang / "data.unity3d"
                     res = build_one(plat, lang, jp_src, oth_src, out_p)
                     per_audit = OUT_ROOT / f"unity3d_audit_{plat}_{lang}.json"

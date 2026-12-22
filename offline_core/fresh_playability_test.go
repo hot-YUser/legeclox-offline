@@ -3,7 +3,10 @@ package offlinecore
 import (
 	"encoding/json"
 	"math"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -1454,6 +1457,186 @@ func TestGachaNoProtagonistGuaranteesAndJPButtonUnit(t *testing.T) {
 					t.Fatalf("%s 100th pull emitted non-SSR %s (rarity=%d)", ggid, lastCID, charRarity(lastCID))
 				}
 			}
+		}
+	}
+}
+
+func TestTrilingualGachaAnnouncementsAndMiscServing(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	if _, err := os.Stat("$LEGECLO_ARCHIVE_DIR"); err == nil {
+		gs.ArchiveDir = "$LEGECLO_ARCHIVE_DIR"
+	}
+	h := gs.NewHandler()
+
+	// 1. Verify ja master_load_data: union preserves 982 pools (incl. TW-exclusive Sp90023 verbatim),
+	//    while JP-native banners have official JP name/description/button_sales_text and zero TW strings.
+	gs.mu.Lock()
+	gs.Cfg.Language = "ja"
+	gs.mu.Unlock()
+	mlJA := doJSONReq(t, h, "GET", "/v1/master/load_master_data", nil)
+	resJA, _ := mlJA["result"].(map[string]any)
+	mgJA, _ := resJA["master_gacha"].(map[string]any)
+	ggsJA, _ := mgJA["gacha_group"].([]any)
+	if len(ggsJA) != 982 {
+		t.Fatalf("ja expected full union 982 gacha groups, got %d", len(ggsJA))
+	}
+	ggByID := map[string]map[string]any{}
+	for _, x := range ggsJA {
+		if m, ok := x.(map[string]any); ok {
+			ggByID[strField(m, "gacha_group_id")] = m
+		}
+	}
+	// TW-exclusive union banner preserved verbatim in ja
+	sp90023 := ggByID["Sp90023"]
+	if sp90023 == nil || !strings.Contains(strField(sp90023, "name"), "限定角色自選") {
+		t.Fatalf("ja union must retain TW-exclusive Sp90023 verbatim, got %#v", sp90023)
+	}
+	// JP-native banners localized to official JP
+	for _, tc := range []struct {
+		ggid, wantNameSub, wantDescSub string
+	}{
+		{"Other_Premium1", "プレミアムガチャ", "魔宝石を使用してガチャを引く"},
+		{"Other_Normal1", "ノーマルガチャ", "フレンドコインを使用してガチャを引く"},
+		{"Special_Chara1", "リリース記念ガチャ", "SSRキャラが1体確定"},
+		{"Sp00034", "4th Anniversary", "100連目にはSSRキャラが1体確定"},
+		{"NPick00001", "ピックアップガチャ", "ナイチンゲール"},
+		{"NPick00236", "希望を賭ける愛しき者たちガチャ", "アルテミス"},
+		{"SelectPick00028", "選べるソルジャーピックアップガチャ", "ピックアップキャラを2体選択できるガチャ"},
+		{"Other_Ticket_Gacha_SSR10_01", "SSRメイン1体確定", "SSRメインキャラが1体以上確定"},
+	} {
+		g := ggByID[tc.ggid]
+		if g == nil {
+			t.Fatalf("missing JP-native %s", tc.ggid)
+		}
+		nm, ds := strField(g, "name"), strField(g, "description")
+		if !strings.Contains(nm, tc.wantNameSub) || !strings.Contains(ds, tc.wantDescSub) {
+			t.Fatalf("%s mismatch: name=%q desc=%q", tc.ggid, nm, ds)
+		}
+		for _, bad := range []string{"轉蛋", "精選", "必出", "限購", "免費"} {
+			if strings.Contains(nm, bad) || strings.Contains(ds, bad) {
+				t.Fatalf("%s leaked TW token %q: name=%q desc=%q", tc.ggid, bad, nm, ds)
+			}
+		}
+	}
+	// Verify JP-native button_sales_text uses official JP ribbons
+	gsToGG := map[string]string{}
+	for _, x := range mgJA["gacha_group_setting"].([]any) {
+		m, _ := x.(map[string]any)
+		gsToGG[strField(m, "gacha_id")] = strField(m, "gacha_group_id")
+	}
+	seenJPSales := map[string]bool{}
+	for _, x := range mgJA["gacha_detail_info"].([]any) {
+		m, _ := x.(map[string]any)
+		ggid := gsToGG[strField(m, "gacha_id")]
+		if ggid == "Other_Premium1" || ggid == "NPick00001" || ggid == "NPick00043" || ggid == "Other_Ticket_Gacha_SSR10_01" {
+			st := strField(m, "button_sales_text")
+			if st != "" {
+				seenJPSales[st] = true
+				for _, bad := range []string{"必出", "限購"} {
+					if strings.Contains(st, bad) {
+						t.Fatalf("JP-native %s leaked TW button_sales_text %q", ggid, st)
+					}
+				}
+			}
+		}
+	}
+	for _, req := range []string{"SR以上1体確定", "1日1回限定", "期間中1回限定", "SSRメイン1体確定"} {
+		if !seenJPSales[req] {
+			t.Fatalf("expected official JP button_sales_text %q in ja master_load, got %#v", req, seenJPSales)
+		}
+	}
+
+	// 2. Verify en NPick00070 & NPick00071 official English names
+	gs.mu.Lock()
+	gs.Cfg.Language = "en"
+	gs.mu.Unlock()
+	mlEN := doJSONReq(t, h, "GET", "/v1/master/load_master_data", nil)
+	resEN, _ := mlEN["result"].(map[string]any)
+	mgEN, _ := resEN["master_gacha"].(map[string]any)
+	enNames := map[string]string{}
+	for _, x := range mgEN["gacha_group"].([]any) {
+		if m, ok := x.(map[string]any); ok {
+			enNames[strField(m, "gacha_group_id")] = strField(m, "name")
+		}
+	}
+	if enNames["NPick00070"] != "Yin & Yang Cheering Squad Gacha" {
+		t.Fatalf("EN NPick00070 unexpected name %q", enNames["NPick00070"])
+	}
+	if enNames["NPick00071"] != "The Great Grand Wizard Gacha" {
+		t.Fatalf("EN NPick00071 unexpected name %q", enNames["NPick00071"])
+	}
+
+	// 3. Verify trilingual announcements + HTTP 200 notification HTML serving (with offline URL rewrites)
+	for _, tc := range []struct {
+		lang       string
+		minParts   int
+		wantSub    string
+		forbidSub  string
+		wantNoHost string
+	}{
+		{"ja", 7, "サービス終了", "傳奇四葉草", "misc.legend-clover.net"},
+		{"zh-TW", 15, "傳奇四葉草", "", "googleapis.com"},
+		{"en", 15, "Legend Clover", "", "googleapis.com"},
+	} {
+		gs.mu.Lock()
+		gs.Cfg.Language = tc.lang
+		gs.mu.Unlock()
+		ann := doJSONReq(t, h, "GET", "/v1/announcement/get_all/dgs", nil)
+		al, _ := ann["result"].(map[string]any)["announce_list"].(map[string]any)
+		parts, _ := al["announce_parts_list"].([]any)
+		if len(parts) < tc.minParts {
+			t.Fatalf("%s expected >=%d announcements, got %d", tc.lang, tc.minParts, len(parts))
+		}
+		foundSub := false
+		for i, pAny := range parts {
+			pm, _ := pAny.(map[string]any)
+			title := strField(pm, "title")
+			if strings.Contains(title, tc.wantSub) {
+				foundSub = true
+			}
+			if tc.forbidSub != "" && strings.Contains(title, tc.forbidSub) {
+				t.Fatalf("%s announcement leaked forbidden text %q in %q", tc.lang, tc.forbidSub, title)
+			}
+			if i == 0 {
+				rawURL := strField(pm, "url")
+				u, err := url.Parse(rawURL)
+				if err != nil || !strings.HasPrefix(u.Path, "/notification/") {
+					t.Fatalf("%s bad announcement url %q", tc.lang, rawURL)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, u.Path, nil))
+				if rec.Code != 200 {
+					t.Fatalf("%s GET %s returned %d (expected 200)", tc.lang, u.Path, rec.Code)
+				}
+				body := rec.Body.String()
+				if len(body) < 200 {
+					t.Fatalf("%s GET %s body unexpectedly small (%d B)", tc.lang, u.Path, len(body))
+				}
+				if tc.wantNoHost != "" && strings.Contains(body, tc.wantNoHost) {
+					t.Fatalf("%s GET %s failed to rewrite external host %q", tc.lang, u.Path, tc.wantNoHost)
+				}
+			}
+		}
+		if !foundSub {
+			t.Fatalf("%s announcements missing expected title substring %q", tc.lang, tc.wantSub)
+		}
+	}
+
+	// 4. Verify trilingual /misc/ serving (TW serves el_tw_misc, EN serves el_en_misc, JP serves jp_misc)
+	for _, tc := range []struct {
+		lang, path, wantSub string
+	}{
+		{"ja", "/misc/gacha-info/gacha_info.html", "注意事項"},
+		{"zh-TW", "/misc/contents/tab_contents2.html", "utf-8"},
+		{"en", "/misc/contents/tab_contents2.html", "utf-8"},
+	} {
+		gs.mu.Lock()
+		gs.Cfg.Language = tc.lang
+		gs.mu.Unlock()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != 200 || !strings.Contains(strings.ToLower(rec.Body.String()), strings.ToLower(tc.wantSub)) {
+			t.Fatalf("%s GET %s failed: status=%d", tc.lang, tc.path, rec.Code)
 		}
 	}
 }
