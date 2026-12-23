@@ -152,6 +152,10 @@ SKILL_LIST_TABLES = {
     "Skill/SkillListTrainingBoardSupportAbility.csv",
 }
 
+SKILL_LIST_TEXT_SETTING_TYPES = ("2", "4", "20", "21", "26", "28")
+SKILL_LIST_RECOVERED_SETTING_TYPES = ("20", "21", "26", "28")
+PURE_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
 # GroundRule numeric keys that must NEVER be overwritten by localized values
 GROUND_RULE_KEEP_JP = {
     "MaxRank", "MaxPlayerLevel", "MaxStamina", "StaminaRecoverSeconds",
@@ -800,7 +804,25 @@ def dump_csv_bytes(has_bom: bool, rows: list[list[str]]) -> bytes:
     return (b"\xef\xbb\xbf" + b) if has_bom else b
 
 
-def merge_table(rel, jp_rows, loc_rows):
+def _snapshot_numeric_cells(rows):
+    return [
+        (ri, ci, cell)
+        for ri, r in enumerate(rows[2:], 2)
+        for ci, cell in enumerate(r)
+        if PURE_NUM_RE.match(cell.strip())
+    ]
+
+
+def _assert_numeric_cells_unchanged(rel, lang, rows, snap):
+    for ri, ci, orig_val in snap:
+        cur_val = rows[ri][ci] if ri < len(rows) and ci < len(rows[ri]) else None
+        assert cur_val == orig_val, (
+            f"Pure numeric cell mutated in {rel} ({lang}) row={ri} col={ci}: {orig_val!r} -> {cur_val!r}"
+        )
+    return len(snap)
+
+
+def merge_table(rel, jp_rows, loc_rows, skill_stats=None):
     """Merge localized text columns from loc_rows into jp_rows (in-place). Returns cells replaced."""
     if len(jp_rows) < 3 or len(loc_rows) < 3:
         return 0
@@ -810,7 +832,8 @@ def merge_table(rel, jp_rows, loc_rows):
 
     if rel in SKILL_LIST_TABLES:
         # Key by (SkillGroupId, SkillEffectGroupingId, SkillEffectIndex, SkillSettingType)
-        # ONLY replace text in rows where SkillSettingType in ("2", "4") (Name / Explanation)
+        # Replace ONLY non-numeric text cells in verified SkillSettingTypes:
+        #   2/4 (Name/Explanation), 20/21 (Buff/Status explanations), 26/28 (Skill voice lines/labels).
         key_cols = ["SkillGroupId", "SkillEffectGroupingId", "SkillEffectIndex", "SkillSettingType"]
         if not all(c in h_jp and c in h_loc for c in key_cols):
             return 0
@@ -825,7 +848,7 @@ def merge_table(rel, jp_rows, loc_rows):
             if max(k_loc) >= len(r):
                 continue
             st = r[k_loc[3]].strip()
-            if st not in ("2", "4"):
+            if st not in SKILL_LIST_TEXT_SETTING_TYPES:
                 continue
             key = tuple(r[i] for i in k_loc)
             loc_map[key] = [r[i] if i < len(r) else "" for i in v_loc]
@@ -833,7 +856,8 @@ def merge_table(rel, jp_rows, loc_rows):
         for r in jp_rows[2:]:
             if max(k_jp) >= len(r):
                 continue
-            if r[k_jp[3]].strip() not in ("2", "4"):
+            st = r[k_jp[3]].strip()
+            if st not in SKILL_LIST_TEXT_SETTING_TYPES:
                 continue
             key = tuple(r[i] for i in k_jp)
             lv = loc_map.get(key)
@@ -841,11 +865,16 @@ def merge_table(rel, jp_rows, loc_rows):
                 continue
             for idx_j, val in zip(v_jp, lv):
                 if idx_j < len(r) and val and r[idx_j]:
-                    # Never overwrite pure numeric value with non-numeric or vice versa
-                    if re.match(r"^-?\d+(?:\.\d+)?$", r[idx_j].strip()):
+                    # Dual numeric guard: never overwrite pure numeric cells or write pure numbers into text cells
+                    if PURE_NUM_RE.match(r[idx_j].strip()) or PURE_NUM_RE.match(val.strip()):
                         continue
+                    changed = (val != r[idx_j])
                     r[idx_j] = val
                     replaced += 1
+                    if skill_stats is not None:
+                        skill_stats["by_st"][st] = skill_stats["by_st"].get(st, 0) + 1
+                        if changed:
+                            skill_stats["changed_by_st"][st] = skill_stats["changed_by_st"].get(st, 0) + 1
         return replaced
 
     if rel == "Skill/RandomSkillEffectSet.csv":
@@ -878,7 +907,7 @@ def merge_table(rel, jp_rows, loc_rows):
                 continue
             for idx_j, val in zip(v_jp, lv):
                 if idx_j < len(r) and val and r[idx_j]:
-                    if re.match(r"^-?\d+(?:\.\d+)?$", r[idx_j].strip()):
+                    if PURE_NUM_RE.match(r[idx_j].strip()) or PURE_NUM_RE.match(val.strip()):
                         continue
                     r[idx_j] = val
                     replaced += 1
@@ -1004,18 +1033,24 @@ def main():
         total_dates_ext = 0
         total_cells_loc = 0
         tables_loc = 0
+        numeric_cells_checked = 0
+        skill_stats = {"by_st": {}, "changed_by_st": {}}
 
         # Pre-localize Event/Event.csv first so Event/ReEventGroup.csv can append all missing story/collab/wandering events
         ev_has_bom, ev_rows_loc = read_csv_bytes(z_jp.read("Event/Event.csv", pwd=PW))
         if lang != "ja" and "Event/Event.csv" in loc_cache[lang]:
+            num_snap = _snapshot_numeric_cells(ev_rows_loc)
             nrep_ev = merge_table("Event/Event.csv", ev_rows_loc, loc_cache[lang]["Event/Event.csv"])
+            numeric_cells_checked += _assert_numeric_cells_unchanged("Event/Event.csv", lang, ev_rows_loc, num_snap)
             if nrep_ev > 0:
                 total_cells_loc += nrep_ev
                 tables_loc += 1
 
         re_has_bom, re_rows_loc = read_csv_bytes(z_jp.read("Event/ReEventGroup.csv", pwd=PW))
         if lang != "ja" and "Event/ReEventGroup.csv" in loc_cache[lang]:
+            num_snap = _snapshot_numeric_cells(re_rows_loc)
             nrep_re = merge_table("Event/ReEventGroup.csv", re_rows_loc, loc_cache[lang]["Event/ReEventGroup.csv"])
+            numeric_cells_checked += _assert_numeric_cells_unchanged("Event/ReEventGroup.csv", lang, re_rows_loc, num_snap)
             if nrep_re > 0:
                 total_cells_loc += nrep_re
                 tables_loc += 1
@@ -1065,7 +1100,14 @@ def main():
                 has_bom, rows = read_csv_bytes(raw)
                 # 1. Merge localized text (if zh-TW or en)
                 if lang != "ja" and name in loc_cache[lang]:
-                    nrep = merge_table(name, rows, loc_cache[lang][name])
+                    num_snap = _snapshot_numeric_cells(rows)
+                    nrep = merge_table(
+                        name,
+                        rows,
+                        loc_cache[lang][name],
+                        skill_stats=skill_stats if name in SKILL_LIST_TABLES else None,
+                    )
+                    numeric_cells_checked += _assert_numeric_cells_unchanged(name, lang, rows, num_snap)
                     if nrep > 0:
                         total_cells_loc += nrep
                         tables_loc += 1
@@ -1168,8 +1210,33 @@ def main():
             missing_rg_shops = [sid for sid in sorted(re_sh_set) if rg_counts.get(sid, 0) == 0]
             assert not missing_rg_shops, f"Re-Event shops with 0 goods in ReEventGoodsTable: {missing_rg_shops[:5]}"
 
-            # Verify TutorialCommand ordinal alignment & ClassUp Main-Shooter EffectDescription (Bug #9)
+            # Verify TutorialCommand ordinal alignment, ClassUp Main-Shooter EffectDescription (Bug #9),
+            # SKILL_LIST_TABLES recovery floor, and zero mutation on pure numeric cells in final ZIP.
             if lang != "ja":
+                skill_rec_merged = sum(skill_stats["by_st"].get(st, 0) for st in SKILL_LIST_RECOVERED_SETTING_TYPES)
+                skill_rec_changed = sum(skill_stats["changed_by_st"].get(st, 0) for st in SKILL_LIST_RECOVERED_SETTING_TYPES)
+                if lang == "zh-TW":
+                    assert skill_rec_merged >= 20000, (
+                        f"zh-TW SKILL_LIST_TABLES st in {SKILL_LIST_RECOVERED_SETTING_TYPES} "
+                        f"merged cells {skill_rec_merged} < 20000"
+                    )
+                    assert skill_rec_changed >= 20000, (
+                        f"zh-TW SKILL_LIST_TABLES st in {SKILL_LIST_RECOVERED_SETTING_TYPES} "
+                        f"changed cells {skill_rec_changed} < 20000"
+                    )
+                for sk_rel in sorted(SKILL_LIST_TABLES):
+                    _, jp_sk_rows = read_csv_bytes(z_jp.read(sk_rel, pwd=PW))
+                    _, out_sk_rows = read_csv_bytes(vz.read(sk_rel, pwd=PW))
+                    assert len(out_sk_rows) == len(jp_sk_rows), f"{sk_rel} row count changed in {lang}"
+                    for ri, (jr, orow) in enumerate(zip(jp_sk_rows[2:], out_sk_rows[2:]), 2):
+                        assert len(orow) == len(jr), f"{sk_rel} row {ri} width changed in {lang}"
+                        for ci, (jc, oc) in enumerate(zip(jr, orow)):
+                            if PURE_NUM_RE.match(jc.strip()):
+                                assert oc == jc, (
+                                    f"Final ZIP pure numeric cell mutated in {sk_rel} ({lang}) "
+                                    f"row={ri} col={ci}: {jc!r} -> {oc!r}"
+                                )
+
                 _, v_tc = read_csv_bytes(vz.read("Tutorial/TutorialCommand.csv", pwd=PW))
                 tc_h = v_tc[1]
                 tc_tid, tc_txt = tc_h.index("TutorialID"), tc_h.index("Text")
@@ -1190,7 +1257,10 @@ def main():
         md5 = hashlib.md5(raw_zip).hexdigest()
         slot_idx = LANG_SLOT_INDEX[lang]
         guid = f"6000{slot_idx:04x}-{md5[0:4]}-4{md5[4:7]}-8{md5[7:10]}-{md5[10:22]}"
-        meta["languages"][lang] = {
+        skill_total_merged = sum(skill_stats["by_st"].values())
+        skill_rec_merged = sum(skill_stats["by_st"].get(st, 0) for st in SKILL_LIST_RECOVERED_SETTING_TYPES)
+        skill_rec_changed = sum(skill_stats["changed_by_st"].get(st, 0) for st in SKILL_LIST_RECOVERED_SETTING_TYPES)
+        lang_meta = {
             "guid": guid,
             "zip_file": os.path.basename(out_zip),
             "size": len(raw_zip),
@@ -1200,9 +1270,25 @@ def main():
             "cells_localized": total_cells_loc,
             "dates_extended_9999": total_dates_ext,
         }
+        if lang != "ja":
+            lang_meta["skill_list_cells_merged"] = skill_total_merged
+            lang_meta["skill_list_recovered_st20_21_26_28"] = skill_rec_merged
+            lang_meta["skill_list_recovered_changed"] = skill_rec_changed
+            lang_meta["skill_list_by_setting_type"] = {
+                st: skill_stats["by_st"].get(st, 0) for st in SKILL_LIST_TEXT_SETTING_TYPES
+            }
+            lang_meta["numeric_cells_verified_unchanged"] = numeric_cells_checked
+        meta["languages"][lang] = lang_meta
+        extra_msg = ""
+        if lang != "ja":
+            extra_msg = (
+                f", skill_total={skill_total_merged:,} "
+                f"(st20/21/26/28={skill_rec_merged:,}, changed={skill_rec_changed:,}), "
+                f"numeric_0_mut={numeric_cells_checked:,}"
+            )
         print(
             f"  [{lang:5s}] {os.path.basename(out_zip)}: {len(raw_zip):,} B, md5={md5[:12]}, "
-            f"tables_loc={tables_loc}, cells_loc={total_cells_loc:,}, dates_9999={total_dates_ext:,}"
+            f"tables_loc={tables_loc}, cells_loc={total_cells_loc:,}, dates_9999={total_dates_ext:,}{extra_msg}"
         )
 
     meta_path = os.path.join(OUT_DIR, "master_meta.json")
