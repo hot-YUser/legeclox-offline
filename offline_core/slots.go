@@ -296,7 +296,7 @@ func (gs *GameState) loadActiveSlotFromDiskLocked() error {
 			if parsed["result"] == nil && parsed["UserData"] != nil {
 				parsed = map[string]any{"result": parsed}
 			}
-			gs.UserData = gs.normalizeImportedSaveLocked(parsed)
+			gs.UserData = gs.normalizeImportedSaveForModeLocked(parsed, sm.Mode)
 		} else {
 			if err2 := gs.loadSeedLocked(sm.Mode); err2 != nil {
 				return err2
@@ -558,14 +558,6 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 		}
 		sm.EconomyMode = eco
 		sm.UpdatedAt = time.Now().Unix()
-		if targetID == gs.Slots.ActiveSlotID {
-			if eco == "sandbox" && gs.Cfg.SaveMode == "fresh" {
-				gs.Cfg.SaveMode = "full_max"
-			} else if eco == "normal" && gs.Cfg.SaveMode == "full_max" {
-				gs.Cfg.SaveMode = "fresh"
-			}
-			_ = gs.saveConfigLocked()
-		}
 		_ = gs.saveSlotsIndexLocked()
 		list := gs.listSlotsLocked()
 		gs.mu.Unlock()
@@ -782,7 +774,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, 404, map[string]any{"error": "slot not found"})
 			return
 		}
-		norm := gs.normalizeImportedSaveLocked(parsed)
+		norm := gs.normalizeImportedSaveForModeLocked(parsed, sm.Mode)
 		b, _ := json.Marshal(norm)
 		_ = os.MkdirAll(gs.slotDir(targetID), 0o755)
 		_ = writeAtomic(filepath.Join(gs.slotDir(targetID), "save_state.json"), b)

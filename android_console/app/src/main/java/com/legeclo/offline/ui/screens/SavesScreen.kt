@@ -3,6 +3,8 @@ package com.legeclo.offline.ui.screens
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,6 +37,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -99,6 +102,10 @@ fun SavesScreen(
                 slot = slot,
                 onSelect = { onSelectSlot(slot.id) },
                 onEditProgress = { onOpenSaveEditor(slot.id) },
+                onToggleEconomy = {
+                    val next = if (slot.economyMode == "normal") "sandbox" else "normal"
+                    onToggleEconomy(slot.id, next)
+                },
                 onMoreClick = { modals = modals.copy(menu = slot) },
             )
         }
@@ -217,6 +224,7 @@ private fun SlotSummaryCard(
     slot: SlotSummary,
     onSelect: () -> Unit,
     onEditProgress: () -> Unit,
+    onToggleEconomy: () -> Unit,
     onMoreClick: () -> Unit,
 ) {
     val cardColors = if (slot.active) {
@@ -259,15 +267,45 @@ private fun SlotSummaryCard(
                     Icon(Icons.Rounded.MoreVert, contentDescription = "More")
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (!slot.active) {
-                    Button(onClick = onSelect) { Text(uiState.t("btn_use_slot", "套用")) }
-                }
-                FilledTonalButton(onClick = onEditProgress) {
-                    Icon(Icons.Rounded.Tune, contentDescription = null)
-                    Text(" " + uiState.t("btn_edit_progress", "調整進度"))
-                }
-            }
+            SlotCardActionsRow(
+                uiState = uiState,
+                slot = slot,
+                onSelect = onSelect,
+                onEditProgress = onEditProgress,
+                onToggleEconomy = onToggleEconomy,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SlotCardActionsRow(
+    uiState: ConsoleUiState,
+    slot: SlotSummary,
+    onSelect: () -> Unit,
+    onEditProgress: () -> Unit,
+    onToggleEconomy: () -> Unit,
+) {
+    val nextEcoText = if (slot.economyMode == "normal") {
+        uiState.t("eco_sandbox", "無限資源")
+    } else {
+        uiState.t("eco_normal", "正常消耗")
+    }
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (!slot.active) {
+            Button(onClick = onSelect) { Text(uiState.t("btn_use_slot", "套用")) }
+        }
+        FilledTonalButton(onClick = onEditProgress) {
+            Icon(Icons.Rounded.Tune, contentDescription = null)
+            Text(" " + uiState.t("btn_edit_progress", "調整進度"))
+        }
+        OutlinedButton(onClick = onToggleEconomy) {
+            Icon(Icons.Rounded.SwapHoriz, contentDescription = null)
+            Text(" $nextEcoText", maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -306,8 +344,8 @@ fun PresetPickerSheet(
             )
             HorizontalDivider()
             PresetOptionItem(
-                title = uiState.t("mode_part1_clear", "第 1 部全破（Rank 100・全角 Lv.100）"),
-                desc = uiState.t("mode_part1_clear_desc", "主線 1-152 全通・全 439 角色 Lv.100"),
+                title = uiState.t("mode_part1_clear", "第 1 部全破・中期進度"),
+                desc = uiState.t("mode_part1_clear_desc", "Rank 100・第 1 部 217 角色 Lv.100・養成與常駐進度過半"),
                 onClick = { onPick("part1_clear", slotName) },
             )
             HorizontalDivider()

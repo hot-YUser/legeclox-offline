@@ -50,6 +50,7 @@ private const val SAMPLE_SUPP_CHARS = 138
 fun SaveEditorScreen(
     uiState: ConsoleUiState,
     onMutate: (op: String, params: JSONObject, autoUnlock: Boolean) -> Unit,
+    onSelectEconomy: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val insp = uiState.inspector
@@ -60,7 +61,12 @@ fun SaveEditorScreen(
                 uiState = uiState,
                 onCompleteTutorial = { onMutate("complete_tutorial", JSONObject(), false) },
             )
-            else -> SaveEditorTabsBody(uiState = uiState, insp = insp, onMutate = onMutate)
+            else -> SaveEditorTabsBody(
+                uiState = uiState,
+                insp = insp,
+                onMutate = onMutate,
+                onSelectEconomy = onSelectEconomy,
+            )
         }
     }
 }
@@ -70,6 +76,7 @@ private fun SaveEditorTabsBody(
     uiState: ConsoleUiState,
     insp: SaveInspector,
     onMutate: SaveMutateCallback,
+    onSelectEconomy: (String) -> Unit,
 ) {
     var tabIndex by remember { mutableIntStateOf(TAB_PROGRESS) }
     val tabLabels = listOf(
@@ -102,6 +109,7 @@ private fun SaveEditorTabsBody(
                 insp = insp,
                 catalog = uiState.catalog,
                 onMutate = onMutate,
+                onSelectEconomy = onSelectEconomy,
             )
             TAB_CHARS -> SaveEditorCharsTab(
                 uiState = uiState,
@@ -178,6 +186,7 @@ private fun SaveEditorScreenPreview() {
             SaveEditorScreen(
                 uiState = ConsoleUiState(loading = false, inspector = sampleInspector()),
                 onMutate = { _, _, _ -> },
+                onSelectEconomy = {},
             )
         }
     }

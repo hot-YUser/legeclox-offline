@@ -3,6 +3,7 @@ package offlinecore
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -302,14 +303,61 @@ func TestPart1ClearPresetDuplicateEconomyAndUndo(t *testing.T) {
 		insp["economy_mode"] != "normal" {
 		t.Fatalf("part1_clear preset invariants mismatch: %v", insp)
 	}
-	if toInt(counts["main_chars"], 0)+toInt(counts["supp_chars"], 0) != 439 {
-		t.Fatalf("part1_clear expected 439 chars, got %v", counts)
+	if toInt(counts["main_chars"], 0) != 127 || toInt(counts["supp_chars"], 0) != 90 {
+		t.Fatalf("part1_clear expected 217 v1 chars (127 main + 90 supp), got %v", counts)
+	}
+	if toInt(counts["sub_quests"], 0) != 108 ||
+		toInt(counts["sp_quests"], 0) != 90 ||
+		toInt(counts["event_quests"], 0) != 0 ||
+		toInt(insp["tower_highest_floor"], 0) != 50 ||
+		toInt(counts["memory_book_lv_avg"], 0) != 5 ||
+		toInt(counts["equipments"], 0) != 344 ||
+		toInt(counts["amulets"], 0) != 24 ||
+		toInt(counts["stories"], 0) != 432 ||
+		toInt(counts["legend_mastery_groups"], 0) != 0 {
+		t.Fatalf("part1_clear mid-game progression counts mismatch: counts=%v tower=%v", counts, insp["tower_highest_floor"])
 	}
 	for _, raw := range insp["owned_chars"].([]any) {
 		c := raw.(map[string]any)
-		if toInt(c["level"], 0) != 100 {
-			t.Fatalf("part1_clear expected all chars Lv.100, got %v", c)
+		if toInt(c["level"], 0) != 100 ||
+			toInt(c["break_limit"], 0) < 4 ||
+			toInt(c["favorability"], 0) != 10 ||
+			toInt(c["class_level"], 0) != 2 ||
+			toInt(c["board_max"], 0) != 2 ||
+			c["engaged"] != false {
+			t.Fatalf("part1_clear expected v1 chars Lv.100/★4/Fav10/Cls2/Board2/Engage=false, got %v", c)
 		}
+	}
+	// Verify Invasion 50, Tower 200 (TOWER_* 1..50F), Equip/Amulet Lv.25 break_limit 3 MaxLevel 30, and 20 canonical Master Rank jewels
+	gs.mu.RLock()
+	resMap := gs.resultMapLocked()
+	invCnt, twrCnt := 0, 0
+	for _, it := range resMap["UserQuestList"].([]any) {
+		m := it.(map[string]any)
+		switch toInt(m["MasterQuestType"], 0) {
+		case 3:
+			invCnt++
+		case 6:
+			twrCnt++
+		}
+	}
+	il := resMap["ItemList"].(map[string]any)
+	eq0 := il["EquipmentList"].([]any)[0].(map[string]any)
+	am0 := il["amulet_list"].([]any)[0].(map[string]any)
+	mrd := resMap["master_rank_data"].(map[string]any)
+	mrdJewels := mrd["jewel_list"].([]any)
+	gs.mu.RUnlock()
+	if invCnt != 50 || twrCnt != 200 {
+		t.Fatalf("part1_clear expected 50 invasion + 200 tower quests, got inv=%d twr=%d", invCnt, twrCnt)
+	}
+	if toInt(eq0["CurrentLevel"], 0) != 25 || toInt(eq0["MaxLevel"], 0) != 30 || toInt(eq0["break_limit"], 0) != 3 {
+		t.Fatalf("part1_clear equipment must be Lv.25 / MaxLevel 30 / break_limit 3 (PascalCase), got %v", eq0)
+	}
+	if toInt(am0["current_level"], 0) != 25 || toInt(am0["max_level"], 0) != 30 || toInt(am0["break_limit"], 0) != 3 {
+		t.Fatalf("part1_clear amulet must be Lv.25 / max_level 30 / break_limit 3, got %v", am0)
+	}
+	if len(mrdJewels) != 20 || toInt(mrd["master_rank"], -1) != 0 {
+		t.Fatalf("part1_clear must carry 20 canonical Master Rank jewels at MR 0, got len=%d mr=%v", len(mrdJewels), mrd["master_rank"])
 	}
 	if unlocks["part2"].(map[string]any)["unlocked"] != true || unlocks["legend_mastery"].(map[string]any)["unlocked"] != false {
 		t.Fatalf("part1_clear unlock state mismatch: %v", unlocks)
@@ -392,5 +440,284 @@ func TestConfigSkipOpeningMovieAndAutoConsoleLang(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ゲーム起動") {
 		t.Fatalf("expected auto locale to resolve ja via Accept-Language, got %d %s", rec.Code, rec.Body.String()[:min(160, rec.Body.Len())])
+	}
+}
+
+func assertCanonicalMasterRankData(t *testing.T, mrd map[string]any, expectedMR int) {
+	t.Helper()
+	if mrd == nil {
+		t.Fatalf("master_rank_data is nil")
+	}
+	if toInt(mrd["master_rank"], -1) != expectedMR {
+		t.Fatalf("expected master_rank=%d, got %v", expectedMR, mrd["master_rank"])
+	}
+	jewels, ok := mrd["jewel_list"].([]any)
+	if !ok || len(jewels) != 20 {
+		t.Fatalf("expected exactly 20 master_rank jewels, got %d", len(jewels))
+	}
+	totalCosts := 0
+	for i, raw := range jewels {
+		jm, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("jewel[%d] not map", i)
+		}
+		wantID := fmt.Sprintf("Master_Rank_%02d", i+1)
+		if strField(jm, "jewel_id") != wantID {
+			t.Fatalf("jewel[%d] id=%q want %q", i, strField(jm, "jewel_id"), wantID)
+		}
+		rel, _ := jm["released"].(bool)
+		if rel != (i < expectedMR) {
+			t.Fatalf("jewel[%d] released=%v want %v", i, rel, i < expectedMR)
+		}
+		cl, ok2 := jm["release_cost_list"].([]any)
+		if !ok2 || len(cl) == 0 {
+			t.Fatalf("jewel[%d] missing release_cost_list", i)
+		}
+		totalCosts += len(cl)
+		for _, rc := range cl {
+			cm, ok3 := rc.(map[string]any)
+			if !ok3 || strField(cm, "cost_id") == "" {
+				t.Fatalf("jewel[%d] cost entry invalid: %#v", i, rc)
+			}
+			if _, ok4 := cm["completed"].(bool); !ok4 {
+				t.Fatalf("jewel[%d] cost completed not bool: %#v", i, cm)
+			}
+		}
+	}
+	if totalCosts != 181 {
+		t.Fatalf("expected 181 total MasterRankCost entries, got %d", totalCosts)
+	}
+}
+
+func TestMasterRankContractAutoHealAndReleaseJewel(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	// 1. Fresh, part1_clear, full_max, and MR mutations (0 -> 5 -> 20 -> 0, Rank 99) ALL preserve 20 jewels + 181 costs
+	for _, mode := range []struct {
+		mode   string
+		wantMR int
+	}{
+		{"fresh", 0},
+		{"part1_clear", 0},
+		{"full_max", 20},
+	} {
+		cr := doJSONReq(t, h, "POST", "/console/api/slots/create", map[string]any{
+			"mode": mode.mode, "name": "MR_" + mode.mode, "switch": true,
+		})
+		_ = cr
+		gs.mu.RLock()
+		mrd, _ := gs.resultMapLocked()["master_rank_data"].(map[string]any)
+		gs.mu.RUnlock()
+		assertCanonicalMasterRankData(t, mrd, mode.wantMR)
+	}
+
+	// Switch to part1_clear and test MR edits 5 -> 20 -> 0 and Rank 99 clamping
+	cr := doJSONReq(t, h, "POST", "/console/api/slots/create", map[string]any{
+		"mode": "part1_clear", "name": "MR_Edit", "switch": true,
+	})
+	slotID := cr["active_slot_id"].(string)
+	for _, targetMR := range []int{5, 20, 0} {
+		doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
+			"slot_id": slotID,
+			"op":      "set_account_progress",
+			"params":  map[string]any{"master_rank": targetMR},
+		})
+		gs.mu.RLock()
+		mrd, _ := gs.resultMapLocked()["master_rank_data"].(map[string]any)
+		gs.mu.RUnlock()
+		assertCanonicalMasterRankData(t, mrd, targetMR)
+	}
+	doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
+		"slot_id": slotID,
+		"op":      "set_account_progress",
+		"params":  map[string]any{"player_rank": 99},
+	})
+	gs.mu.RLock()
+	mrd99, _ := gs.resultMapLocked()["master_rank_data"].(map[string]any)
+	gs.mu.RUnlock()
+	assertCanonicalMasterRankData(t, mrd99, 0)
+
+	// Restore Rank 100
+	doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
+		"slot_id": slotID,
+		"op":      "set_account_progress",
+		"params":  map[string]any{"player_rank": 100},
+	})
+
+	// 2. Simulate 實機 slot_17 broken master_rank_data (only 2 jewels, empty release_cost_list, missing 03..20)
+	gs.mu.Lock()
+	broken := deepCloneAny(gs.UserData).(map[string]any)
+	bRes := broken["result"].(map[string]any)
+	bRes["UserData"].(map[string]any)["master_rank"] = 2
+	bRes["master_rank_data"] = map[string]any{
+		"master_rank": 2,
+		"completed":   false,
+		"jewel_list": []any{
+			map[string]any{"jewel_id": "Master_Rank_01", "released": true, "released_at": 1700000000, "completed_count": 1, "release_cost_list": []any{}},
+			map[string]any{"jewel_id": "Master_Rank_02", "released": true, "released_at": 1700000000, "completed_count": 1, "release_cost_list": []any{}},
+		},
+	}
+	healed := gs.normalizeImportedSaveLocked(broken)
+	gs.mu.Unlock()
+	assertCanonicalMasterRankData(t, healed["result"].(map[string]any)["master_rank_data"].(map[string]any), 2)
+
+	// 3. Test real /v1/master_rank/release_jewel: deducts RequiredCost in normal mode, promotes MR 0 -> 1
+	// Master_Rank_01_Cost_01 requires Item_Equipment_MasterRank_01 x 100
+	gs.mu.Lock()
+	gs.setItemAmountLocked("Item_Equipment_MasterRank_01", 150)
+	gs.mu.Unlock()
+
+	relResp := doJSONReq(t, h, "POST", "/v1/master_rank/release_jewel", map[string]any{
+		"master_cost_id_list": []string{"Master_Rank_01_Cost_01"},
+	})
+	relRes := relResp["result"].(map[string]any)
+	if toInt(relRes["before_master_rank"], -1) != 0 || toInt(relRes["after_master_rank"], -1) != 1 {
+		t.Fatalf("release_jewel expected MR 0 -> 1, got %v -> %v", relRes["before_master_rank"], relRes["after_master_rank"])
+	}
+	assertCanonicalMasterRankData(t, relRes["master_rank_data"].(map[string]any), 1)
+	gs.mu.RLock()
+	remItem := gs.itemAmountLocked("Item_Equipment_MasterRank_01")
+	gs.mu.RUnlock()
+	if remItem != 50 {
+		t.Fatalf("release_jewel in normal mode must deduct 100 Item_Equipment_MasterRank_01 (150 -> 50), got %d", remItem)
+	}
+}
+
+func TestSaveEditorQuestTypesAndEquipmentPascalCase(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	cr := doJSONReq(t, h, "POST", "/console/api/slots/create", map[string]any{
+		"mode": "part1_clear", "name": "QuestEquipFix", "switch": true,
+	})
+	slotID := cr["active_slot_id"].(string)
+
+	// 1. Verify set_content_clears: sp_quests uses type=4, tower_floor uses type=6
+	doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
+		"slot_id": slotID,
+		"op":      "set_content_clears",
+		"params":  map[string]any{"sp_quests": "none", "tower_floor": 80},
+	})
+	insp := doJSONReq(t, h, "GET", "/console/api/save/inspector?slot_id="+slotID, nil)
+	counts := insp["counts"].(map[string]any)
+	if toInt(counts["sp_quests"], -1) != 0 || toInt(insp["tower_highest_floor"], -1) != 80 {
+		t.Fatalf("expected sp_quests=0 & tower=80, got sp=%v tower=%v", counts["sp_quests"], insp["tower_highest_floor"])
+	}
+	gs.mu.RLock()
+	uqs := gs.resultMapLocked()["UserQuestList"].([]any)
+	type3Cnt, type4Cnt, type6Cnt := 0, 0, 0
+	for _, it := range uqs {
+		m := it.(map[string]any)
+		switch toInt(m["MasterQuestType"], 0) {
+		case 3:
+			type3Cnt++
+		case 4:
+			type4Cnt++
+		case 6:
+			type6Cnt++
+		}
+	}
+	gs.mu.RUnlock()
+	if type4Cnt != 0 || type6Cnt != 320 || type3Cnt != 50 {
+		t.Fatalf("MasterQuestType mismatch: invasion(3)=%d sp(4)=%d tower(6)=%d (want 50/0/320)", type3Cnt, type4Cnt, type6Cnt)
+	}
+
+	// Set sp_quests="all" -> 180 SP quests (type=4), without altering invasion(3) or tower(6)
+	doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
+		"slot_id": slotID,
+		"op":      "set_content_clears",
+		"params":  map[string]any{"sp_quests": "all"},
+	})
+	insp2 := doJSONReq(t, h, "GET", "/console/api/save/inspector?slot_id="+slotID, nil)
+	if toInt(insp2["counts"].(map[string]any)["sp_quests"], -1) != 180 {
+		t.Fatalf("expected sp_quests=180 after all, got %v", insp2["counts"])
+	}
+
+	// 2. Equip an equipment onto a character, then run equipments:"all_lv1" & amulets:"all_lv1"
+	gs.mu.Lock()
+	il := gs.resultMapLocked()["ItemList"].(map[string]any)
+	eq0 := il["EquipmentList"].([]any)[0].(map[string]any)
+	eq0["OwnerCharacterCategory"] = 1
+	eq0["OwnerCharacterId"] = "Ch000100101"
+	targetEqMasterID := strField(eq0, "MasterEquipmentId")
+	targetEqID := toInt64(eq0["Id"], 0)
+	_ = gs.saveUserDataLocked()
+	gs.mu.Unlock()
+
+	doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
+		"slot_id": slotID,
+		"op":      "set_account_systems",
+		"params":  map[string]any{"equipments": "all_lv1", "amulets": "all_lv1"},
+	})
+	gs.mu.RLock()
+	ilAfter := gs.resultMapLocked()["ItemList"].(map[string]any)
+	eqsAfter := ilAfter["EquipmentList"].([]any)
+	amsAfter := ilAfter["amulet_list"].([]any)
+	gs.mu.RUnlock()
+
+	foundOwner := false
+	for _, raw := range eqsAfter {
+		em := raw.(map[string]any)
+		if toInt(em["CurrentLevel"], -1) != 1 || toInt(em["MaxLevel"], -1) != 10 || toInt(em["CurrentExp"], -1) != 0 || toInt(em["break_limit"], -1) != 1 {
+			t.Fatalf("equipments all_lv1 must set PascalCase CurrentLevel=1 MaxLevel=10 CurrentExp=0 break_limit=1, got %v", em)
+		}
+		if _, hasLower := em["current_level"]; hasLower {
+			t.Fatalf("EquipmentList must NOT carry bogus snake_case current_level: %v", em)
+		}
+		if strField(em, "MasterEquipmentId") == targetEqMasterID {
+			if strField(em, "OwnerCharacterId") != "Ch000100101" || toInt64(em["Id"], 0) != targetEqID {
+				t.Fatalf("EquipmentList owner link not preserved: %v", em)
+			}
+			foundOwner = true
+		}
+	}
+	if !foundOwner {
+		t.Fatalf("expected equipped %s to be preserved", targetEqMasterID)
+	}
+	am0 := amsAfter[0].(map[string]any)
+	if toInt(am0["current_level"], -1) != 1 || toInt(am0["max_level"], -1) != 10 || toInt(am0["break_limit"], -1) != 1 {
+		t.Fatalf("amulets all_lv1 must set current_level=1 max_level=10 break_limit=1, got %v", am0)
+	}
+}
+
+func TestEconomyModeDecoupledFromSaveMode(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	// Create fresh slot (Rank 1, mode="fresh", economy="normal")
+	cr := doJSONReq(t, h, "POST", "/console/api/slots/create", map[string]any{
+		"mode": "fresh", "name": "FreshDecoupled", "switch": true,
+	})
+	slotID := cr["active_slot_id"].(string)
+
+	// Toggle economy to sandbox: MUST NOT mutate sm.Mode or gs.Cfg.SaveMode to full_max,
+	// MUST NOT trigger full_max normalize backfill, and MUST keep maxCharLevelForPlayerLocked() == Rank (1).
+	ecoResp := doJSONReq(t, h, "POST", "/console/api/slots/economy", map[string]any{
+		"slot_id": slotID, "economy_mode": "sandbox",
+	})
+	if ecoResp["economy_mode"] != "sandbox" {
+		t.Fatalf("expected economy_mode=sandbox, got %v", ecoResp)
+	}
+	gs.mu.Lock()
+	sm := gs.findSlotMetaLocked(slotID)
+	cfgMode := gs.Cfg.SaveMode
+	actMode := gs.activeSlotModeLocked()
+	isFreshEco := gs.isFreshModeLocked()
+	capLv := gs.maxCharLevelForPlayerLocked()
+	normed := gs.normalizeImportedSaveLocked(deepCloneAny(gs.UserData).(map[string]any))
+	gs.mu.Unlock()
+
+	if sm.Mode != "fresh" || cfgMode != "fresh" || actMode != "fresh" {
+		t.Fatalf("toggling economy_mode must NOT alter slot/cfg mode: sm=%q cfg=%q act=%q", sm.Mode, cfgMode, actMode)
+	}
+	if isFreshEco {
+		t.Fatalf("sandbox economy must set isFreshModeLocked=false")
+	}
+	if capLv != 1 {
+		t.Fatalf("maxCharLevelForPlayerLocked at Rank 1 must stay 1 in sandbox economy, got %d", capLv)
+	}
+	if mp, _ := normed["result"].(map[string]any)["MissionProgressList"].([]any); len(mp) > 0 {
+		t.Fatalf("fresh slot in sandbox economy must NOT receive full_max MissionProgressList backfill (len=%d)", len(mp))
 	}
 }

@@ -369,7 +369,10 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;list-style:none}
           <div class="hero-name" id="hero-slot-name">-</div>
           <div class="small" id="hero-player-sub" style="margin-top:3px">-</div>
         </div>
-        <span class="tag tag-ok" id="hero-eco-tag">-</span>
+        <button class="chip" id="hero-eco-tag" onclick="toggleActiveEconomy()" style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
+          <svg class="ico" style="width:16px;height:16px" viewBox="0 0 24 24"><path d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>
+          <span id="hero-eco-lbl">-</span>
+        </button>
       </div>
       <div class="metrics">
         <div class="metric"><div class="k" data-i18n="label_rank">Rank</div><div class="v" id="hero-rank">-</div></div>
@@ -459,10 +462,10 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;list-style:none}
     <div id="ed-body">
       <div class="small" style="margin-bottom:12px" data-i18n="editor_restart_hint"></div>
       <div class="seg-row" id="ed-tabs" style="margin-bottom:14px">
-        <button class="seg-btn active" onclick="showEditorSub('progress',this)" data-i18n="editor_tab_progress">進度</button>
-        <button class="seg-btn" onclick="showEditorSub('resources',this)" data-i18n="editor_tab_resources">物資</button>
-        <button class="seg-btn" onclick="showEditorSub('chars',this)" data-i18n="editor_tab_chars">角色</button>
-        <button class="seg-btn" onclick="showEditorSub('systems',this)" data-i18n="editor_tab_systems">養成</button>
+        <button class="seg-btn active" data-sub="progress" onclick="showEditorSub('progress',this)" data-i18n="editor_tab_progress">進度</button>
+        <button class="seg-btn" data-sub="resources" onclick="showEditorSub('resources',this)" data-i18n="editor_tab_resources">物資</button>
+        <button class="seg-btn" data-sub="chars" onclick="showEditorSub('chars',this)" data-i18n="editor_tab_chars">角色</button>
+        <button class="seg-btn" data-sub="systems" onclick="showEditorSub('systems',this)" data-i18n="editor_tab_systems">養成</button>
       </div>
 
       <!-- Sub 1: Progress -->
@@ -521,6 +524,15 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;list-style:none}
 
       <!-- Sub 2: Resources -->
       <div id="ed-sub-resources" class="subpanel">
+        <div class="card">
+          <div class="card-title" data-i18n="editor_economy_mode">資源消耗模式</div>
+          <div class="seg-row" id="ed-eco-seg">
+            <button class="seg-btn" id="ed-eco-normal" onclick="setEditorEconomy('normal')" data-i18n="eco_normal">正常消耗</button>
+            <button class="seg-btn" id="ed-eco-sandbox" onclick="setEditorEconomy('sandbox')" data-i18n="eco_sandbox">無限資源</button>
+          </div>
+          <div class="small" id="ed-eco-desc" style="margin-top:10px"></div>
+        </div>
+
         <div class="card">
           <div class="card-title" data-i18n="editor_currencies">基礎貨幣</div>
           <div class="list-item">
@@ -730,7 +742,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;list-style:none}
       <div class="d" data-i18n="mode_fresh_desc"></div>
     </button>
     <button class="preset-opt" onclick="confirmPreset('part1_clear')">
-      <div class="t" data-i18n="mode_part1_clear">第 1 部全破（Rank 100・全角 Lv.100）</div>
+      <div class="t" data-i18n="mode_part1_clear">第 1 部全破・中期進度</div>
       <div class="d" data-i18n="mode_part1_clear_desc"></div>
     </button>
     <button class="preset-opt" onclick="confirmPreset('full_max')">
@@ -811,10 +823,11 @@ function switchView(name){
 }
 
 function showEditorSub(name, btn){
+  const target = document.getElementById('ed-sub-' + name);
+  if (!target) return;
   document.querySelectorAll('.subpanel').forEach(p => p.classList.remove('active'));
-  document.getElementById('ed-sub-' + name).classList.add('active');
-  document.querySelectorAll('#ed-tabs .seg-btn').forEach(b => b.classList.remove('active'));
-  if (btn) btn.classList.add('active');
+  target.classList.add('active');
+  document.querySelectorAll('#ed-tabs .seg-btn').forEach(b => b.classList.toggle('active', btn ? b === btn : b.dataset.sub === name));
 }
 
 async function apiGet(url){
@@ -849,7 +862,8 @@ function renderStatus(){
   document.getElementById('hero-slot-name').textContent = active.name || 'Slot 1';
   document.getElementById('hero-player-sub').textContent = (active.player_name || '') + ' · ' + modeLabel(active.mode);
   const eco = active.economy_mode || ST.economy_mode || 'sandbox';
-  document.getElementById('hero-eco-tag').textContent = eco === 'normal' ? t('eco_normal') : t('eco_sandbox');
+  document.getElementById('hero-eco-lbl').textContent = eco === 'normal' ? t('eco_normal') : t('eco_sandbox');
+  document.getElementById('hero-eco-tag').title = t('btn_switch_economy');
   const mr = ST.master_rank || 0;
   document.getElementById('hero-rank').textContent = 'Lv.' + (ST.rank || 1) + (mr > 0 ? (' +' + mr) : '');
   const mp = ST.main_part || 0, mc = ST.main_chapter || 0;
@@ -952,7 +966,7 @@ async function pollPacks(){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 });
 }
@@ -972,7 +986,7 @@ async function saveConfig(patch){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 }); }
 }
@@ -1008,7 +1022,7 @@ async function confirmPreset(mode){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 }); }
   } else {
@@ -1018,7 +1032,7 @@ async function confirmPreset(mode){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 }); }
   }
@@ -1029,7 +1043,7 @@ async function selectSlot(id){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 }); }
 }
@@ -1039,19 +1053,32 @@ async function duplicateSlot(id){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 }); }
 }
+async function toggleActiveEconomy(){
+  if (!ST) return;
+  const slots = ST.slots || [];
+  const active = slots.find(s => s.active) || slots[0];
+  if (!active || !active.id) return;
+  const cur = active.economy_mode || ST.economy_mode || 'sandbox';
+  await toggleSlotEconomy(active.id, cur === 'normal' ? 'sandbox' : 'normal');
+}
+async function setEditorEconomy(eco){
+  if (!INSP || INSP.economy_mode === eco) return;
+  await toggleSlotEconomy(ED_SLOT_ID || INSP.slot_id, eco);
+}
 async function toggleSlotEconomy(id, eco){
   const {status} = await apiPost('/console/api/slots/economy', {slot_id:id, economy_mode:eco});
-  if (status === 200){ snack(t('msg_economy_updated')); await loadAll().then(() => {
-  const p = new URLSearchParams(location.search);
-  const v = p.get('view');
-  if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
-  else if (v === 'settings') openSettings();
-}); }
+  if (status === 200){
+    snack(t('msg_economy_updated'));
+    if (INSP && INSP.slot_id === id){
+      INSP.economy_mode = eco;
+      renderEditor();
+    }
+    await loadAll();
+  }
 }
 async function renameSlot(id, cur){
   const nm = prompt(t('slot_name_hint'), cur);
@@ -1061,7 +1088,7 @@ async function renameSlot(id, cur){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 }); }
 }
@@ -1079,7 +1106,7 @@ async function doImportFile(ev){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 });
 }
@@ -1090,7 +1117,7 @@ async function deleteSlot(id){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 }); }
 }
@@ -1115,7 +1142,7 @@ function closeEditor(){ switchView('home'); loadAll().then(() => {
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 }); }
 
@@ -1149,7 +1176,8 @@ function reqText(u){
 
 function renderEditor(){
   if (!INSP) return;
-  document.getElementById('ed-slot-sub').textContent = (INSP.slot_name || '') + ' · Rank ' + INSP.player_rank + (INSP.master_rank > 0 ? ('+' + INSP.master_rank) : '');
+  const edEco = INSP.economy_mode === 'normal' ? 'normal' : 'sandbox';
+  document.getElementById('ed-slot-sub').textContent = (INSP.slot_name || '') + ' · Rank ' + INSP.player_rank + (INSP.master_rank > 0 ? ('+' + INSP.master_rank) : '') + ' · ' + (edEco === 'normal' ? t('eco_normal') : t('eco_sandbox'));
   document.getElementById('btn-undo').disabled = !INSP.can_undo;
   const tutDone = !!INSP.tutorial_done;
   document.getElementById('ed-tutorial-card').style.display = tutDone ? 'none' : 'block';
@@ -1221,6 +1249,9 @@ function renderEditor(){
   document.getElementById('ed-content-clears-list').innerHTML = clearsHtml;
 
   // 2. Resources tab
+  document.getElementById('ed-eco-normal').classList.toggle('active', edEco === 'normal');
+  document.getElementById('ed-eco-sandbox').classList.toggle('active', edEco === 'sandbox');
+  document.getElementById('ed-eco-desc').textContent = edEco === 'normal' ? t('eco_normal_desc') : t('eco_sandbox_desc');
   const cur = INSP.currencies || {};
   document.getElementById('ed-cur-stone').textContent = (cur.free_stone||0).toLocaleString();
   document.getElementById('ed-in-stone').value = cur.free_stone || 0;
@@ -1437,7 +1468,7 @@ loadAll().then(() => {
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor();
+  else if (v === 'editor') openEditor().then(() => { const sub = p.get('sub'); if (sub) showEditorSub(sub); });
   else if (v === 'settings') openSettings();
 });
 </script>

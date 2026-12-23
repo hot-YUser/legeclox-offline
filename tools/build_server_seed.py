@@ -2787,19 +2787,40 @@ def main():
     eq_uid = 300000
     am_uid = 400000
 
-    # Compute true Lv 50 cumulative max_exp per rarity from EquipmentLevelUp.csv & AmuletLevelUp.csv
-    eq_max_exp_by_rarity = {}
+    # Compute true Lv 1..50 cumulative exp tables per rarity from EquipmentLevelUp.csv & AmuletLevelUp.csv
+    eq_need_by_rar_lv = {}
     for r in eq_lv_up:
         rar = safe_int(r.get("Rarity"), 0)
         lv = safe_int(r.get("Lv"), 0)
         if rar > 0 and 1 <= lv <= 50:
-            eq_max_exp_by_rarity[rar] = eq_max_exp_by_rarity.get(rar, 0) + safe_int(r.get("NeedExp"), 0)
-    am_max_exp_by_rarity = {}
+            eq_need_by_rar_lv.setdefault(rar, {})[lv] = safe_int(r.get("NeedExp"), 0)
+    eq_lv_exp_by_rarity = {}
+    eq_max_exp_by_rarity = {}
+    for rar, lv_map in sorted(eq_need_by_rar_lv.items()):
+        cum = 0
+        arr = []
+        for lv in range(1, 51):
+            cum += lv_map.get(lv, 0)
+            arr.append(cum)
+        eq_lv_exp_by_rarity[str(rar)] = arr
+        eq_max_exp_by_rarity[rar] = cum
+
+    am_need_by_rar_lv = {}
     for r in am_lv_up:
         rar = safe_int(r.get("Rarity"), 0)
         lv = safe_int(r.get("Lv"), 0)
         if rar > 0 and 1 <= lv <= 50:
-            am_max_exp_by_rarity[rar] = am_max_exp_by_rarity.get(rar, 0) + safe_int(r.get("NeedExp"), 0)
+            am_need_by_rar_lv.setdefault(rar, {})[lv] = safe_int(r.get("NeedExp"), 0)
+    am_lv_exp_by_rarity = {}
+    am_max_exp_by_rarity = {}
+    for rar, lv_map in sorted(am_need_by_rar_lv.items()):
+        cum = 0
+        arr = []
+        for lv in range(1, 51):
+            cum += lv_map.get(lv, 0)
+            arr.append(cum)
+        am_lv_exp_by_rarity[str(rar)] = arr
+        am_max_exp_by_rarity[rar] = cum
 
     for it in items:
         iid = it.get("ItemId", "").strip()
@@ -3076,18 +3097,45 @@ def main():
         if nid:
             mb_nodes.append({"master_node_id": nid, "level": max(1, mb_max_lv_by_node.get(nid, 10))})
 
-    # MasterRank maxed
+    # MasterRank canonical 20-jewel catalog & full/fresh jewel_list (all 20 jewels + 181 cost_id entries)
+    mr_costs_by_jid = {}
+    for r in master_rank_costs:
+        jid = (r.get("MasterRankId") or "").strip()
+        cid = (r.get("CostId") or "").strip()
+        req = (r.get("RequiredCost") or "").strip()
+        if jid and cid:
+            mr_costs_by_jid.setdefault(jid, []).append({
+                "cost_id": cid,
+                "required_cost": req,
+            })
+    master_rank_jewels = []
     jewel_list = []
+    jewel_list_fresh = []
     for r in master_ranks:
         jid = r.get("MasterRankId", "").strip()
-        if jid:
-            jewel_list.append({
-                "jewel_id": jid,
-                "released": True,
-                "released_at": NOW_UNIX,
-                "completed_count": 1,
-                "release_cost_list": [],
-            })
+        if not jid:
+            continue
+        costs = mr_costs_by_jid.get(jid, [])
+        master_rank_jewels.append({
+            "jewel_id": jid,
+            "costs": costs,
+        })
+        jewel_list.append({
+            "jewel_id": jid,
+            "released": True,
+            "released_at": NOW_UNIX,
+            "completed_count": len(costs),
+            "release_cost_list": [{"cost_id": c["cost_id"], "completed": True} for c in costs],
+        })
+        jewel_list_fresh.append({
+            "jewel_id": jid,
+            "released": False,
+            "released_at": 0,
+            "completed_count": 0,
+            "release_cost_list": [{"cost_id": c["cost_id"], "completed": False} for c in costs],
+        })
+    assert len(master_rank_jewels) == 20, f"Expected 20 master_rank_jewels, got {len(master_rank_jewels)}"
+    assert sum(len(j["costs"]) for j in master_rank_jewels) == 181, "Expected 181 total MasterRankCost rows"
 
     # All 15 active Daily Reward quest_group_set_ids marked received (eliminates MyPage red badge "15")
     daily_reward_received_full = []
@@ -3242,7 +3290,7 @@ def main():
                 },
                 "master_rank_data": {
                     "master_rank": len(jewel_list) if maxed else 0,
-                    "jewel_list": jewel_list if maxed else [],
+                    "jewel_list": jewel_list if maxed else jewel_list_fresh,
                     "completed": maxed,
                 },
                 "TutorialProgress": {"Stage": 100, "TutorialEndTime": NOW_UNIX} if maxed else {"Stage": 0, "TutorialEndTime": 0},
@@ -4627,6 +4675,9 @@ def main():
         "board_game_2026_10_total_rewards": bg_2026_10_total_rewards,
         "equip_max_exp": {str(k): v for k, v in eq_max_exp_by_rarity.items()},
         "amulet_max_exp": {str(k): v for k, v in am_max_exp_by_rarity.items()},
+        "equip_lv_exp": eq_lv_exp_by_rarity,
+        "amulet_lv_exp": am_lv_exp_by_rarity,
+        "master_rank_jewels": master_rank_jewels,
         "tutorial_savepoints": tutorial_savepoints,
         "abyssal_maze": abyssal_maze_catalog,
         "slot": slot_catalog,

@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // --- Auto-Derived Trilingual Editor Catalog (generated/seed/editor_catalog.json) ---
@@ -386,6 +388,234 @@ func (gs *GameState) clampAllCharLevelsToCapLocked() {
 	}
 }
 
+const (
+	questTypeMain     = 1
+	questTypeSub      = 2
+	questTypeInvasion = 3
+	questTypeSP       = 4
+	questTypeChara    = 5
+	questTypeTower    = 6
+	questTypeEvent    = 8
+)
+
+type masterRankCostDef struct {
+	CostID       string
+	RequiredCost string
+}
+
+type masterRankJewelDef struct {
+	JewelID string
+	Costs   []masterRankCostDef
+}
+
+func (gs *GameState) masterRankCatalogLocked() []masterRankJewelDef {
+	if gs.Catalog != nil {
+		if raw, ok := gs.Catalog["master_rank_jewels"].([]any); ok && len(raw) > 0 {
+			out := make([]masterRankJewelDef, 0, len(raw))
+			for _, it := range raw {
+				jm, ok2 := it.(map[string]any)
+				if !ok2 {
+					continue
+				}
+				jid := strField(jm, "jewel_id")
+				if jid == "" {
+					continue
+				}
+				var costs []masterRankCostDef
+				if carrs, ok3 := jm["costs"].([]any); ok3 {
+					costs = make([]masterRankCostDef, 0, len(carrs))
+					for _, ci := range carrs {
+						if cm, ok4 := ci.(map[string]any); ok4 {
+							cid := strField(cm, "cost_id")
+							if cid != "" {
+								costs = append(costs, masterRankCostDef{
+									CostID:       cid,
+									RequiredCost: strField(cm, "required_cost"),
+								})
+							}
+						}
+					}
+				}
+				out = append(out, masterRankJewelDef{JewelID: jid, Costs: costs})
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	// Fallback when unit tests construct GameState without full game_catalog.json
+	out := make([]masterRankJewelDef, 20)
+	for i := 0; i < 20; i++ {
+		out[i] = masterRankJewelDef{
+			JewelID: fmt.Sprintf("Master_Rank_%02d", i+1),
+		}
+	}
+	return out
+}
+
+// buildCanonicalMasterRankDataLocked constructs a complete 20-jewel master_rank_data payload
+// satisfying CharacterPageTopBehaviour.Setup() -> MasterRankUseCase.CanReleaseMasterRankCost().
+func (gs *GameState) buildCanonicalMasterRankDataLocked(mr int, existing map[string]any) map[string]any {
+	defs := gs.masterRankCatalogLocked()
+	if mr < 0 {
+		mr = 0
+	}
+	if mr > len(defs) {
+		mr = len(defs)
+	}
+	prevReleasedAt := map[string]int64{}
+	prevCostDone := map[string]bool{}
+	if existing != nil {
+		if arr, ok := existing["jewel_list"].([]any); ok {
+			for _, it := range arr {
+				jm, ok2 := it.(map[string]any)
+				if !ok2 {
+					continue
+				}
+				jid := strField(jm, "jewel_id")
+				if ra := int64(toInt(jm["released_at"], 0)); jid != "" && ra > 0 {
+					prevReleasedAt[jid] = ra
+				}
+				if cl, ok3 := jm["release_cost_list"].([]any); ok3 {
+					for _, ci := range cl {
+						if cm, ok4 := ci.(map[string]any); ok4 {
+							cid := strField(cm, "cost_id")
+							done, _ := cm["completed"].(bool)
+							if cid != "" && done {
+								prevCostDone[cid] = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	now := time.Now().Unix()
+	jewels := make([]any, 0, len(defs))
+	for idx, def := range defs {
+		isReleased := idx < mr
+		relAt := int64(0)
+		if isReleased {
+			relAt = prevReleasedAt[def.JewelID]
+			if relAt <= 0 {
+				relAt = now
+			}
+		}
+		costList := make([]any, 0, len(def.Costs))
+		completedCnt := 0
+		for _, c := range def.Costs {
+			done := isReleased || prevCostDone[c.CostID]
+			if done {
+				completedCnt++
+			}
+			costList = append(costList, map[string]any{
+				"cost_id":   c.CostID,
+				"completed": done,
+			})
+		}
+		// Prevent an unreleased jewel from having all costs marked completed out of sync
+		if !isReleased && len(def.Costs) > 0 && completedCnt >= len(def.Costs) {
+			completedCnt = 0
+			for _, ci := range costList {
+				ci.(map[string]any)["completed"] = false
+			}
+		}
+		jewels = append(jewels, map[string]any{
+			"jewel_id":          def.JewelID,
+			"released":          isReleased,
+			"released_at":       relAt,
+			"completed_count":   completedCnt,
+			"release_cost_list": costList,
+		})
+	}
+	return map[string]any{
+		"master_rank": mr,
+		"jewel_list":  jewels,
+		"completed":   len(defs) > 0 && mr >= len(defs),
+	}
+}
+
+// healMasterRankDataLocked unconditionally repairs missing, truncated, or malformed master_rank_data
+// (e.g. legacy saves missing unreleased Master_Rank_03..20 or carrying empty/string release_cost_list).
+func (gs *GameState) healMasterRankDataLocked(res map[string]any) {
+	if res == nil {
+		return
+	}
+	ud, _ := res["UserData"].(map[string]any)
+	oldMrd, _ := res["master_rank_data"].(map[string]any)
+	mr := 0
+	if oldMrd != nil {
+		mr = toInt(oldMrd["master_rank"], 0)
+	}
+	if ud != nil {
+		if umr := toInt(ud["master_rank"], 0); umr > mr && oldMrd == nil {
+			mr = umr
+		}
+		if toInt(ud["level"], 1) < 100 {
+			mr = 0
+		}
+	}
+	canonical := gs.buildCanonicalMasterRankDataLocked(mr, oldMrd)
+	res["master_rank_data"] = canonical
+	if ud != nil {
+		ud["master_rank"] = toInt(canonical["master_rank"], 0)
+	}
+}
+
+func towerQuestFloor(qid string) int {
+	idx := strings.LastIndex(qid, "_")
+	if idx < 0 || idx+1 >= len(qid) {
+		return 0
+	}
+	n, err := strconv.Atoi(qid[idx+1:])
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func (gs *GameState) equipExpAtLevelLocked(isAmulet bool, maxExp50 int, lv int) int {
+	if lv <= 1 {
+		return 0
+	}
+	if lv > 50 {
+		lv = 50
+	}
+	maxKey := "equip_max_exp"
+	curveKey := "equip_lv_exp"
+	if isAmulet {
+		maxKey = "amulet_max_exp"
+		curveKey = "amulet_lv_exp"
+	}
+	rarityKey := ""
+	if gs.Catalog != nil {
+		if mm, ok := gs.Catalog[maxKey].(map[string]any); ok {
+			for rk, rv := range mm {
+				if toInt(rv, 0) == maxExp50 {
+					rarityKey = rk
+					break
+				}
+			}
+		}
+		if rarityKey == "" {
+			if isAmulet {
+				rarityKey = "3"
+			} else {
+				rarityKey = "3"
+			}
+		}
+		if cm, ok := gs.Catalog[curveKey].(map[string]any); ok {
+			if arr, ok2 := cm[rarityKey].([]any); ok2 && lv-1 < len(arr) {
+				return toInt(arr[lv-1], 0)
+			}
+		}
+	}
+	if maxExp50 <= 0 {
+		maxExp50 = 46230
+	}
+	return maxExp50 * lv / 50
+}
+
 func (gs *GameState) setPlayerRankLocked(rank int) {
 	if rank < 1 {
 		rank = 1
@@ -403,11 +633,7 @@ func (gs *GameState) setPlayerRankLocked(rank int) {
 	ud["maxStamina"] = maxStaminaForRank(rank)
 	if rank < 100 {
 		ud["master_rank"] = 0
-		res["master_rank_data"] = map[string]any{
-			"master_rank": 0,
-			"jewel_list":  []any{},
-			"completed":   false,
-		}
+		res["master_rank_data"] = gs.buildCanonicalMasterRankDataLocked(0, nil)
 	}
 	gs.syncReleaseReadListsLocked()
 	gs.clampAllCharLevelsToCapLocked()
@@ -428,31 +654,9 @@ func (gs *GameState) setMasterRankLocked(mr int) error {
 	if toInt(ud["level"], 1) < 100 {
 		mr = 0
 	}
-	ud["master_rank"] = mr
-	jewels := []any{}
-	if mr > 0 {
-		tpl, err := gs.loadFullMaxTemplateLocked()
-		if err != nil {
-			return err
-		}
-		if tmrd, ok := tpl["master_rank_data"].(map[string]any); ok {
-			if tj, ok2 := tmrd["jewel_list"].([]any); ok2 {
-				n := mr
-				if n > len(tj) {
-					n = len(tj)
-				}
-				jewels = make([]any, n)
-				for i := 0; i < n; i++ {
-					jewels[i] = deepCloneAny(tj[i])
-				}
-			}
-		}
-	}
-	res["master_rank_data"] = map[string]any{
-		"master_rank": mr,
-		"jewel_list":  jewels,
-		"completed":   mr >= 20,
-	}
+	canonical := gs.buildCanonicalMasterRankDataLocked(mr, nil)
+	ud["master_rank"] = toInt(canonical["master_rank"], 0)
+	res["master_rank_data"] = canonical
 	gs.clampAllCharLevelsToCapLocked()
 	return nil
 }
@@ -848,9 +1052,12 @@ func (gs *GameState) applyCharStatsFieldsLocked(ch map[string]any, isSupp bool, 
 	}
 }
 
-// applyPart1ClearPresetLocked transforms a fresh_start save into the practical Part 1 Clear preset:
-// Tutorial done, Main Part 1 (1-152) cleared (worldMapNodeId="113"), Rank 100, Master Rank 0,
-// all 439 playable characters owned at Lv.100 (initial stars, Lv.0 class/board), Part 1 features unlocked.
+// applyPart1ClearPresetLocked transforms a fresh_start save into the authentic Part 1 Clear mid-game preset:
+// Tutorial done, Main Part 1 (1-152) cleared (worldMapNodeId="113"), Rank 100, Master Rank 0 (20 canonical jewels),
+// Part 1 era (ver < 2.0.0) 217 characters (127 Main + 90 Support) at Lv.100 / ★4 / Fav 10 / Board 1-2 / Class Lv.2,
+// Sub Ch 1-6 (108/216), SP first 90 non-True (90/180), Invasion first 50 (50/99), Tower 50F (TOWER_* 1..50),
+// Memory Book all 144 nodes Lv.5, Part 1 equipments (344) + all 24 amulets at Lv.25 / break_limit 3 / MaxLevel 30,
+// Character Stories _1&_2 of owned chars (~432), Events 0, Oracle Liberator 0.
 func (gs *GameState) applyPart1ClearPresetLocked() error {
 	gs.applyTutorialSkipLocked()
 	gs.setMainStoryProgressLocked(1, 152)
@@ -859,37 +1066,260 @@ func (gs *GameState) applyPart1ClearPresetLocked() error {
 		return err
 	}
 
-	// Acquire all 439 official playable characters at Lv.100, initial star, Fav 1, Class 0
-	lv100 := 100
-	if gs.EditorCat != nil {
+	res := gs.resultMapLocked()
+	tpl, err := gs.loadFullMaxTemplateLocked()
+	if err != nil {
+		return err
+	}
+
+	// 1. Acquire Part 1 era characters (ver < 2.0.0 -> 217 chars: 127 Main + 90 Support)
+	//    at Lv.100, ★4 (clamped >= initial star), Fav Lv.10, Master Class Lv.2, Training Boards 1-2, Engage [].
+	lv100, bl4, fav10, cls2 := 100, 4, 10, 2
+	ownedSet := map[string]bool{}
+	acquireAndUpgrade := func(cid string) {
+		ch, isSupp, _ := gs.acquireCharIfMissingLocked(cid)
+		if ch != nil {
+			gs.applyCharStatsFieldsLocked(ch, isSupp, &lv100, &bl4, &fav10, &cls2)
+			ch["is_new"] = false
+			ownedSet[cid] = true
+		}
+	}
+	if gs.EditorCat != nil && len(gs.EditorCat.Chars) > 0 {
 		for _, ec := range gs.EditorCat.Chars {
-			ch, isSupp, _ := gs.acquireCharIfMissingLocked(ec.ID)
-			if ch != nil {
-				gs.applyCharStatsFieldsLocked(ch, isSupp, &lv100, nil, nil, nil)
-				ch["is_new"] = false
+			if parseSemverTuple(ec.Ver)[0] < 2 {
+				acquireAndUpgrade(ec.ID)
+			}
+		}
+	} else if gs.Era != nil && len(gs.Era.CharacterVersions) > 0 {
+		for cid, ver := range gs.Era.CharacterVersions {
+			if parseSemverTuple(ver)[0] < 2 {
+				acquireAndUpgrade(cid)
 			}
 		}
 	} else if gs.Catalog != nil {
 		for _, key := range []string{"main_chars", "support_chars"} {
 			if m, ok := gs.Catalog[key].(map[string]any); ok {
 				for cid := range m {
-					ch, isSupp, _ := gs.acquireCharIfMissingLocked(cid)
-					if ch != nil {
-						gs.applyCharStatsFieldsLocked(ch, isSupp, &lv100, nil, nil, nil)
-						ch["is_new"] = false
+					acquireAndUpgrade(cid)
+				}
+			}
+		}
+	}
+	// Ensure any starter characters already present are also upgraded and included in ownedSet
+	if cl, ok := res["CharacterList"].(map[string]any); ok && cl != nil {
+		for _, spec := range []struct {
+			key    string
+			isSupp bool
+		}{{"mainCharacterList", false}, {"supportCharacterList", true}} {
+			if arr, ok2 := cl[spec.key].([]any); ok2 {
+				for _, it := range arr {
+					if ch, ok3 := it.(map[string]any); ok3 {
+						cid := strField(ch, "master_character_id")
+						if cid != "" && !ownedSet[cid] {
+							gs.applyCharStatsFieldsLocked(ch, spec.isSupp, &lv100, &bl4, &fav10, &cls2)
+							ch["is_new"] = false
+							ownedSet[cid] = true
+						}
 					}
 				}
 			}
 		}
 	}
+	if len(ownedSet) > 0 {
+		if err := gs.setCharTrainingBoardsForSetLocked(ownedSet, 2); err != nil {
+			return err
+		}
+	}
+	res["engaged_character_id_list"] = []any{}
 
-	// Starter Part 1 treasury for smooth Part 2 progression
+	// 2. Permanent Quest Clears (~50% mid-game): Sub Ch 1-6 (108), SP first 90 non-True, Invasion first 50, Tower 50F, Events 0
+	curQuests, _ := res["UserQuestList"].([]any)
+	keptQuests := make([]any, 0, len(curQuests)+460)
+	for _, it := range curQuests {
+		if m, ok := it.(map[string]any); ok {
+			qt := toInt(m["MasterQuestType"], 0)
+			if qt == questTypeSub || qt == questTypeInvasion || qt == questTypeSP || qt == questTypeTower || qt == questTypeEvent {
+				continue
+			}
+		}
+		keptQuests = append(keptQuests, it)
+	}
+	if tq, ok := tpl["UserQuestList"].([]any); ok {
+		spAdded, invAdded := 0, 0
+		for _, it := range tq {
+			m, ok2 := it.(map[string]any)
+			if !ok2 {
+				continue
+			}
+			qt := toInt(m["MasterQuestType"], 0)
+			qid := strField(m, "MasterQuestId")
+			switch qt {
+			case questTypeSub:
+				if strings.HasPrefix(qid, "Sub_01_") || strings.HasPrefix(qid, "Sub_02_") ||
+					strings.HasPrefix(qid, "Sub_03_") || strings.HasPrefix(qid, "Sub_04_") ||
+					strings.HasPrefix(qid, "Sub_05_") || strings.HasPrefix(qid, "Sub_06_") {
+					keptQuests = append(keptQuests, deepCloneAny(m))
+				}
+			case questTypeInvasion:
+				if invAdded < 50 {
+					keptQuests = append(keptQuests, deepCloneAny(m))
+					invAdded++
+				}
+			case questTypeSP:
+				if spAdded < 90 && !strings.HasPrefix(qid, "Sp_True") {
+					keptQuests = append(keptQuests, deepCloneAny(m))
+					spAdded++
+				}
+			case questTypeTower:
+				if fl := towerQuestFloor(qid); fl > 0 && fl <= 50 {
+					keptQuests = append(keptQuests, deepCloneAny(m))
+				}
+			}
+		}
+	}
+	res["UserQuestList"] = keptQuests
+	res["event_info_list"] = []any{}
+	res["TowerQuestRecord"] = map[string]any{
+		"HighestFloor":        50,
+		"CurrentQuestGroupId": "TOWER_D",
+		"CurrentClearedFloor": 0,
+		"CurrentUpdatedAt":    0,
+	}
+
+	// 3. Memory Book: all 144 nodes at Lv.5 (50%), pages empty
+	if tmb, ok := tpl["memory_book"].(map[string]any); ok {
+		nodesOut := []any{}
+		if tn, ok2 := tmb["memory_book_node_list"].([]any); ok2 {
+			nodesOut = make([]any, 0, len(tn))
+			for _, it := range tn {
+				if m, ok3 := it.(map[string]any); ok3 {
+					c := deepCloneAny(m).(map[string]any)
+					if toInt(c["level"], 10) > 5 {
+						c["level"] = 5
+					}
+					nodesOut = append(nodesOut, c)
+				}
+			}
+		}
+		res["memory_book"] = map[string]any{
+			"memory_book_page_list": []any{},
+			"memory_book_node_list": nodesOut,
+		}
+	}
+
+	// 4. Equipments (Part 1 era ver < 2.0.0 -> 344) & Amulets (all 24, v1.13-v1.18.5) at Lv.25 / break_limit 3 / MaxLevel 30
+	il, _ := res["ItemList"].(map[string]any)
+	if il == nil {
+		il = map[string]any{"EquipmentList": []any{}, "amulet_list": []any{}, "AllItemList": []any{}}
+		res["ItemList"] = il
+	}
+	if til, ok := tpl["ItemList"].(map[string]any); ok && til != nil {
+		if teq, ok2 := til["EquipmentList"].([]any); ok2 {
+			eqOut := make([]any, 0, 350)
+			for idx, it := range teq {
+				m, ok3 := it.(map[string]any)
+				if !ok3 {
+					continue
+				}
+				eid := strField(m, "MasterEquipmentId")
+				include := false
+				if gs.Era != nil && len(gs.Era.EquipmentVersions) > 0 {
+					if ver, ok4 := gs.Era.EquipmentVersions[eid]; ok4 && parseSemverTuple(ver)[0] < 2 {
+						include = true
+					}
+				} else {
+					include = idx < len(teq)/2
+				}
+				if !include {
+					continue
+				}
+				c := deepCloneAny(m).(map[string]any)
+				maxExp50 := toInt(c["MaxExp"], 46230)
+				c["CurrentLevel"] = 25
+				c["MaxLevel"] = 30
+				c["break_limit"] = 3
+				c["CurrentExp"] = gs.equipExpAtLevelLocked(false, maxExp50, 25)
+				c["MaxExp"] = gs.equipExpAtLevelLocked(false, maxExp50, 30)
+				c["OwnerCharacterCategory"] = 0
+				c["OwnerCharacterId"] = nil
+				eqOut = append(eqOut, c)
+			}
+			il["EquipmentList"] = eqOut
+		}
+		if tam, ok2 := til["amulet_list"].([]any); ok2 {
+			amOut := make([]any, 0, len(tam))
+			for _, it := range tam {
+				m, ok3 := it.(map[string]any)
+				if !ok3 {
+					continue
+				}
+				c := deepCloneAny(m).(map[string]any)
+				maxExp50 := toInt(c["max_exp"], 46230)
+				c["current_level"] = 25
+				c["max_level"] = 30
+				c["break_limit"] = 3
+				c["current_exp"] = gs.equipExpAtLevelLocked(true, maxExp50, 25)
+				c["max_exp"] = gs.equipExpAtLevelLocked(true, maxExp50, 30)
+				c["owner_character_category"] = 0
+				c["owner_character_id"] = nil
+				amOut = append(amOut, c)
+			}
+			il["amulet_list"] = amOut
+		}
+	}
+
+	// 5. Character Stories: _1 and _2 of owned Part 1 characters (~432/1294, leaving _3 unread)
+	if tcs, ok := tpl["UserCharacterStoryList"].([]any); ok {
+		stOut := make([]any, 0, len(ownedSet)*2)
+		for _, it := range tcs {
+			m, ok2 := it.(map[string]any)
+			if !ok2 {
+				continue
+			}
+			cid := strField(m, "MasterCharacterId")
+			sid := strField(m, "StoryId")
+			if ownedSet[cid] && (strings.HasSuffix(sid, "_1") || strings.HasSuffix(sid, "_2")) {
+				stOut = append(stOut, deepCloneAny(m))
+			}
+		}
+		res["UserCharacterStoryList"] = stOut
+	}
+
+	// 6. Oracle Liberator / Legend Mastery strictly 0 (unlocks at Part 2-120)
+	res["legend_mastery_list"] = map[string]any{
+		"legend_enhance_info_list": []any{},
+		"master_enhance_info":      nil,
+		"tenmei_enhance_info_list": []any{},
+	}
+
+	// 7. Mid-game treasury & moderate supplies
 	gs.setItemAmountLocked("Item_Stone_Free", 30000)
 	gs.setItemAmountLocked("Item_Currency_Gold", 5000000)
-	gs.resultMapLocked()["freeStoneBalance"] = 30000
+	res["freeStoneBalance"] = 30000
+	if gs.EditorCat != nil {
+		for _, it := range gs.EditorCat.Items {
+			add := 0
+			switch it.Group {
+			case "enhance":
+				add = 300
+			case "board_book":
+				add = 300
+			case "enchant":
+				add = 60
+			case "favor_engage":
+				add = 100
+			}
+			if add > 0 {
+				if it.Max > 0 && add > it.Max {
+					add = it.Max
+				}
+				gs.setItemAmountLocked(it.ID, gs.itemAmountLocked(it.ID)+add)
+			}
+		}
+	}
 
 	gs.recalcAllOwnedCharsLocked()
-	gs.UserData = gs.normalizeImportedSaveLocked(gs.UserData)
+	gs.UserData = gs.normalizeImportedSaveForModeLocked(gs.UserData, "part1_clear")
 	gs.enforceInfiniteCapsLocked()
 	return nil
 }
@@ -943,7 +1373,7 @@ func (gs *GameState) withSlotStateLocked(slotID string, saveUndo bool, fn func(s
 	}
 
 	// Post-mutation invariant normalization & recalculation
-	gs.UserData = gs.normalizeImportedSaveLocked(gs.UserData)
+	gs.UserData = gs.normalizeImportedSaveForModeLocked(gs.UserData, sm.Mode)
 	gs.enforceInfiniteCapsLocked()
 	gs.recalcAllOwnedCharsLocked()
 
@@ -1019,17 +1449,17 @@ func (gs *GameState) buildInspectorLocked(slotID, consoleLang string) (map[strin
 		towerFloor = toInt(tqr["HighestFloor"], 0)
 	}
 
-	// Count quest types
+	// Count quest types (official MasterQuestType: 2=Sub, 3=Invasion, 4=SP, 6=Tower, 8=Event)
 	subCnt, spCnt, evCnt := 0, 0, 0
 	if uqs, ok := res["UserQuestList"].([]any); ok {
 		for _, it := range uqs {
 			if m, ok2 := it.(map[string]any); ok2 && toInt(m["TotalClearCount"], 0) > 0 {
 				switch toInt(m["MasterQuestType"], 0) {
-				case 2:
+				case questTypeSub:
 					subCnt++
-				case 3:
+				case questTypeSP:
 					spCnt++
-				case 8:
+				case questTypeEvent:
 					evCnt++
 				}
 			}
@@ -1351,20 +1781,20 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 		}
 
 		if subMode == "none" {
-			replaceQuestType(2, false)
+			replaceQuestType(questTypeSub, false)
 		} else if subMode == "all" {
-			replaceQuestType(2, true)
+			replaceQuestType(questTypeSub, true)
 		}
 		if spMode == "none" {
-			replaceQuestType(3, false)
+			replaceQuestType(questTypeSP, false)
 		} else if spMode == "all" {
-			replaceQuestType(3, true)
+			replaceQuestType(questTypeSP, true)
 		}
 		if evMode == "none" {
-			replaceQuestType(8, false)
+			replaceQuestType(questTypeEvent, false)
 			res["event_info_list"] = []any{}
 		} else if evMode == "all" {
-			replaceQuestType(8, true)
+			replaceQuestType(questTypeEvent, true)
 			if te, ok := tpl["event_info_list"].([]any); ok {
 				res["event_info_list"] = deepCloneAny(te)
 			}
@@ -1383,24 +1813,22 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 				"CurrentClearedFloor": 0,
 				"CurrentUpdatedAt":    0,
 			}
-			// Sync MasterQuestType == 4 up to fl
+			// Sync MasterQuestType == 6 (Tower: TOWER_A..D_001..080) up to fl
 			cur, _ := res["UserQuestList"].([]any)
 			kept := make([]any, 0, len(cur))
 			for _, it := range cur {
-				if m, ok := it.(map[string]any); ok && toInt(m["MasterQuestType"], 0) == 4 {
+				if m, ok := it.(map[string]any); ok && toInt(m["MasterQuestType"], 0) == questTypeTower {
 					continue
 				}
 				kept = append(kept, it)
 			}
 			if fl > 0 {
 				if tq, ok := tpl["UserQuestList"].([]any); ok {
-					added := 0
 					for _, it := range tq {
-						if m, ok2 := it.(map[string]any); ok2 && toInt(m["MasterQuestType"], 0) == 4 {
-							kept = append(kept, deepCloneAny(m))
-							added++
-							if added >= fl {
-								break
+						if m, ok2 := it.(map[string]any); ok2 && toInt(m["MasterQuestType"], 0) == questTypeTower {
+							qfl := towerQuestFloor(strField(m, "MasterQuestId"))
+							if qfl > 0 && qfl <= fl {
+								kept = append(kept, deepCloneAny(m))
 							}
 						}
 					}
@@ -1745,13 +2173,13 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 		til, _ := tpl["ItemList"].(map[string]any)
 		if (eqMode == "all_lv1" || eqMode == "all_max") && til != nil {
 			if teq, ok := til["EquipmentList"].([]any); ok {
-				// Preserve currently equipped owner links by master_equipment_id
+				// EquipmentList uses PascalCase keys (Id, MasterEquipmentId, CurrentLevel, MaxLevel, CurrentExp, OwnerCharacterCategory, OwnerCharacterId)
 				ownedLinks := map[string]map[string]any{}
 				if curEq, ok2 := il["EquipmentList"].([]any); ok2 {
 					for _, it := range curEq {
 						if m, ok3 := it.(map[string]any); ok3 {
-							if strField(m, "owner_character_id") != "" {
-								ownedLinks[strField(m, "master_equipment_id")] = m
+							if strField(m, "OwnerCharacterId") != "" {
+								ownedLinks[strField(m, "MasterEquipmentId")] = m
 							}
 						}
 					}
@@ -1764,15 +2192,17 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 					}
 					c := deepCloneAny(m).(map[string]any)
 					if eqMode == "all_lv1" {
-						c["current_level"] = 1
-						c["max_level"] = 10
-						c["current_exp"] = 0
-						c["break_limit"] = 0
+						maxExp50 := toInt(c["MaxExp"], 46230)
+						c["CurrentLevel"] = 1
+						c["MaxLevel"] = 10
+						c["CurrentExp"] = 0
+						c["MaxExp"] = gs.equipExpAtLevelLocked(false, maxExp50, 10)
+						c["break_limit"] = 1
 					}
-					if prev := ownedLinks[strField(c, "master_equipment_id")]; prev != nil {
-						c["owner_character_category"] = prev["owner_character_category"]
-						c["owner_character_id"] = prev["owner_character_id"]
-						c["id"] = prev["id"]
+					if prev := ownedLinks[strField(c, "MasterEquipmentId")]; prev != nil {
+						c["OwnerCharacterCategory"] = prev["OwnerCharacterCategory"]
+						c["OwnerCharacterId"] = prev["OwnerCharacterId"]
+						c["Id"] = prev["Id"]
 					}
 					out = append(out, c)
 				}
@@ -1781,6 +2211,17 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 		}
 		if (amMode == "all_lv1" || amMode == "all_max") && til != nil {
 			if tam, ok := til["amulet_list"].([]any); ok {
+				// Preserve currently equipped amulet links by master_amulet_id (snake_case)
+				ownedAmLinks := map[string]map[string]any{}
+				if curAm, ok2 := il["amulet_list"].([]any); ok2 {
+					for _, it := range curAm {
+						if m, ok3 := it.(map[string]any); ok3 {
+							if strField(m, "owner_character_id") != "" {
+								ownedAmLinks[strField(m, "master_amulet_id")] = m
+							}
+						}
+					}
+				}
 				out := make([]any, 0, len(tam))
 				for _, it := range tam {
 					m, ok2 := it.(map[string]any)
@@ -1789,10 +2230,17 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 					}
 					c := deepCloneAny(m).(map[string]any)
 					if amMode == "all_lv1" {
+						maxExp50 := toInt(c["max_exp"], 46230)
 						c["current_level"] = 1
 						c["max_level"] = 10
 						c["current_exp"] = 0
-						c["break_limit"] = 0
+						c["max_exp"] = gs.equipExpAtLevelLocked(true, maxExp50, 10)
+						c["break_limit"] = 1
+					}
+					if prev := ownedAmLinks[strField(c, "master_amulet_id")]; prev != nil {
+						c["owner_character_category"] = prev["owner_character_category"]
+						c["owner_character_id"] = prev["owner_character_id"]
+						c["id"] = prev["id"]
 					}
 					out = append(out, c)
 				}
@@ -2007,7 +2455,7 @@ func (gs *GameState) handleSaveEditorAPI(w http.ResponseWriter, r *http.Request)
 			writeJSON(w, 500, map[string]any{"ok": false, "error": "corrupted undo snapshot"})
 			return
 		}
-		norm := gs.normalizeImportedSaveLocked(restored)
+		norm := gs.normalizeImportedSaveForModeLocked(restored, sm.Mode)
 		b, _ := json.Marshal(norm)
 		_ = writeAtomic(filepath.Join(gs.slotDir(slotID), "save_state.json"), b)
 		_ = os.Remove(undoPath)

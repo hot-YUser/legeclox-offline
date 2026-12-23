@@ -2,6 +2,7 @@ package offlinecore
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -885,38 +886,130 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 		// Exact ReleaseJewelApi contract:
 		// Req:  {"master_cost_id_list": string[]}
 		// Resp: {"result": {user_data, target_cost_id_list, before_master_rank, after_master_rank, master_rank_data, player_all_items, mission_progress_list, limited_mission_progress_list, userCharacterList}}
+		gs.healMasterRankDataLocked(res)
 		mrd, _ := res["master_rank_data"].(map[string]any)
-		if mrd == nil {
-			mrd = map[string]any{"master_rank": 0, "jewel_list": []any{}, "completed": false}
-			res["master_rank_data"] = mrd
-		}
 		beforeMR := toInt(mrd["master_rank"], 0)
 		costIDs := strSliceFromAny(body["master_cost_id_list"])
-		if len(costIDs) == 0 {
-			if jid := strField(body, "jewel_id", "master_rank_id", "jewelId"); jid != "" {
-				costIDs = []string{jid}
-			}
-		}
 		if costIDs == nil {
 			costIDs = []string{}
 		}
-		if len(costIDs) > 0 {
-			arr, _ := mrd["jewel_list"].([]any)
-			arr = append(arr, map[string]any{
-				"jewel_id":          costIDs[0],
-				"released":          true,
-				"released_at":       time.Now().Unix(),
-				"completed_count":   1,
-				"release_cost_list": costIDs,
-			})
-			mrd["jewel_list"] = arr
-			if len(arr) > beforeMR {
-				mrd["master_rank"] = len(arr)
+
+		// Map cost_id -> (jewel index, cost entry map, RequiredCost)
+		defs := gs.masterRankCatalogLocked()
+		reqCostByID := map[string]string{}
+		for _, d := range defs {
+			for _, c := range d.Costs {
+				reqCostByID[c.CostID] = c.RequiredCost
 			}
 		}
-		afterMR := toInt(mrd["master_rank"], beforeMR)
+		jewels, _ := mrd["jewel_list"].([]any)
+		type costRef struct {
+			jewelIdx int
+			entry    map[string]any
+		}
+		costRefs := map[string]costRef{}
+		for jIdx, rawJ := range jewels {
+			jm, ok := rawJ.(map[string]any)
+			if !ok {
+				continue
+			}
+			if cl, ok2 := jm["release_cost_list"].([]any); ok2 {
+				for _, rawC := range cl {
+					if cm, ok3 := rawC.(map[string]any); ok3 {
+						if cid := strField(cm, "cost_id"); cid != "" {
+							costRefs[cid] = costRef{jewelIdx: jIdx, entry: cm}
+						}
+					}
+				}
+			}
+		}
+
+		// Deduplicate requested uncompleted costs and verify item balance in normal economy mode
+		neededItems := map[string]int{}
+		toApply := make([]string, 0, len(costIDs))
+		seenReq := map[string]bool{}
+		for _, cid := range costIDs {
+			if seenReq[cid] {
+				continue
+			}
+			seenReq[cid] = true
+			ref, ok := costRefs[cid]
+			if !ok {
+				continue
+			}
+			if done, _ := ref.entry["completed"].(bool); done {
+				continue
+			}
+			toApply = append(toApply, cid)
+			if rc := strings.TrimSpace(reqCostByID[cid]); strings.HasPrefix(rc, "Item:") {
+				rest := strings.TrimPrefix(rc, "Item:")
+				if xIdx := strings.LastIndex(rest, "x"); xIdx > 0 {
+					iid := rest[:xIdx]
+					if amt, err := strconv.Atoi(rest[xIdx+1:]); err == nil && iid != "" && amt > 0 {
+						neededItems[iid] += amt
+					}
+				}
+			}
+		}
+		if gs.isFreshModeLocked() && len(neededItems) > 0 {
+			for iid, amt := range neededItems {
+				if iid != "Item_Stone_Paid" && gs.itemAmountLocked(iid) < amt {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 400, "insufficient item for master rank: "+iid)
+					gs.addLog(r.Method, "/v1/"+p, 400)
+					return
+				}
+			}
+			for iid, amt := range neededItems {
+				_ = gs.consumeItemLocked(iid, amt)
+			}
+		}
+
+		touchedJewels := map[int]bool{}
+		for _, cid := range toApply {
+			ref := costRefs[cid]
+			ref.entry["completed"] = true
+			touchedJewels[ref.jewelIdx] = true
+		}
+		now := time.Now().Unix()
+		for jIdx := range touchedJewels {
+			jm, ok := jewels[jIdx].(map[string]any)
+			if !ok {
+				continue
+			}
+			cl, _ := jm["release_cost_list"].([]any)
+			doneCnt := 0
+			for _, rawC := range cl {
+				if cm, ok2 := rawC.(map[string]any); ok2 {
+					if d, _ := cm["completed"].(bool); d {
+						doneCnt++
+					}
+				}
+			}
+			jm["completed_count"] = doneCnt
+			if len(cl) > 0 && doneCnt >= len(cl) {
+				if rel, _ := jm["released"].(bool); !rel {
+					jm["released"] = true
+					jm["released_at"] = now
+				}
+			}
+		}
+
+		afterMR := 0
+		for _, rawJ := range jewels {
+			if jm, ok := rawJ.(map[string]any); ok {
+				if rel, _ := jm["released"].(bool); rel {
+					afterMR++
+				}
+			}
+		}
+		mrd["master_rank"] = afterMR
+		mrd["completed"] = len(jewels) > 0 && afterMR >= len(jewels)
 		if ud, ok := res["UserData"].(map[string]any); ok {
 			ud["master_rank"] = afterMR
+		}
+		if afterMR != beforeMR {
+			gs.recalcAllOwnedCharsLocked()
 		}
 		_ = gs.saveUserDataLocked()
 		ud := res["UserData"]

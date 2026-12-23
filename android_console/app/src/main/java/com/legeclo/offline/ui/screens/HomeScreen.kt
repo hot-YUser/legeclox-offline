@@ -19,7 +19,9 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -73,6 +75,7 @@ fun HomeScreen(
     onOpenSaveEditor: () -> Unit,
     onSelectGameLang: (String) -> Unit,
     onSelectSlot: (String) -> Unit,
+    onToggleEconomy: (slotId: String, nextEconomy: String) -> Unit,
     onNewSlotClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -105,6 +108,7 @@ fun HomeScreen(
                 activeSlot = activeSlot,
                 onLaunchGame = onLaunchGame,
                 onOpenSaveEditor = onOpenSaveEditor,
+                onToggleEconomy = onToggleEconomy,
             )
         }
         item(key = "lang") {
@@ -228,6 +232,7 @@ private fun ActiveSaveHeroCard(
     activeSlot: SlotSummary?,
     onLaunchGame: () -> Unit,
     onOpenSaveEditor: () -> Unit,
+    onToggleEconomy: (slotId: String, nextEconomy: String) -> Unit,
 ) {
     val st = uiState.status
     val ecoLabel = if (st.economyMode == "normal") {
@@ -235,6 +240,8 @@ private fun ActiveSaveHeroCard(
     } else {
         uiState.t("eco_sandbox", "無限資源")
     }
+    val targetSlotId = activeSlot?.id?.ifEmpty { null } ?: st.activeSlotId
+    val nextEconomy = if (st.economyMode == "normal") "sandbox" else "normal"
     val rankText = if (st.masterRank > 0) "Lv.${st.rank} +${st.masterRank}" else "Lv.${st.rank}"
     val mainText = if (st.mainPart > 0) "P${st.mainPart}-${st.mainChapter}" else "0"
     val charsText = "${st.mainChars + st.suppChars}/439"
@@ -245,6 +252,12 @@ private fun ActiveSaveHeroCard(
                 slotName = activeSlot?.name ?: "Slot 1",
                 playerName = activeSlot?.playerName.orEmpty(),
                 ecoLabel = ecoLabel,
+                enabled = st.coreReady && targetSlotId.isNotEmpty(),
+                onToggleEconomy = {
+                    if (targetSlotId.isNotEmpty()) {
+                        onToggleEconomy(targetSlotId, nextEconomy)
+                    }
+                },
             )
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 HeroMetricTile(uiState.t("label_rank", "Rank"), rankText, Modifier.weight(1f))
@@ -263,7 +276,13 @@ private fun ActiveSaveHeroCard(
 }
 
 @Composable
-private fun HeroHeaderRow(slotName: String, playerName: String, ecoLabel: String) {
+private fun HeroHeaderRow(
+    slotName: String,
+    playerName: String,
+    ecoLabel: String,
+    enabled: Boolean,
+    onToggleEconomy: () -> Unit,
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -282,17 +301,12 @@ private fun HeroHeaderRow(slotName: String, playerName: String, ecoLabel: String
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Surface(
-            color = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            shape = MaterialTheme.shapes.large,
-        ) {
-            Text(
-                text = ecoLabel,
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            )
-        }
+        AssistChip(
+            onClick = onToggleEconomy,
+            enabled = enabled,
+            leadingIcon = { Icon(Icons.Rounded.SwapHoriz, contentDescription = null) },
+            label = { Text(ecoLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        )
     }
 }
 
@@ -435,6 +449,7 @@ private fun HomeScreenPreview() {
                 onOpenSaveEditor = {},
                 onSelectGameLang = {},
                 onSelectSlot = {},
+                onToggleEconomy = { _, _ -> },
                 onNewSlotClick = {},
             )
         }

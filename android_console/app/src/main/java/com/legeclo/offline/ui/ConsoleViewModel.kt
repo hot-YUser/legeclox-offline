@@ -90,7 +90,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 ),
                 successKey = "msg_undo_done",
             )
-            else -> launchAction("msg_saved") { repo.performSlotAction(action) }
+            else -> launchAction("msg_saved", action) { repo.performSlotAction(action) }
         }
     }
 
@@ -219,7 +219,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun launchAction(defaultSuccessKey: String, block: () -> String?) {
+    private fun launchAction(
+        defaultSuccessKey: String,
+        action: ConsoleAction? = null,
+        block: () -> String?,
+    ) {
         viewModelScope.launch {
             _state.update { it.copy(busy = true) }
             var resolvedKey: String? = defaultSuccessKey
@@ -236,7 +240,10 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             refreshInternal(OfflineConfig.hasStorageAccess())
-            _state.update { it.copy(busy = false, snackbarMessage = err ?: it.t(resolvedKey ?: defaultSuccessKey)) }
+            _state.update { cur ->
+                val base = if (err == null && action != null) applyPostActionState(cur, action) else cur
+                base.copy(busy = false, snackbarMessage = err ?: base.t(resolvedKey ?: defaultSuccessKey))
+            }
         }
     }
 
@@ -247,3 +254,10 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         const val PACK_POLL_INTERVAL_MS = 1000L
     }
 }
+
+private fun applyPostActionState(state: ConsoleUiState, action: ConsoleAction): ConsoleUiState =
+    if (action is ConsoleAction.ToggleEconomy && state.inspector?.slotId == action.slotId) {
+        state.copy(inspector = state.inspector.copy(economyMode = action.nextEconomy))
+    } else {
+        state
+    }

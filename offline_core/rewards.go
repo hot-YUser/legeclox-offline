@@ -16,6 +16,15 @@ const (
 	offlineUserRankGoldMul = 100 // GroundRule.csv: UserRank_To_Gold_Rate = 100
 )
 
+func (gs *GameState) activeSlotModeLocked() string {
+	if gs.Slots != nil {
+		if sm := gs.findSlotMetaLocked(gs.Slots.ActiveSlotID); sm != nil && sm.Mode != "" {
+			return normalizeSlotMode(sm.Mode)
+		}
+	}
+	return normalizeSlotMode(gs.Cfg.SaveMode)
+}
+
 func (gs *GameState) isFreshModeLocked() bool {
 	if gs.Slots != nil {
 		if sm := gs.findSlotMetaLocked(gs.Slots.ActiveSlotID); sm != nil {
@@ -662,12 +671,8 @@ func (gs *GameState) maxCharLevelForPlayerLocked() int {
 	}
 	rk := toInt(ud["level"], 1)
 	mr := toInt(ud["master_rank"], 0)
-	if !gs.isFreshModeLocked() {
-		capLv := 100 + mr
-		if capLv < 100 {
-			capLv = 100
-		}
-		return capLv
+	if rk < 100 {
+		mr = 0
 	}
 	capLv := rk + mr
 	if capLv < 1 {
@@ -1045,7 +1050,7 @@ func (gs *GameState) advanceTutorialStageLocked(stage int) map[string]any {
 // and recovers mid-tutorial Fresh slots that already rolled Other_Tutorial1 while stuck at Stage < 16 without SAVEPOINT_15.
 func (gs *GameState) sanitizeFreshTutorialStateLocked() (changed bool, bumpPrefsEpoch bool) {
 	res := gs.resultMapLocked()
-	if !gs.isFreshModeLocked() {
+	if gs.activeSlotModeLocked() != "fresh" {
 		if arr, ok := res["unlock_content_list"].([]any); ok && len(arr) > 0 {
 			res["unlock_content_list"] = []any{}
 			return true, false
@@ -1352,7 +1357,7 @@ func (gs *GameState) recordShopStockLocked(shopID, goodsID string, maxLim, bough
 // advanceMissionsOnActionLocked increments progress for matching fresh-mode missions (quest clear, enhance, gacha)
 // and returns the updated MissionProgressList entries for the API response.
 func (gs *GameState) advanceMissionsOnActionLocked(action string, targetID string, delta int) []any {
-	if !gs.isFreshModeLocked() || delta <= 0 {
+	if gs.activeSlotModeLocked() == "full_max" || delta <= 0 {
 		return []any{}
 	}
 	mcat, _ := gs.Catalog["missions"].(map[string]any)

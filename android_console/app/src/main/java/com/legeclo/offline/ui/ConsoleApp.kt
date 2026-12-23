@@ -217,6 +217,7 @@ private fun MainTabContent(
                 onOpenSaveEditor = { onAction(ConsoleAction.OpenSaveEditor(null)) },
                 onSelectGameLang = host.onGameLanguageChanged,
                 onSelectSlot = { onAction(ConsoleAction.SelectSlot(it)) },
+                onToggleEconomy = { id, eco -> onAction(ConsoleAction.ToggleEconomy(id, eco)) },
                 onNewSlotClick = onShowNewSlotSheet,
             )
             PrimaryTab.SAVES -> SavesScreen(
@@ -308,6 +309,12 @@ private fun SecondaryRouteBody(
             ConsoleRoute.SAVE_EDITOR -> SaveEditorScreen(
                 uiState = uiState,
                 onMutate = { op, params, auto -> onAction(ConsoleAction.MutateSave(op, params, auto)) },
+                onSelectEconomy = { eco ->
+                    val sid = uiState.inspector?.slotId?.ifEmpty { null } ?: uiState.status.activeSlotId
+                    if (sid.isNotEmpty()) {
+                        onAction(ConsoleAction.ToggleEconomy(sid, eco))
+                    }
+                },
             )
             ConsoleRoute.MAIN -> Unit
         }

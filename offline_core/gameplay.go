@@ -3750,6 +3750,10 @@ func (gs *GameState) handleSubModes(w http.ResponseWriter, r *http.Request, p st
 
 // normalizeImportedSave upgrades older TW 4.3.0 / EN 4.3.0 personal saves to 5.1.0 schema cleanly.
 func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[string]any {
+	return gs.normalizeImportedSaveForModeLocked(parsed, gs.activeSlotModeLocked())
+}
+
+func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, slotMode string) map[string]any {
 	res, ok := parsed["result"].(map[string]any)
 	if !ok || res == nil {
 		res = parsed
@@ -3940,7 +3944,7 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 
 	// Auto-upgrade existing full_max saves to true JP 5.1.0 progression caps AND backfill completed missions / shop services
 	// so top-left MyPage entrances stay visible with 0 red dots without wiping existing saves:
-	if gs.Cfg.SaveMode == "full_max" {
+	if normalizeSlotMode(slotMode) == "full_max" {
 		needSeedBackfill := false
 		needLimitedRefresh := false
 		for _, k := range []string{"MissionProgressList", "limited_mission_progress_list", "mission_total_reward_list", "shop_service_available_list"} {
@@ -4047,6 +4051,9 @@ func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[stri
 	if _, ok := res["preset_list"]; ok {
 		res["preset_list"] = sanitizePresetList(res["preset_list"])
 	}
+	// Always ensure master_rank_data carries the complete 20-jewel + 181-cost contract
+	// (prevents CharacterPageTopBehaviour.Setup() L299 NullReferenceException & stuck header resource bar).
+	gs.healMasterRankDataLocked(res)
 	// Losslessly upgrade legacy rough-multiplier saves to exact JP 5.1.0 official StatusList
 	gs.migrateSaveStatusFormulaLocked(res)
 	// Ensure owned characters all carry their official InitialSkillId in SetSkillList

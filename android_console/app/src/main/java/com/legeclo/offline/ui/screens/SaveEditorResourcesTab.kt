@@ -25,6 +25,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.legeclo.offline.ui.model.ConsoleUiState
 import com.legeclo.offline.ui.model.EditorCatalogData
@@ -92,6 +96,7 @@ internal fun SaveEditorResourcesTab(
     insp: SaveInspector,
     catalog: EditorCatalogData?,
     onMutate: SaveMutateCallback,
+    onSelectEconomy: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var query by remember { mutableStateOf("") }
@@ -107,6 +112,13 @@ internal fun SaveEditorResourcesTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item(key = "economy") {
+            EconomyModeCard(
+                uiState = uiState,
+                economyMode = insp.economyMode,
+                onSelect = onSelectEconomy,
+            )
+        }
         item(key = "currencies") { CurrenciesCard(uiState = uiState, insp = insp, onMutate = onMutate) }
         item(key = "supply_packs") { SupplyPacksCard(uiState = uiState, onMutate = onMutate) }
         item(key = "item_search") {
@@ -145,6 +157,47 @@ internal fun SaveEditorResourcesTab(
                 onMutate("grant_resources", JSONObject().put("items", arr), false)
             },
         )
+    }
+}
+
+@Composable
+private fun EconomyModeCard(
+    uiState: ConsoleUiState,
+    economyMode: String,
+    onSelect: (String) -> Unit,
+) {
+    val options = listOf(
+        "normal" to uiState.t("eco_normal", "正常消耗"),
+        "sandbox" to uiState.t("eco_sandbox", "無限資源"),
+    )
+    val desc = if (economyMode == "normal") {
+        uiState.t("eco_normal_desc", "免費魔寶石、轉蛋券與素材依官方規則消耗（付費魔寶石與體力維持無限）")
+    } else {
+        uiState.t("eco_sandbox_desc", "抽卡與養成不消耗資源，適合自由測試與觀賞")
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                text = uiState.t("editor_economy_mode", "資源消耗模式"),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                options.forEachIndexed { idx, (code, label) ->
+                    SegmentedButton(
+                        selected = economyMode == code,
+                        onClick = { if (economyMode != code) onSelect(code) },
+                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = options.size),
+                    ) {
+                        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            Text(
+                text = desc,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
