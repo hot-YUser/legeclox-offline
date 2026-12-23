@@ -597,6 +597,16 @@ def inject_assets_and_libs(base_dir: Path):
         (l_dst / lang).mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / "locales" / lang / "console.json", l_dst / lang / "console.json")
 
+    tr_src = REPO / "generated" / "translations"
+    if tr_src.is_dir():
+        tr_files = sorted(p for p in tr_src.glob("*.lctrans.gz") if p.is_file())
+        if tr_files:
+            tr_dst = base_dir / "assets" / "offline_translations"
+            tr_dst.mkdir(parents=True, exist_ok=True)
+            for fp in tr_files:
+                shutil.copy2(fp, tr_dst / fp.name)
+            print(f"[assets] Bundled {len(tr_files)} translation pack(s) into assets/offline_translations/", flush=True)
+
     yml_path = base_dir / "apktool.yml"
     yml = yml_path.read_text(encoding="utf-8")
     yml = re.sub(r"versionCode:\s*\d+", "versionCode: 186000", yml)

@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.SettingsEthernet
@@ -41,6 +43,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.legeclo.offline.ui.model.ConsoleStatus
@@ -48,18 +52,26 @@ import com.legeclo.offline.ui.model.ConsoleUiState
 import com.legeclo.offline.ui.model.OfflineConfigData
 import com.legeclo.offline.ui.model.PackEntry
 import com.legeclo.offline.ui.model.PacksStatus
+import com.legeclo.offline.ui.model.TranslationPackInfo
+import com.legeclo.offline.ui.model.TranslationsStatus
 import com.legeclo.offline.ui.theme.LegecloOfflineTheme
+import java.text.NumberFormat
 import java.util.Locale
 
 private const val BYTES_PER_MB = 1_048_576.0
 private const val MAX_VISIBLE_LOGS = 12
 private const val SAMPLE_PACK_SIZE_BYTES = 524_288_000L
+private const val SAMPLE_AI_SCENARIO_LINES = 20_040
+private const val SAMPLE_AI_MASTER_CELLS = 13_409
+private const val SAMPLE_AI_GACHA_FIELDS = 484
 
 @Composable
 fun AssetsScreen(
     uiState: ConsoleUiState,
     onToggleAutoDownload: (Boolean) -> Unit,
     onDownloadPacks: (String) -> Unit,
+    onSyncTranslations: () -> Unit,
+    onImportTranslation: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val st = uiState.status
@@ -77,6 +89,13 @@ fun AssetsScreen(
                 readyText = readyText,
                 missingText = missingText,
                 onToggleAutoDownload = onToggleAutoDownload,
+            )
+        }
+        item(key = "translation_packs") {
+            TranslationPacksCard(
+                uiState = uiState,
+                onSync = onSyncTranslations,
+                onImport = onImportTranslation,
             )
         }
         item(key = "pack_actions") {
@@ -142,6 +161,105 @@ private fun AssetsOverviewCard(
             ) { Text(uiState.t("toggle_auto_download", "缺檔時按需自動補載語音／影片")) }
         }
     }
+}
+
+@Composable
+private fun TranslationPacksCard(
+    uiState: ConsoleUiState,
+    onSync: () -> Unit,
+    onImport: () -> Unit,
+) {
+    val tr = uiState.status.translations
+    val langSuffix = if (tr.supported && tr.language.isNotEmpty()) " · ${tr.language}" else ""
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Text(
+                text = uiState.t("section_translation_packs", "翻譯包") + langSuffix,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 4.dp),
+            )
+            TranslationPackRow(
+                title = uiState.t("label_trans_ai_pack", "AI 機翻包"),
+                pack = tr.aiPack,
+                uiState = uiState,
+                icon = Icons.Rounded.AutoAwesome,
+            )
+            HorizontalDivider()
+            TranslationPackRow(
+                title = uiState.t("label_trans_community_pack", "社群人工包"),
+                pack = tr.communityPack,
+                uiState = uiState,
+                icon = Icons.Rounded.Groups,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onSync,
+                    enabled = !uiState.busy,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = uiState.t("btn_trans_sync", "檢查社群翻譯更新"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onImport,
+                    enabled = !uiState.busy,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = uiState.t("btn_trans_import", "匯入翻譯檔"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TranslationPackRow(
+    title: String,
+    pack: TranslationPackInfo,
+    uiState: ConsoleUiState,
+    icon: ImageVector,
+) {
+    val statusLabel = if (pack.installed) {
+        uiState.t("trans_pack_installed", "已安裝")
+    } else {
+        uiState.t("trans_pack_uninstalled", "未安裝")
+    }
+    val subtitle = if (pack.installed) {
+        val count = NumberFormat.getIntegerInstance(Locale.US).format(pack.totalEntries)
+        val entries = uiState.t("trans_pack_entries", "{n} 條").replace("{n}", count)
+        if (pack.version.isNotEmpty()) "${pack.version} · $entries" else entries
+    } else {
+        null
+    }
+    ListItem(
+        supportingContent = subtitle?.let { text -> { Text(text) } },
+        leadingContent = { Icon(icon, contentDescription = null) },
+        trailingContent = {
+            Text(
+                text = statusLabel,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (pack.installed) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        },
+    ) { Text(title) }
 }
 
 @Composable
@@ -351,11 +469,27 @@ private fun AssetsScreenPreview() {
                         overlayTw = true,
                         overlayEn = true,
                         assetsRoot = "/sdcard/Download/LegecloOffline",
+                        translations = TranslationsStatus(
+                            loaded = true,
+                            language = "zh-TW",
+                            supported = true,
+                            mode = "ai",
+                            aiPack = TranslationPackInfo(
+                                installed = true,
+                                source = "local",
+                                version = "v6.0.0-ai1",
+                                scenarioLines = SAMPLE_AI_SCENARIO_LINES,
+                                masterCells = SAMPLE_AI_MASTER_CELLS,
+                                gachaFields = SAMPLE_AI_GACHA_FIELDS,
+                            ),
+                        ),
                         packs = PacksStatus(packs = listOf(PackEntry("dgs-core", SAMPLE_PACK_SIZE_BYTES, true))),
                     ),
                 ),
                 onToggleAutoDownload = {},
                 onDownloadPacks = {},
+                onSyncTranslations = {},
+                onImportTranslation = {},
             )
         }
     }

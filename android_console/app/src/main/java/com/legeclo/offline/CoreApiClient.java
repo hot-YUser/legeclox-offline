@@ -56,16 +56,29 @@ public final class CoreApiClient {
 
     public static HttpResult postJsonWithStatus(int port, String path, String body) throws IOException {
         byte[] payload = body != null ? body.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        return postRawBytesWithStatus(port, path, payload, "application/json; charset=utf-8");
+    }
+
+    public static HttpResult postRawBytesWithStatus(
+            int port,
+            String path,
+            byte[] payload,
+            String contentType
+    ) throws IOException {
+        byte[] body = payload != null ? payload : new byte[0];
         HttpURLConnection conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
         conn.setConnectTimeout(TIMEOUT_MS);
-        conn.setReadTimeout(30000);
+        conn.setReadTimeout(60000);
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
-        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        conn.setRequestProperty(
+                "Content-Type",
+                contentType != null ? contentType : "application/octet-stream"
+        );
         try {
             OutputStream os = conn.getOutputStream();
             try {
-                if (payload.length > 0) os.write(payload);
+                if (body.length > 0) os.write(body);
                 os.flush();
             } finally {
                 os.close();

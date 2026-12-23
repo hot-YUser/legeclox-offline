@@ -49,7 +49,11 @@ import com.legeclo.offline.ui.model.ConsoleUiState
 import com.legeclo.offline.ui.model.OfflineConfigData
 import com.legeclo.offline.ui.model.PacksStatus
 import com.legeclo.offline.ui.model.SlotSummary
+import com.legeclo.offline.ui.model.TranslationCoverage
+import com.legeclo.offline.ui.model.TranslationsStatus
 import com.legeclo.offline.ui.theme.LegecloOfflineTheme
+import java.text.NumberFormat
+import java.util.Locale
 
 private const val PERCENT_SCALE = 100
 private const val SAMPLE_RANK = 100
@@ -58,11 +62,20 @@ private const val SAMPLE_P1_CH = 152
 private const val SAMPLE_P2_CH = 205
 private const val SAMPLE_MAIN_CHARS = 301
 private const val SAMPLE_SUPP_CHARS = 138
+private const val SAMPLE_OFFICIAL_PCT = 85.4
+private const val SAMPLE_AI_ENTRIES = 33_933
+private const val SAMPLE_EFFECTIVE_PCT = 100.0
 
 private val GameLanguages = listOf(
     "ja" to "日本語",
     "zh-TW" to "繁體中文",
     "en" to "English",
+)
+
+private val TranslationModes = listOf(
+    Triple("official", "trans_mode_official", "僅官方"),
+    Triple("community", "trans_mode_community", "官方＋人工"),
+    Triple("ai", "trans_mode_ai", "＋AI機翻"),
 )
 
 @Composable
@@ -74,6 +87,7 @@ fun HomeScreen(
     onLaunchGame: () -> Unit,
     onOpenSaveEditor: () -> Unit,
     onSelectGameLang: (String) -> Unit,
+    onSelectTranslationMode: (String) -> Unit,
     onSelectSlot: (String) -> Unit,
     onToggleEconomy: (slotId: String, nextEconomy: String) -> Unit,
     onNewSlotClick: () -> Unit,
@@ -113,10 +127,9 @@ fun HomeScreen(
         }
         item(key = "lang") {
             GameLanguageCard(
-                title = uiState.t("section_language", "遊戲顯示語言"),
-                notice = uiState.t("btn_restart_notice", "切換語言後請重新啟動遊戲"),
-                currentLang = st.config.language,
-                onSelect = onSelectGameLang,
+                uiState = uiState,
+                onSelectLang = onSelectGameLang,
+                onSelectTranslationMode = onSelectTranslationMode,
             )
         }
         item(key = "quick_slots") {
@@ -348,23 +361,64 @@ private fun HeroMetricTile(label: String, value: String, modifier: Modifier = Mo
 }
 
 @Composable
-private fun GameLanguageCard(title: String, notice: String, currentLang: String, onSelect: (String) -> Unit) {
+private fun GameLanguageCard(
+    uiState: ConsoleUiState,
+    onSelectLang: (String) -> Unit,
+    onSelectTranslationMode: (String) -> Unit,
+) {
+    val st = uiState.status
+    val currentLang = st.config.language
+    val showTranslationSource = currentLang == "zh-TW" || currentLang == "en"
+    val tr = st.translations
+    val activeMode = tr.mode.ifEmpty { tr.configuredMode.ifEmpty { st.translationMode.ifEmpty { "official" } } }
+
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(text = title, style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = uiState.t("section_language", "遊戲顯示語言"),
+                style = MaterialTheme.typography.titleMedium,
+            )
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 GameLanguages.forEachIndexed { idx, (code, label) ->
                     SegmentedButton(
                         selected = currentLang == code,
-                        onClick = { onSelect(code) },
+                        onClick = { onSelectLang(code) },
                         shape = SegmentedButtonDefaults.itemShape(index = idx, count = GameLanguages.size),
                     ) {
                         Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
+            if (showTranslationSource) {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    TranslationModes.forEachIndexed { idx, (modeCode, labelKey, fallback) ->
+                        SegmentedButton(
+                            selected = activeMode == modeCode,
+                            enabled = !uiState.busy,
+                            onClick = { if (activeMode != modeCode) onSelectTranslationMode(modeCode) },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = TranslationModes.size),
+                        ) {
+                            Text(uiState.t(labelKey, fallback), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                if (tr.loaded) {
+                    val intFmt = NumberFormat.getIntegerInstance(Locale.US)
+                    val covText = uiState.t("trans_coverage_line", "官方 {official}% · 人工 {human} · AI {ai}")
+                        .replace("{official}", String.format(Locale.US, "%.1f", tr.coverage.officialPct))
+                        .replace("{human}", intFmt.format(tr.coverage.humanEntries))
+                        .replace("{ai}", intFmt.format(tr.coverage.aiEntries))
+                    Text(
+                        text = covText,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             Text(
-                text = notice,
+                text = uiState.t("btn_restart_notice", "切換語言後請重新啟動遊戲"),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -411,6 +465,12 @@ private fun QuickSlotSwitcherCard(
 @Preview(name = "Home Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
 @Composable
 private fun HomeScreenPreview() {
+    val sampleCov = TranslationCoverage(
+        officialPct = SAMPLE_OFFICIAL_PCT,
+        aiEntries = SAMPLE_AI_ENTRIES,
+        totalMissing = SAMPLE_AI_ENTRIES,
+        effectivePct = SAMPLE_EFFECTIVE_PCT,
+    )
     val sample = ConsoleUiState(
         loading = false,
         status = ConsoleStatus(
@@ -420,12 +480,19 @@ private fun HomeScreenPreview() {
             config = OfflineConfigData(language = "zh-TW"),
             economyMode = "normal",
             rank = SAMPLE_RANK,
-            masterRank = 0,
             mainPart = 1,
             mainChapter = SAMPLE_P1_CH,
             mainChars = SAMPLE_MAIN_CHARS,
             suppChars = SAMPLE_SUPP_CHARS,
             activeSlotId = "slot_2",
+            translationMode = "ai",
+            translations = TranslationsStatus(
+                loaded = true,
+                language = "zh-TW",
+                supported = true,
+                mode = "ai",
+                coverage = sampleCov,
+            ),
             slots = listOf(
                 SlotSummary(
                     "slot_1", "全解鎖存檔", "full_max", "sandbox", "隊長",
@@ -448,6 +515,7 @@ private fun HomeScreenPreview() {
                 onLaunchGame = {},
                 onOpenSaveEditor = {},
                 onSelectGameLang = {},
+                onSelectTranslationMode = {},
                 onSelectSlot = {},
                 onToggleEconomy = { _, _ -> },
                 onNewSlotClick = {},

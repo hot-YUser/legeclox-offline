@@ -66,10 +66,12 @@ static void* g_cls_gameobject = NULL;
 static void* g_cls_recttransform = NULL;
 static void* g_cls_image = NULL;
 static void* g_cls_tmp_text = NULL;
+static void* g_cls_tmp_ugui = NULL;
 static void* g_mi_go_ctor1 = NULL;
 static void* g_mi_go_addcomp = NULL;
 static void* g_mi_go_getcomp = NULL;
 static void* g_mi_go_get_tr = NULL;
+static void* g_mi_go_get_layer = NULL;
 static void* g_mi_go_set_layer = NULL;
 static void* g_mi_comp_get_tr = NULL;
 static void* g_mi_tr_set_parent = NULL;
@@ -79,7 +81,14 @@ static void* g_mi_obj_inst1 = NULL;
 static void* g_mi_obj_destroy = NULL;
 static void* g_mi_obj_get_name = NULL;
 static void* g_mi_img_set_color = NULL;
+static void* g_mi_gfx_set_raycast = NULL;
 static void* g_mi_tmp_set_text = NULL;
+static void* g_mi_tmp_get_font = NULL;
+static void* g_mi_tmp_set_font = NULL;
+static void* g_mi_tmp_set_fsize = NULL;
+static void* g_mi_tmp_set_align = NULL;
+static void* g_mi_tmp_set_color = NULL;
+static void* g_mi_tmp_set_rich = NULL;
 static void* g_mi_tmp_set_wrap = NULL;
 static void* g_mi_tmp_set_auto = NULL;
 static void* g_mi_tmp_set_fmin = NULL;
@@ -4005,6 +4014,263 @@ static void dispatch_injected_click(int action, int arg) {
     }
 }
 
+// ---- 9b. Per-Line Adventure AI MT Corner Badge & Sentinel Stripper (AdvUIView + AdvLogNodeView) ----
+
+typedef void* (*fn_adv_uiview_get_win)(void* self, void* method);
+typedef void  (*fn_adv_set_str)(void* self, void* text, void* method);
+
+static fn_adv_uiview_get_win p_adv_uiview_get_win = NULL;
+static size_t g_off_adv_uiview_msg_text = 0;
+static fn_adv_set_str p_orig_adv_uiview_set_msg = NULL;
+static fn_adv_set_str p_orig_adv_log_set_msg = NULL;
+
+static void*    g_ai_badge_win_go = NULL;
+static void*    g_ai_badge_win_cptr = NULL;
+static uint32_t g_ai_badge_gch = 0;
+static void*    g_ai_badge_raw = NULL;
+
+static int is_unity_obj_alive(void* obj) {
+    if (!obj) return 0;
+    if (g_off_obj_cached_ptr) {
+        return *(void**)((uint8_t*)obj + g_off_obj_cached_ptr) != NULL;
+    }
+    return 1;
+}
+
+static void release_ai_badge_cache(void) {
+    if (g_ai_badge_gch && p_gch_free) {
+        p_gch_free(g_ai_badge_gch);
+    }
+    g_ai_badge_gch = 0;
+    g_ai_badge_raw = NULL;
+    g_ai_badge_win_go = NULL;
+    g_ai_badge_win_cptr = NULL;
+}
+
+static void cache_ai_badge(void* win_go, void* win_cptr, void* badge_go) {
+    release_ai_badge_cache();
+    if (!win_go || !badge_go) return;
+    g_ai_badge_win_go = win_go;
+    g_ai_badge_win_cptr = win_cptr;
+    g_ai_badge_raw = badge_go;
+    if (p_gch_new) {
+        g_ai_badge_gch = p_gch_new(badge_go, 0);
+    }
+}
+
+// Strips all U+E001 (AI MT) and U+E002 (Human) sentinel code units from an Il2CppString.
+// Scans the full string because AdvRubySetting.GetMessageTextList may prepend <line-height=...>
+// before the sentinel code unit. Optionally prepends a UTF-16 prefix when U+E001 is detected.
+static void* process_adv_sentinel_str(void* str, const uint16_t* ai_prefix, int32_t ai_prefix_len, int* out_is_ai) {
+    if (out_is_ai) *out_is_ai = 0;
+    if (!str) return NULL;
+    int32_t len = p_string_length ? p_string_length(str) : *(int32_t*)((uint8_t*)str + 16);
+    if (len <= 0) return str;
+    const uint16_t* chars = p_string_chars ? p_string_chars(str) : (const uint16_t*)((uint8_t*)str + 20);
+    if (!chars) return str;
+
+    int32_t sent_cnt = 0;
+    int is_ai = 0;
+    for (int32_t i = 0; i < len; i++) {
+        uint16_t ch = chars[i];
+        if (ch == 0xE001U) {
+            is_ai = 1;
+            sent_cnt++;
+        } else if (ch == 0xE002U) {
+            sent_cnt++;
+        }
+    }
+    if (out_is_ai) *out_is_ai = is_ai;
+    if (sent_cnt == 0 || !p_string_new_utf16) return str;
+
+    int32_t pref_len = (is_ai && ai_prefix && ai_prefix_len > 0) ? ai_prefix_len : 0;
+    if (pref_len == 0 && sent_cnt == 1 && (chars[0] == 0xE001U || chars[0] == 0xE002U)) {
+        void* res = p_string_new_utf16(chars + 1, len - 1);
+        return res ? res : str;
+    }
+
+    int32_t out_len = (len - sent_cnt) + pref_len;
+    if (out_len <= 0) {
+        void* empty = p_string_new_utf16(chars, 0);
+        return empty ? empty : str;
+    }
+    uint16_t stack_buf[512];
+    uint16_t* dst = (out_len <= 512) ? stack_buf : (uint16_t*)malloc((size_t)out_len * sizeof(uint16_t));
+    if (!dst) return str;
+
+    int32_t w = 0;
+    if (pref_len > 0) {
+        memcpy(dst, ai_prefix, (size_t)pref_len * sizeof(uint16_t));
+        w = pref_len;
+    }
+    for (int32_t i = 0; i < len; i++) {
+        uint16_t ch = chars[i];
+        if (ch == 0xE001U || ch == 0xE002U) continue;
+        dst[w++] = ch;
+    }
+    void* res = p_string_new_utf16(dst, w);
+    if (dst != stack_buf) free(dst);
+    return res ? res : str;
+}
+
+static void* create_adv_ai_badge_go(void* uiview, void* win_go) {
+    if (!win_go || !g_cls_gameobject || !g_cls_recttransform || !g_mi_go_ctor1 ||
+        !g_mi_go_addcomp || !g_mi_go_get_tr || !g_mi_tr_set_parent ||
+        !p_object_new || !p_class_get_type || !p_type_get_object) {
+        return NULL;
+    }
+    void* win_tr = invoke_0(g_mi_go_get_tr, win_go);
+    if (!win_tr) return NULL;
+
+    int32_t win_layer = 0;
+    if (g_mi_go_get_layer && p_obj_unbox) {
+        void* boxed = invoke_0(g_mi_go_get_layer, win_go);
+        if (boxed) win_layer = *(int32_t*)p_obj_unbox(boxed);
+    }
+
+    void* rt_type = p_type_get_object(p_class_get_type(g_cls_recttransform));
+    if (!rt_type) return NULL;
+
+    // 1. Badge root GameObject with soft dark slate blue-gray Image backdrop
+    void* badge_go = p_object_new(g_cls_gameobject);
+    if (!badge_go) return NULL;
+    invoke_1(g_mi_go_ctor1, badge_go, p_string_new("OfflineAiMtBadge"));
+    if (g_mi_go_set_layer) invoke_1(g_mi_go_set_layer, badge_go, &win_layer);
+
+    void* badge_rt = invoke_1(g_mi_go_addcomp, badge_go, rt_type);
+    if (!badge_rt) badge_rt = invoke_0(g_mi_go_get_tr, badge_go);
+    if (!badge_rt) return NULL;
+
+    uint8_t world_pos = 0;
+    invoke_2(g_mi_tr_set_parent, badge_rt, win_tr, &world_pos);
+    if (p_tr_set_lpos) { Vec3 p0 = { 0.0f, 0.0f, 0.0f }; p_tr_set_lpos(badge_rt, &p0, NULL); }
+    if (p_tr_set_scale) { Vec3 s1 = { 1.0f, 1.0f, 1.0f }; p_tr_set_scale(badge_rt, &s1, NULL); }
+    // Top-right inner corner of AdvWindow (710x200), tucked cleanly beneath QuickButton (y=+74 -> -26 from top)
+    set_rect(badge_rt, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -12.0f, -28.0f, 92.0f, 26.0f);
+
+    if (g_cls_image) {
+        void* img_type = p_type_get_object(p_class_get_type(g_cls_image));
+        void* img = img_type ? invoke_1(g_mi_go_addcomp, badge_go, img_type) : NULL;
+        if (img) {
+            if (g_mi_img_set_color) {
+                Color4 bg = { 0.11f, 0.16f, 0.24f, 0.84f };
+                invoke_1(g_mi_img_set_color, img, &bg);
+            }
+            if (g_mi_gfx_set_raycast) {
+                uint8_t rc = 0;
+                invoke_1(g_mi_gfx_set_raycast, img, &rc);
+            }
+        }
+    }
+    if (g_mi_tr_set_last) invoke_0(g_mi_tr_set_last, badge_rt);
+
+    // 2. Child TextMeshProUGUI label reusing live font from AdvUIView.m_MessageText
+    if (g_cls_tmp_ugui) {
+        void* txt_go = p_object_new(g_cls_gameobject);
+        if (txt_go) {
+            invoke_1(g_mi_go_ctor1, txt_go, p_string_new("OfflineAiMtBadgeText"));
+            if (g_mi_go_set_layer) invoke_1(g_mi_go_set_layer, txt_go, &win_layer);
+            void* txt_rt = invoke_1(g_mi_go_addcomp, txt_go, rt_type);
+            if (!txt_rt) txt_rt = invoke_0(g_mi_go_get_tr, txt_go);
+            if (txt_rt) {
+                invoke_2(g_mi_tr_set_parent, txt_rt, badge_rt, &world_pos);
+                if (p_tr_set_lpos) { Vec3 p0 = { 0.0f, 0.0f, 0.0f }; p_tr_set_lpos(txt_rt, &p0, NULL); }
+                if (p_tr_set_scale) { Vec3 s1 = { 1.0f, 1.0f, 1.0f }; p_tr_set_scale(txt_rt, &s1, NULL); }
+                set_rect(txt_rt, 0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.5f, 0.0f, 0.0f, -4.0f, 0.0f);
+            }
+            void* tmp_type = p_type_get_object(p_class_get_type(g_cls_tmp_ugui));
+            void* tmp = tmp_type ? invoke_1(g_mi_go_addcomp, txt_go, tmp_type) : NULL;
+            if (tmp) {
+                if (uiview && g_off_adv_uiview_msg_text && g_mi_tmp_get_font && g_mi_tmp_set_font) {
+                    void* msg_tmp = *(void**)((uint8_t*)uiview + g_off_adv_uiview_msg_text);
+                    if (is_unity_obj_alive(msg_tmp)) {
+                        void* font_asset = invoke_0(g_mi_tmp_get_font, msg_tmp);
+                        if (is_unity_obj_alive(font_asset)) {
+                            invoke_1(g_mi_tmp_set_font, tmp, font_asset);
+                        }
+                    }
+                }
+                if (g_mi_gfx_set_raycast) { uint8_t rc = 0; invoke_1(g_mi_gfx_set_raycast, tmp, &rc); }
+                if (g_mi_tmp_set_color) { Color4 fg = { 0.86f, 0.93f, 1.00f, 0.98f }; invoke_1(g_mi_tmp_set_color, tmp, &fg); }
+                if (g_mi_tmp_set_wrap)  { uint8_t b = 0; invoke_1(g_mi_tmp_set_wrap, tmp, &b); }
+                if (g_mi_tmp_set_rich)  { uint8_t b = 0; invoke_1(g_mi_tmp_set_rich, tmp, &b); }
+                if (g_mi_tmp_set_fsize) { float fs = 14.0f; invoke_1(g_mi_tmp_set_fsize, tmp, &fs); }
+                if (g_mi_tmp_set_auto)  { uint8_t b = 1; invoke_1(g_mi_tmp_set_auto, tmp, &b); }
+                if (g_mi_tmp_set_fmin)  { float f = 10.0f; invoke_1(g_mi_tmp_set_fmin, tmp, &f); }
+                if (g_mi_tmp_set_fmax)  { float f = 15.0f; invoke_1(g_mi_tmp_set_fmax, tmp, &f); }
+                if (g_mi_tmp_set_ovf)   { int32_t m = 0; invoke_1(g_mi_tmp_set_ovf, tmp, &m); }
+                if (g_mi_tmp_set_align) { int32_t al = 514; invoke_1(g_mi_tmp_set_align, tmp, &al); } // TextAlignmentOptions.Center
+                if (g_mi_tmp_set_text)  { invoke_1(g_mi_tmp_set_text, tmp, p_string_new("AI \xE6\xA9\x9F\xE7\xBF\xBB")); }
+            }
+        }
+    }
+
+    plat_log("[v6ui] Created OfflineAiMtBadge under AdvWindow=%p (layer=%d)", win_go, (int)win_layer);
+    return badge_go;
+}
+
+static void update_adv_ai_badge(void* uiview, int is_ai) {
+    if (!uiview || !p_adv_uiview_get_win || !p_go_set_active) return;
+    void* win_go = p_adv_uiview_get_win(uiview, NULL);
+    if (!is_unity_obj_alive(win_go)) {
+        release_ai_badge_cache();
+        return;
+    }
+    void* cur_cptr = g_off_obj_cached_ptr ? *(void**)((uint8_t*)win_go + g_off_obj_cached_ptr) : win_go;
+    void* badge_go = NULL;
+
+    if (g_ai_badge_win_go == win_go && g_ai_badge_win_cptr == cur_cptr) {
+        badge_go = (g_ai_badge_gch && p_gch_get_target) ? p_gch_get_target(g_ai_badge_gch) : g_ai_badge_raw;
+        if (!is_unity_obj_alive(badge_go)) {
+            release_ai_badge_cache();
+            badge_go = NULL;
+        }
+    } else {
+        release_ai_badge_cache();
+        if (g_mi_go_get_tr && g_mi_tr_find && p_comp_get_go) {
+            void* win_tr = invoke_0(g_mi_go_get_tr, win_go);
+            void* existing_tr = win_tr ? invoke_1(g_mi_tr_find, win_tr, p_string_new("OfflineAiMtBadge")) : NULL;
+            if (is_unity_obj_alive(existing_tr)) {
+                void* existing_go = p_comp_get_go(existing_tr, NULL);
+                if (is_unity_obj_alive(existing_go)) {
+                    badge_go = existing_go;
+                    cache_ai_badge(win_go, cur_cptr, badge_go);
+                }
+            }
+        }
+    }
+
+    if (!badge_go) {
+        if (!is_ai) return;
+        badge_go = create_adv_ai_badge_go(uiview, win_go);
+        if (!is_unity_obj_alive(badge_go)) return;
+        cache_ai_badge(win_go, cur_cptr, badge_go);
+    }
+    p_go_set_active(badge_go, (uint8_t)(is_ai ? 1 : 0), NULL);
+}
+
+static void hook_AdvUIView_setMessageText(void* self, void* text, void* method) {
+    int is_ai = 0;
+    void* clean_text = process_adv_sentinel_str(text, NULL, 0, &is_ai);
+    if (p_orig_adv_uiview_set_msg) {
+        p_orig_adv_uiview_set_msg(self, clean_text, method);
+    }
+    if (self) {
+        update_adv_ai_badge(self, is_ai);
+    }
+}
+
+static void hook_AdvLogNodeView_setMessage(void* self, void* text, void* method) {
+    static const uint16_t k_log_ai_prefix[7] = {
+        '[', 'A', 'I', 0x6A5F, 0x7FFB, ']', ' ' // "[AI機翻] "
+    };
+    int is_ai = 0;
+    void* clean_text = process_adv_sentinel_str(text, k_log_ai_prefix, 7, &is_ai);
+    if (p_orig_adv_log_set_msg) {
+        p_orig_adv_log_set_msg(self, clean_text, method);
+    }
+}
+
 // ---- 10. Installer Entry Point (called synchronously inside hook_common_install_all) ----
 
 void ingame_ui_install_hooks(void* app_img, void* core_img) {
@@ -4025,6 +4291,7 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
             if (!g_mi_go_addcomp) g_mi_go_addcomp = p_class_get_method_from_name(g_cls_gameobject, "AddComponent", 1);
             g_mi_go_getcomp   = find_method_by_param_substr(g_cls_gameobject, "GetComponent", 1, "Type");
             g_mi_go_get_tr    = p_class_get_method_from_name(g_cls_gameobject, "get_transform", 0);
+            g_mi_go_get_layer = p_class_get_method_from_name(g_cls_gameobject, "get_layer", 0);
             g_mi_go_set_layer = p_class_get_method_from_name(g_cls_gameobject, "set_layer", 1);
         }
         if (cls_comp) g_mi_comp_get_tr = p_class_get_method_from_name(cls_comp, "get_transform", 0);
@@ -4043,6 +4310,8 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
             if (!g_mi_obj_inst1) g_mi_obj_inst1 = p_class_get_method_from_name(cls_obj, "Instantiate", 1);
             g_mi_obj_destroy  = p_class_get_method_from_name(cls_obj, "Destroy", 1);
             g_mi_obj_get_name = p_class_get_method_from_name(cls_obj, "get_name", 0);
+            void* f_cp = p_class_get_field_from_name(cls_obj, "m_CachedPtr");
+            if (f_cp) g_off_obj_cached_ptr = p_field_get_offset(f_cp);
         }
         void* cls_beh  = p_class_from_name(core_img, "UnityEngine", "Behaviour");
         if (cls_beh) g_mi_beh_set_enabled = p_class_get_method_from_name(cls_beh, "set_enabled", 1);
@@ -4060,18 +4329,28 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
     if (ui_img) {
         g_cls_image = p_class_from_name(ui_img, "UnityEngine.UI", "Image");
         void* cls_gfx = p_class_from_name(ui_img, "UnityEngine.UI", "Graphic");
-        if (cls_gfx) g_mi_img_set_color = p_class_get_method_from_name(cls_gfx, "set_color", 1);
+        if (cls_gfx) {
+            g_mi_img_set_color   = p_class_get_method_from_name(cls_gfx, "set_color", 1);
+            g_mi_gfx_set_raycast = p_class_get_method_from_name(cls_gfx, "set_raycastTarget", 1);
+        }
     }
     void* tmp_img = hook_common_find_image("Unity.TextMeshPro.dll");
     if (tmp_img) {
         g_cls_tmp_text = p_class_from_name(tmp_img, "TMPro", "TMP_Text");
+        g_cls_tmp_ugui = p_class_from_name(tmp_img, "TMPro", "TextMeshProUGUI");
         if (g_cls_tmp_text) {
-            g_mi_tmp_set_text = p_class_get_method_from_name(g_cls_tmp_text, "set_text", 1);
-            g_mi_tmp_set_wrap = p_class_get_method_from_name(g_cls_tmp_text, "set_enableWordWrapping", 1);
-            g_mi_tmp_set_auto = p_class_get_method_from_name(g_cls_tmp_text, "set_enableAutoSizing", 1);
-            g_mi_tmp_set_fmin = p_class_get_method_from_name(g_cls_tmp_text, "set_fontSizeMin", 1);
-            g_mi_tmp_set_fmax = p_class_get_method_from_name(g_cls_tmp_text, "set_fontSizeMax", 1);
-            g_mi_tmp_set_ovf  = p_class_get_method_from_name(g_cls_tmp_text, "set_overflowMode", 1);
+            g_mi_tmp_set_text  = p_class_get_method_from_name(g_cls_tmp_text, "set_text", 1);
+            g_mi_tmp_get_font  = p_class_get_method_from_name(g_cls_tmp_text, "get_font", 0);
+            g_mi_tmp_set_font  = p_class_get_method_from_name(g_cls_tmp_text, "set_font", 1);
+            g_mi_tmp_set_fsize = p_class_get_method_from_name(g_cls_tmp_text, "set_fontSize", 1);
+            g_mi_tmp_set_align = p_class_get_method_from_name(g_cls_tmp_text, "set_alignment", 1);
+            g_mi_tmp_set_color = p_class_get_method_from_name(g_cls_tmp_text, "set_color", 1);
+            g_mi_tmp_set_rich  = p_class_get_method_from_name(g_cls_tmp_text, "set_richText", 1);
+            g_mi_tmp_set_wrap  = p_class_get_method_from_name(g_cls_tmp_text, "set_enableWordWrapping", 1);
+            g_mi_tmp_set_auto  = p_class_get_method_from_name(g_cls_tmp_text, "set_enableAutoSizing", 1);
+            g_mi_tmp_set_fmin  = p_class_get_method_from_name(g_cls_tmp_text, "set_fontSizeMin", 1);
+            g_mi_tmp_set_fmax  = p_class_get_method_from_name(g_cls_tmp_text, "set_fontSizeMax", 1);
+            g_mi_tmp_set_ovf   = p_class_get_method_from_name(g_cls_tmp_text, "set_overflowMode", 1);
         }
     }
 
@@ -4835,6 +5114,34 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
                 ok_cl = plat_patch_jmp(*(void**)m_cl, (void*)hook_GachaPageBehaviour_Close);
             }
             plat_log("[v6ui] Hooked GachaPageBehaviour.{OnLoaded=%d,UpdateCategoryList=%d,Close=%d}", ok_ol, ok_uc, ok_cl);
+        }
+    }
+
+    // 8. Per-Line Adventure AI MT Corner Badge & Sentinel Stripper (AdvUIView + AdvLogNodeView)
+    {
+        void* cls_auv = p_class_from_name(app_img, "Adventure", "AdvUIView");
+        if (cls_auv) {
+            void* f_mt = p_class_get_field_from_name(cls_auv, "m_MessageText");
+            if (f_mt) g_off_adv_uiview_msg_text = p_field_get_offset(f_mt);
+            void* m_gw = p_class_get_method_from_name(cls_auv, "getWindowGameObject", 0);
+            if (m_gw && *(void**)m_gw) p_adv_uiview_get_win = (fn_adv_uiview_get_win)(*(void**)m_gw);
+            void* m_sm = p_class_get_method_from_name(cls_auv, "setMessageText", 1);
+            if (m_sm && *(void**)m_sm) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_sm, (void*)hook_AdvUIView_setMessageText, &orig);
+                if (ok && orig) p_orig_adv_uiview_set_msg = (fn_adv_set_str)orig;
+                plat_log("[v6ui] Hooked Adventure.AdvUIView.setMessageText(1) ok=%d", ok);
+            }
+        }
+        void* cls_aln = p_class_from_name(app_img, "Adventure", "AdvLogNodeView");
+        if (cls_aln) {
+            void* m_lm = p_class_get_method_from_name(cls_aln, "setMessage", 1);
+            if (m_lm && *(void**)m_lm) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_lm, (void*)hook_AdvLogNodeView_setMessage, &orig);
+                if (ok && orig) p_orig_adv_log_set_msg = (fn_adv_set_str)orig;
+                plat_log("[v6ui] Hooked Adventure.AdvLogNodeView.setMessage(1) ok=%d", ok);
+            }
         }
     }
 }

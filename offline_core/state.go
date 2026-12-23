@@ -31,6 +31,8 @@ type Config struct {
 	GachaSort           string   `json:"gacha_sort,omitempty"`            // "", "default", "newest", "oldest", "pinned"
 	GachaPinnedIDs      []string `json:"gacha_pinned_ids,omitempty"`      // ordered pinned gacha_group_id list
 	GachaJumpTargetID   string   `json:"gacha_jump_target_id,omitempty"`  // one-shot jump target set by console, consumed on entering Gacha page
+	TranslationMode     string   `json:"translation_mode,omitempty"`      // "", "official", "community", "ai"
+	CommunityTransURL   string   `json:"community_trans_url,omitempty"`   // optional remote URL for community_<lang>.lctrans.gz
 }
 
 func DefaultConfig(sysLang, sysConsoleLang string) Config {
@@ -167,6 +169,7 @@ type GameState struct {
 	LogBuf              []RequestLogEntry
 	MasterCache map[string][]byte // cacheKey -> raw master_load_{lang}.json bytes
 	Packs       *PackManager
+	I18n        *TranslationOverlayManager
 }
 
 func NewGameState(opts Options) (*GameState, error) {
@@ -277,6 +280,7 @@ func NewGameState(opts Options) (*GameState, error) {
 		gs.Cfg.ShowAllGachas = true
 		gs.Cfg.UnlimitedStamina = true
 		gs.Cfg.ShowConsoleShortcut = false
+		gs.Cfg.TranslationMode = normalizeTranslationMode(gs.Cfg.TranslationMode)
 	} else {
 		_ = gs.saveConfigLocked()
 	}
@@ -288,6 +292,7 @@ func NewGameState(opts Options) (*GameState, error) {
 	}
 
 	gs.Packs = NewPackManager(gs)
+	gs.I18n = NewTranslationOverlayManager(gs)
 	gs.writeHookIniLocked()
 	gs.SeedLocalRootManifest()
 	return gs, nil
@@ -313,6 +318,8 @@ func (gs *GameState) NewHandler() http.Handler {
 			gs.serveConsoleUI(w, r)
 		case strings.HasPrefix(p, "/console/api/"):
 			gs.handleConsoleAPI(w, r)
+		case strings.HasPrefix(p, "/offline/i18n/"):
+			gs.handleOfflineI18nAPI(w, r)
 		case strings.HasPrefix(p, "/offline/"):
 			gs.handleOfflineInGameAPI(w, r)
 		case strings.HasPrefix(p, "/v1/") || strings.Contains(p, "/v1/"):
@@ -619,7 +626,20 @@ func (gs *GameState) getMasterLoadBytes(lang string) ([]byte, error) {
 	gs.mu.RLock()
 	hideDots := gs.Cfg.HideRedDots
 	showAll := gs.Cfg.ShowAllGachas
-	cacheKey := fmt.Sprintf("%s_%v_%v", k, hideDots, showAll)
+	cfgMode := gs.Cfg.TranslationMode
+	mgr := gs.I18n
+	gs.mu.RUnlock()
+
+	effMode := "official"
+	overlayHash := ""
+	var gachaOv map[string]resolvedGachaEntry
+	var charNames map[string]ResolvedCell
+	if mgr != nil && k != "ja" {
+		effMode, overlayHash, gachaOv, charNames = mgr.resolveMasterLoadOverrides(k, cfgMode)
+	}
+
+	cacheKey := fmt.Sprintf("%s|%s|%s|%v|%v", k, effMode, overlayHash, hideDots, showAll)
+	gs.mu.RLock()
 	cached, ok := gs.MasterCache[cacheKey]
 	gs.mu.RUnlock()
 	if ok {
@@ -629,7 +649,8 @@ func (gs *GameState) getMasterLoadBytes(lang string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if hideDots || !showAll {
+	needsOverlay := mgr != nil && (len(gachaOv) > 0 || len(charNames) > 0)
+	if hideDots || !showAll || needsOverlay {
 		var root map[string]any
 		if err2 := json.Unmarshal(b, &root); err2 == nil {
 			if res, ok := root["result"].(map[string]any); ok {
@@ -647,6 +668,9 @@ func (gs *GameState) getMasterLoadBytes(lang string) ([]byte, error) {
 						}
 					}
 				}
+			}
+			if needsOverlay {
+				mgr.applyMasterLoadOverlayToRoot(root, gachaOv, charNames)
 			}
 			if nb, err3 := json.Marshal(root); err3 == nil {
 				b = nb

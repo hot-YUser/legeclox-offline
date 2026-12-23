@@ -1,5 +1,6 @@
 package com.legeclo.offline.ui.model
 
+import android.net.Uri
 import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
@@ -63,6 +64,43 @@ data class LogEntry(
 )
 
 @Immutable
+data class TranslationPackInfo(
+    val installed: Boolean = false,
+    val source: String = "none",
+    val version: String = "",
+    val scenarioFiles: Int = 0,
+    val scenarioLines: Int = 0,
+    val masterCells: Int = 0,
+    val gachaFields: Int = 0,
+    val updatedAt: String = "",
+) {
+    val totalEntries: Int
+        get() = scenarioLines + masterCells + gachaFields
+}
+
+@Immutable
+data class TranslationCoverage(
+    val officialPct: Double = 0.0,
+    val humanEntries: Int = 0,
+    val aiEntries: Int = 0,
+    val totalMissing: Int = 0,
+    val effectivePct: Double = 0.0,
+)
+
+@Immutable
+data class TranslationsStatus(
+    val loaded: Boolean = false,
+    val language: String = "ja",
+    val supported: Boolean = false,
+    val mode: String = "official",
+    val configuredMode: String = "",
+    val communityUrl: String = "",
+    val aiPack: TranslationPackInfo = TranslationPackInfo(),
+    val communityPack: TranslationPackInfo = TranslationPackInfo(),
+    val coverage: TranslationCoverage = TranslationCoverage(),
+)
+
+@Immutable
 data class ConsoleStatus(
     val coreReady: Boolean = false,
     val hasStoragePermission: Boolean = true,
@@ -86,6 +124,8 @@ data class ConsoleStatus(
     val overlayEn: Boolean = false,
     val slots: List<SlotSummary> = emptyList(),
     val packs: PacksStatus = PacksStatus(),
+    val translationMode: String = "",
+    val translations: TranslationsStatus = TranslationsStatus(),
     val logs: List<LogEntry> = emptyList(),
 )
 
@@ -214,6 +254,7 @@ data class ConsoleHostCallbacks(
     val onLaunchGame: () -> Unit,
     val onExportSlot: (String) -> Unit,
     val onImportSlot: (String) -> Unit,
+    val onImportTranslation: () -> Unit,
     val onGameLanguageChanged: (String) -> Unit,
 )
 
@@ -232,6 +273,10 @@ sealed interface ConsoleAction {
     data class DeleteSlot(val slotId: String) : ConsoleAction
     data class StartPackDownload(val scope: String) : ConsoleAction
     data object CancelPackDownload : ConsoleAction
+    data class SetTranslationMode(val mode: String) : ConsoleAction
+    data object SyncTranslations : ConsoleAction
+    data object RefreshTranslations : ConsoleAction
+    data class ImportTranslation(val uri: Uri) : ConsoleAction
     data class MutateSave(val op: String, val params: JSONObject, val autoUnlock: Boolean) : ConsoleAction
     data object UndoSaveEdit : ConsoleAction
 }
@@ -262,6 +307,12 @@ internal object ConsoleJsonParser {
             autoDownload = cfgObj.optBoolean("auto_download", true),
             socialServerUrl = cfgObj.optString("social_server_url", ""),
         )
+        val translationMode = obj.optString("translation_mode", "")
+        val translations = parseTranslations(
+            obj = obj.optJSONObject("translations"),
+            fallbackLang = cfg.language,
+            fallbackMode = translationMode,
+        )
         return ConsoleStatus(
             coreReady = true,
             hasStoragePermission = hasPerm,
@@ -285,7 +336,37 @@ internal object ConsoleJsonParser {
             overlayEn = obj.optBoolean("overlay_en", false),
             slots = parseSlots(obj.optJSONArray("slots")),
             packs = parsePacks(obj.optJSONObject("packs")),
+            translationMode = translationMode.ifEmpty { translations.mode },
+            translations = translations,
             logs = parseLogs(obj.optJSONArray("logs")),
+        )
+    }
+
+    fun parseTranslations(
+        obj: JSONObject?,
+        fallbackLang: String = "ja",
+        fallbackMode: String = "",
+    ): TranslationsStatus {
+        if (obj == null) {
+            return TranslationsStatus(
+                loaded = false,
+                language = fallbackLang,
+                supported = fallbackLang == "zh-TW" || fallbackLang == "en",
+                mode = fallbackMode.ifEmpty { "official" },
+            )
+        }
+        val lang = obj.optString("language", fallbackLang).ifEmpty { fallbackLang }
+        val mode = obj.optString("mode", fallbackMode).ifEmpty { fallbackMode.ifEmpty { "official" } }
+        return TranslationsStatus(
+            loaded = true,
+            language = lang,
+            supported = obj.optBoolean("supported", lang == "zh-TW" || lang == "en"),
+            mode = mode,
+            configuredMode = obj.optString("configured_mode", ""),
+            communityUrl = obj.optString("community_url", ""),
+            aiPack = parseTranslationPack(obj.optJSONObject("ai_pack")),
+            communityPack = parseTranslationPack(obj.optJSONObject("community_pack")),
+            coverage = parseTranslationCoverage(obj.optJSONObject("coverage")),
         )
     }
 
@@ -523,3 +604,31 @@ internal object ConsoleJsonParser {
         return EditorCatalogData(chars = chars, chapters = chapters, items = items)
     }
 }
+
+private fun parseTranslationPack(obj: JSONObject?): TranslationPackInfo {
+    if (obj == null) return TranslationPackInfo()
+    return TranslationPackInfo(
+        installed = obj.optBoolean("installed", false),
+        source = obj.optString("source", "none"),
+        version = obj.optString("version", ""),
+        scenarioFiles = obj.optInt("scenario_files", 0),
+        scenarioLines = obj.optInt("scenario_lines", 0),
+        masterCells = obj.optInt("master_cells", 0),
+        gachaFields = obj.optInt("gacha_fields", 0),
+        updatedAt = obj.optString("updated_at", ""),
+    )
+}
+
+private fun parseTranslationCoverage(obj: JSONObject?): TranslationCoverage {
+    if (obj == null) return TranslationCoverage()
+    return TranslationCoverage(
+        officialPct = safeOptDouble(obj, "official_pct"),
+        humanEntries = obj.optInt("human_entries", 0),
+        aiEntries = obj.optInt("ai_entries", 0),
+        totalMissing = obj.optInt("total_missing", 0),
+        effectivePct = safeOptDouble(obj, "effective_pct"),
+    )
+}
+
+private fun safeOptDouble(obj: JSONObject, key: String): Double =
+    obj.optDouble(key, 0.0).let { if (it.isNaN()) 0.0 else it }

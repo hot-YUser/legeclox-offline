@@ -70,6 +70,107 @@ int plat_patch_jmp(void* target, void* detour) {
     return patch_code(target, stub, sizeof(stub));
 }
 
+// Trampoline pool for ARM64 inline hooks that call the original function.
+// Each 64B slot holds: 4 relocated prologue insns (16B) + ldr x16,#8; br x16; .quad resume (16B)
+// + up to 4 relocated 64-bit ADRP/ADR literal targets (32B).
+static uint8_t* g_tramp_pool = NULL;
+static size_t   g_tramp_pool_sz = 0;
+static size_t   g_tramp_used = 0;
+
+int plat_patch_hook(void* target, void* detour, void** orig_out) {
+    if (!target || !detour || !orig_out) return 0;
+    *orig_out = NULL;
+
+    const uint32_t* orig = (const uint32_t*)target;
+    uint32_t tramp_insns[6];
+    uint64_t lits[4] = { 0, 0, 0, 0 };
+    int lit_cnt = 0;
+
+    for (int i = 0; i < 4; i++) {
+        uint32_t insn = orig[i];
+        // Refuse < 16B leaf/thunk functions (RET / RETAA / RETAB anywhere in first 16B)
+        if (insn == 0xD65F03C0U || insn == 0xD65F0FFFU || insn == 0xD65F0BFFU) {
+            plat_log("[v6hook] REFUSED hook at %p: function < 16B (RET at +%d)", target, i * 4);
+            return 0;
+        }
+        // Relocate ADRP / ADR into PC-relative literal load LDR Xd, [PC, #delta]
+        if ((insn & 0x9F000000U) == 0x90000000U || (insn & 0x9F000000U) == 0x10000000U) {
+            int is_adrp = ((insn & 0x80000000U) != 0);
+            uint32_t rd = insn & 0x1FU;
+            if (rd == 31U) {
+                tramp_insns[i] = 0xD503201FU; // NOP
+            } else {
+                uint32_t immlo = (insn >> 29) & 0x3U;
+                uint32_t immhi = (insn >> 5) & 0x7FFFFU;
+                int64_t imm21 = (int64_t)((immhi << 2) | immlo);
+                if (imm21 & (1LL << 20)) imm21 |= ~((1LL << 21) - 1);
+                uint64_t pc = (uint64_t)(uintptr_t)target + (uint64_t)(i * 4);
+                uint64_t abs_addr = is_adrp
+                    ? ((pc & ~0xFFFULL) + (uint64_t)(imm21 << 12))
+                    : (pc + (uint64_t)imm21);
+                int lit_idx = lit_cnt++;
+                lits[lit_idx] = abs_addr;
+                // Literal sits at byte offset (32 + lit_idx * 8); instruction sits at (i * 4)
+                uint32_t delta_words = (uint32_t)((32 + lit_idx * 8 - i * 4) / 4);
+                tramp_insns[i] = 0x58000000U | ((delta_words & 0x7FFFFU) << 5) | rd;
+            }
+            continue;
+        }
+        // Refuse unsupported PC-relative branches or literal loads in first 16B
+        if ((insn & 0x7C000000U) == 0x14000000U || // B / BL
+            (insn & 0xFF000010U) == 0x54000000U || // B.cond
+            (insn & 0x7E000000U) == 0x34000000U || // CBZ / CBNZ
+            (insn & 0x7E000000U) == 0x36000000U || // TBZ / TBNZ
+            (insn & 0x3B000000U) == 0x18000000U) { // LDR (literal)
+            plat_log("[v6hook] REFUSED hook at %p: unsupported PC-relative insn 0x%08x at +%d",
+                     target, insn, i * 4);
+            return 0;
+        }
+        tramp_insns[i] = insn;
+    }
+
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) page = 4096;
+    if (!g_tramp_pool) {
+        void* p = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            plat_log("[v6hook] mmap trampoline pool failed");
+            return 0;
+        }
+        g_tramp_pool = (uint8_t*)p;
+        g_tramp_pool_sz = (size_t)page;
+        g_tramp_used = 0;
+    }
+    if (g_tramp_used + 64 > g_tramp_pool_sz) {
+        plat_log("[v6hook] trampoline pool exhausted");
+        return 0;
+    }
+
+    uint8_t* slot = g_tramp_pool + g_tramp_used;
+    if (mprotect(g_tramp_pool, g_tramp_pool_sz, PROT_READ | PROT_WRITE) != 0) {
+        plat_log("[v6hook] mprotect RW trampoline pool failed");
+        return 0;
+    }
+    tramp_insns[4] = 0x58000050U; // ldr x16, #8
+    tramp_insns[5] = 0xD61F0200U; // br x16
+    uint64_t resume_va = (uint64_t)(uintptr_t)target + 16ULL;
+    memcpy(slot, tramp_insns, 24);
+    memcpy(slot + 24, &resume_va, 8);
+    memcpy(slot + 32, lits, 32);
+    __builtin___clear_cache((char*)slot, (char*)slot + 64);
+    if (mprotect(g_tramp_pool, g_tramp_pool_sz, PROT_READ | PROT_EXEC) != 0) {
+        plat_log("[v6hook] mprotect RX trampoline pool failed");
+        return 0;
+    }
+
+    if (!plat_patch_jmp(target, detour)) {
+        return 0;
+    }
+    g_tramp_used += 64;
+    *orig_out = (void*)slot;
+    return 1;
+}
+
 int plat_patch_ret0(void* target) {
     static const uint32_t insn[2] = { 0x52800000U, 0xD65F03C0U }; // mov w0, #0; ret
     return patch_code(target, insn, sizeof(insn));
@@ -177,6 +278,154 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     resp_buf[out_len] = '\0';
     free(raw);
     return (int)out_len;
+}
+
+static int send_all_posix(int fd, const uint8_t* data, size_t len) {
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, flags);
+        if (n <= 0) return 0;
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
+int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, uint8_t** out_body, size_t* out_len) {
+    if (out_body) *out_body = NULL;
+    if (out_len) *out_len = 0;
+    if (!path || (in_len > 0 && !in_body)) return -1;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = 3;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)g_hcfg.port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    char hdr[1024];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "POST %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/octet-stream\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        path, g_hcfg.port, in_len);
+    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr) ||
+        !send_all_posix(fd, (const uint8_t*)hdr, (size_t)hlen) ||
+        (in_len > 0 && !send_all_posix(fd, in_body, in_len))) {
+        close(fd);
+        return -1;
+    }
+
+    const size_t max_cap = 16U * 1024U * 1024U;
+    size_t cap = 8192;
+    uint8_t* raw = (uint8_t*)malloc(cap);
+    if (!raw) { close(fd); return -1; }
+
+    size_t tot = 0;
+    int hdr_parsed = 0;
+    size_t body_off = 0;
+    int status = -1;
+    int has_clen = 0;
+    size_t clen = 0;
+
+    for (;;) {
+        if (tot == cap) {
+            if (cap >= max_cap) { free(raw); close(fd); return -1; }
+            size_t next_cap = cap * 2;
+            if (next_cap > max_cap) next_cap = max_cap;
+            uint8_t* nb = (uint8_t*)realloc(raw, next_cap);
+            if (!nb) { free(raw); close(fd); return -1; }
+            raw = nb;
+            cap = next_cap;
+        }
+        ssize_t r = recv(fd, raw + tot, cap - tot, 0);
+        if (r <= 0) break;
+        tot += (size_t)r;
+
+        if (!hdr_parsed && tot >= 4) {
+            for (size_t i = 0; i + 3 < tot; i++) {
+                if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+                    size_t hdr_end = i;
+                    body_off = i + 4;
+                    hdr_parsed = 1;
+                    // Parse status code from first line
+                    size_t p = 0;
+                    while (p < hdr_end && raw[p] != ' ' && raw[p] != '\r' && raw[p] != '\n') p++;
+                    while (p < hdr_end && raw[p] == ' ') p++;
+                    if (p < hdr_end && raw[p] >= '0' && raw[p] <= '9') {
+                        int sc = 0;
+                        while (p < hdr_end && raw[p] >= '0' && raw[p] <= '9') {
+                            sc = sc * 10 + (int)(raw[p] - '0');
+                            p++;
+                        }
+                        status = sc;
+                    }
+                    // Parse Content-Length header case-insensitively
+                    size_t ls = 0;
+                    while (ls < hdr_end) {
+                        size_t le = ls;
+                        while (le < hdr_end && raw[le] != '\r' && raw[le] != '\n') le++;
+                        if (le - ls >= 15 && STRNCASECMP((const char*)(raw + ls), "Content-Length:", 15) == 0) {
+                            size_t q = ls + 15;
+                            while (q < le && (raw[q] == ' ' || raw[q] == '\t')) q++;
+                            size_t val = 0;
+                            int any = 0;
+                            while (q < le && raw[q] >= '0' && raw[q] <= '9') {
+                                any = 1;
+                                if (val > (max_cap / 10)) { val = max_cap + 1; break; }
+                                val = val * 10 + (size_t)(raw[q] - '0');
+                                q++;
+                            }
+                            if (any && val <= max_cap) {
+                                has_clen = 1;
+                                clen = val;
+                            }
+                        }
+                        ls = le;
+                        while (ls < hdr_end && (raw[ls] == '\r' || raw[ls] == '\n')) ls++;
+                    }
+                    break;
+                }
+            }
+        }
+        if (hdr_parsed && has_clen && (tot - body_off) >= clen) {
+            break;
+        }
+    }
+    close(fd);
+
+    if (!hdr_parsed || status <= 0) {
+        free(raw);
+        return -1;
+    }
+    size_t body_len = tot - body_off;
+    if (has_clen) {
+        if (body_len < clen) {
+            free(raw);
+            return -1;
+        }
+        body_len = clen;
+    }
+    if (status == 200 && body_len > 0 && out_body && out_len) {
+        if (body_off > 0) memmove(raw, raw + body_off, body_len);
+        *out_body = raw;
+        *out_len = body_len;
+        return status;
+    }
+    free(raw);
+    return status;
 }
 
 // ---- 2. Android-Specific Hook: Hide DMM Floating 'D' NavigationDrawer ----

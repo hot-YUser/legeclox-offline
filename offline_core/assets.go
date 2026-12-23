@@ -16,21 +16,50 @@ func (gs *GameState) serveMasterZip(w http.ResponseWriter, r *http.Request) {
 	meta := gs.MasterMeta
 	gs.mu.RUnlock()
 
-	zipFile := ""
 	guid := strings.TrimSuffix(name, ".zip")
-	for _, m := range meta.Languages {
+	// 1. Check if request matches an active dynamic overlay Master GUID.
+	for _, candLang := range []string{lang, "zh-TW", "en"} {
+		if candLang == "ja" {
+			continue
+		}
+		effGUID := gs.EffectiveMasterVersionGUID(candLang)
+		if strings.EqualFold(effGUID, guid) {
+			if _, ovBytes, _, err := gs.GetOrBuildOverlayMasterZip(candLang); err == nil && len(ovBytes) > 0 {
+				gs.addLog(r.Method, r.URL.Path+" -> overlay("+candLang+")", 200)
+				w.Header().Set("Content-Type", "application/zip")
+				http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(ovBytes))
+				return
+			}
+			break
+		}
+	}
+
+	zipFile := ""
+	matchedOfficialLang := ""
+	for lKey, m := range meta.Languages {
 		if strings.EqualFold(m.GUID, guid) {
 			zipFile = m.ZipFile
+			matchedOfficialLang = lKey
 			break
 		}
 	}
 	if zipFile == "" {
+		// Unqualified request (e.g. /master/master_zh_tw.zip): serve active overlay if enabled for current language.
+		if lang != "ja" {
+			if _, ovBytes, _, err := gs.GetOrBuildOverlayMasterZip(lang); err == nil && len(ovBytes) > 0 {
+				gs.addLog(r.Method, r.URL.Path+" -> overlay("+lang+")", 200)
+				w.Header().Set("Content-Type", "application/zip")
+				http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(ovBytes))
+				return
+			}
+		}
 		if m, ok := meta.Languages[lang]; ok {
 			zipFile = m.ZipFile
 		} else {
 			zipFile = "master_ja.zip"
 		}
 	}
+	_ = matchedOfficialLang
 	raw, err := gs.CoreFS.ReadFile("master", zipFile)
 	if err != nil {
 		gs.addLog(r.Method, r.URL.Path, 404)

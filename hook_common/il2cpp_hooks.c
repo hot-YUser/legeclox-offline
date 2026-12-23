@@ -29,6 +29,9 @@ fn_class_get_method_from_name p_class_get_method_from_name = NULL;
 fn_class_get_field_from_name p_class_get_field_from_name = NULL;
 fn_field_get_offset p_field_get_offset = NULL;
 fn_string_new p_string_new = NULL;
+fn_string_new_utf16 p_string_new_utf16 = NULL;
+fn_string_chars p_string_chars = NULL;
+fn_string_length p_string_length = NULL;
 fn_object_get_class p_object_get_class = NULL;
 fn_object_new p_object_new = NULL;
 fn_class_get_type p_class_get_type = NULL;
@@ -39,10 +42,13 @@ fn_go_set_active p_go_set_active = NULL;
 
 typedef void* (*fn_value_box)(void* klass, void* data);
 typedef void* (*fn_array_new)(void* elem_cls, uintptr_t len);
+typedef uint32_t (*fn_array_length)(void* arr);
 typedef void  (*fn_field_static_get_value)(void* field, void* value);
 static fn_value_box p_value_box = NULL;
 static fn_array_new p_array_new = NULL;
+static fn_array_length p_array_length = NULL;
 static fn_field_static_get_value p_field_static_get_value = NULL;
+static void* g_cls_system_byte = NULL;
 
 typedef struct {
     void* klass;
@@ -496,9 +502,122 @@ static void* hook_FileInstaller_FileInstall(void* self, void* file_path, void* e
     return NULL;
 }
 
+// ---- 2e0. Thread-Safe Scenario ID Capture & Live EVSC4.00 Binary Overlay ----
+static volatile int g_adv_id_lock = 0;
+static char g_cur_adv_id[128] = "";
+
+static void adv_id_set(const char* id) {
+    if (!id || id[0] == '\0') return;
+    while (__sync_lock_test_and_set(&g_adv_id_lock, 1)) {}
+    snprintf(g_cur_adv_id, sizeof(g_cur_adv_id), "%s", id);
+    __sync_lock_release(&g_adv_id_lock);
+}
+
+static void adv_id_get(char* out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    while (__sync_lock_test_and_set(&g_adv_id_lock, 1)) {}
+    snprintf(out, out_sz, "%s", g_cur_adv_id);
+    __sync_lock_release(&g_adv_id_lock);
+}
+
+static int is_valid_adv_id_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+}
+
+static void capture_adv_id_from_path(const char* raw_path) {
+    if (!raw_path || raw_path[0] == '\0') return;
+    char norm[512];
+    size_t len = 0;
+    for (const char* s = raw_path; *s && len + 1 < sizeof(norm); s++) {
+        norm[len++] = (*s == '\\') ? '/' : *s;
+    }
+    norm[len] = '\0';
+
+    const char* marker = NULL;
+    for (const char* p = norm; *p; p++) {
+        if (STRNCASECMP(p, "adv/scenario/", 13) == 0) {
+            marker = p + 13;
+            break;
+        }
+    }
+    if (!marker || marker[0] == '\0') return;
+
+    char id[128];
+    size_t j = 0;
+    for (const char* p = marker; *p && *p != '/' && *p != '?' && j + 1 < sizeof(id); p++) {
+        id[j++] = *p;
+    }
+    id[j] = '\0';
+
+    if (j > 11 && STRCASECMP(id + j - 11, ".evsc.bytes") == 0) {
+        j -= 11;
+        id[j] = '\0';
+    } else if (j > 5 && STRCASECMP(id + j - 5, ".evsc") == 0) {
+        j -= 5;
+        id[j] = '\0';
+    } else {
+        return; // Not an EVSC scenario asset
+    }
+    if (j == 0) return;
+    for (size_t i = 0; i < j; i++) {
+        if (!is_valid_adv_id_char(id[i])) return;
+    }
+    adv_id_set(id);
+}
+
+typedef void* (*fn_adv_load_req_text)(void* self, void* bundle_name, void* method);
+typedef uint8_t (*fn_adv_evsc_set_data)(void* self, void* binary, void* method);
+static fn_adv_load_req_text p_orig_adv_load_req_text = NULL;
+static fn_adv_evsc_set_data p_orig_adv_evsc_set_data = NULL;
+
+static void* hook_AdvBehaviourResourceDelegate_LoadRequestTextAsset(void* self, void* bundle_name, void* method) {
+    if (bundle_name) {
+        char path_buf[512];
+        il2cpp_str_to_utf8(bundle_name, path_buf, sizeof(path_buf));
+        capture_adv_id_from_path(path_buf);
+    }
+    return p_orig_adv_load_req_text ? p_orig_adv_load_req_text(self, bundle_name, method) : NULL;
+}
+
+static uint8_t hook_AdvEVSCData_setData(void* self, void* binary, void* method) {
+    void* target_bin = binary;
+    if (g_hcfg.lang[0] != '\0' && strcmp(g_hcfg.lang, "ja") != 0 &&
+        binary != NULL && g_cls_system_byte != NULL && p_array_new != NULL) {
+        char adv_id[128];
+        adv_id_get(adv_id, sizeof(adv_id));
+        if (adv_id[0] != '\0') {
+            size_t in_len = p_array_length
+                ? (size_t)p_array_length(binary)
+                : (size_t)(*(uint32_t*)((uint8_t*)binary + 24));
+            const uint8_t* in_data = (const uint8_t*)binary + 32;
+            if (in_len >= 44 && memcmp(in_data, "EVSC4.00", 8) == 0) {
+                char url[256];
+                snprintf(url, sizeof(url), "/offline/i18n/evsc?id=%s", adv_id);
+                uint8_t* out_buf = NULL;
+                size_t out_len = 0;
+                int status = plat_http_post_bin(url, in_data, in_len, &out_buf, &out_len);
+                if (status == 200 && out_buf != NULL && out_len >= 44 &&
+                    memcmp(out_buf, "EVSC4.00", 8) == 0) {
+                    void* new_arr = p_array_new(g_cls_system_byte, (uintptr_t)out_len);
+                    if (new_arr != NULL) {
+                        memcpy((uint8_t*)new_arr + 32, out_buf, out_len);
+                        target_bin = new_arr;
+                        plat_log("[v6hook] EVSC live overlay applied id=%s (%zu -> %zu B)",
+                                 adv_id, in_len, out_len);
+                    }
+                }
+                if (out_buf) free(out_buf);
+            }
+        }
+    }
+    return p_orig_adv_evsc_set_data ? p_orig_adv_evsc_set_data(self, target_bin, method) : 0;
+}
+
 static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
     while (*r == '/') r++;
     if (strchr(r, '/') == NULL) return 0;
+    capture_adv_id_from_path(r);
 
     int is_tw = (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0);
     int is_en = (strcmp(g_hcfg.lang, "en") == 0 || strcmp(g_hcfg.lang, "EN") == 0);
@@ -917,6 +1036,9 @@ void hook_common_install_all(void* il2cpp_lib) {
     p_class_get_field_from_name = (fn_class_get_field_from_name)plat_dlsym(il2cpp_lib, "il2cpp_class_get_field_from_name");
     p_field_get_offset = (fn_field_get_offset)plat_dlsym(il2cpp_lib, "il2cpp_field_get_offset");
     p_string_new = (fn_string_new)plat_dlsym(il2cpp_lib, "il2cpp_string_new");
+    p_string_new_utf16 = (fn_string_new_utf16)plat_dlsym(il2cpp_lib, "il2cpp_string_new_utf16");
+    p_string_chars = (fn_string_chars)plat_dlsym(il2cpp_lib, "il2cpp_string_chars");
+    p_string_length = (fn_string_length)plat_dlsym(il2cpp_lib, "il2cpp_string_length");
     p_object_get_class = (fn_object_get_class)plat_dlsym(il2cpp_lib, "il2cpp_object_get_class");
     p_object_new = (fn_object_new)plat_dlsym(il2cpp_lib, "il2cpp_object_new");
     p_class_get_type = (fn_class_get_type)plat_dlsym(il2cpp_lib, "il2cpp_class_get_type");
@@ -924,6 +1046,7 @@ void hook_common_install_all(void* il2cpp_lib) {
     p_runtime_invoke = (fn_runtime_invoke)plat_dlsym(il2cpp_lib, "il2cpp_runtime_invoke");
     p_value_box = (fn_value_box)plat_dlsym(il2cpp_lib, "il2cpp_value_box");
     p_array_new = (fn_array_new)plat_dlsym(il2cpp_lib, "il2cpp_array_new");
+    p_array_length = (fn_array_length)plat_dlsym(il2cpp_lib, "il2cpp_array_length");
     p_field_static_get_value = (fn_field_static_get_value)plat_dlsym(il2cpp_lib, "il2cpp_field_static_get_value");
     ingame_ui_bind_extra_symbols(il2cpp_lib);
 
@@ -1297,6 +1420,7 @@ void hook_common_install_all(void* il2cpp_lib) {
     // F1b) Cross-Platform Save-Slot PlayerPrefs Isolation + Tutorial Battle Guard
     {
         void* mscorlib_img = hook_common_find_image("mscorlib.dll");
+        g_cls_system_byte = mscorlib_img ? p_class_from_name(mscorlib_img, "System", "Byte") : NULL;
         void* enum_cls = mscorlib_img ? p_class_from_name(mscorlib_img, "System", "Enum") : NULL;
         g_mi_enum_tostring = enum_cls ? p_class_get_method_from_name(enum_cls, "ToString", 0) : NULL;
         g_cls_prefs_type = p_class_from_name(img, "Common.CommonEnum", "PlayerPrefsType");
@@ -1373,6 +1497,30 @@ void hook_common_install_all(void* il2cpp_lib) {
                 p_base_get_state && p_substate_set_state && g_mi_tmp_set_text_icp) {
                 int ok = plat_patch_jmp(*(void**)m_init, (void*)hook_ItemConsumptionPopup_Initialize);
                 plat_log("[v6hook] Hooked ItemConsumptionPopupBehaviour.Initialize (%s) ok=%d", g_hcfg.lang, ok);
+            }
+        }
+    }
+
+    // F1d) Live Scenario EVSC4.00 Overlay (AdvBehaviourResourceDelegate.LoadRequestTextAsset + AdvEVSCData.setData)
+    {
+        void* abrd_cls = p_class_from_name(img, "Common", "AdvBehaviourResourceDelegate");
+        if (abrd_cls) {
+            void* m_lrta = p_class_get_method_from_name(abrd_cls, "LoadRequestTextAsset", 1);
+            if (m_lrta && *(void**)m_lrta) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_lrta, (void*)hook_AdvBehaviourResourceDelegate_LoadRequestTextAsset, &orig);
+                if (ok && orig) p_orig_adv_load_req_text = (fn_adv_load_req_text)orig;
+                plat_log("[v6hook] Hooked AdvBehaviourResourceDelegate.LoadRequestTextAsset(1) ok=%d", ok);
+            }
+        }
+        void* evsc_cls = p_class_from_name(img, "Adventure", "AdvEVSCData");
+        if (evsc_cls && g_cls_system_byte && p_array_new) {
+            void* m_sd = p_class_get_method_from_name(evsc_cls, "setData", 1);
+            if (m_sd && *(void**)m_sd) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_sd, (void*)hook_AdvEVSCData_setData, &orig);
+                if (ok && orig) p_orig_adv_evsc_set_data = (fn_adv_evsc_set_data)orig;
+                plat_log("[v6hook] Hooked Adventure.AdvEVSCData.setData(1) ok=%d", ok);
             }
         }
     }

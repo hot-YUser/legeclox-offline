@@ -23,6 +23,10 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		gs.handleConsoleGachaAPI(w, r)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/console/api/translations/") {
+		gs.handleTranslationsConsoleAPI(w, r)
+		return
+	}
 	if r.URL.Path == "/console/api/save/inspector" ||
 		r.URL.Path == "/console/api/save/catalog" ||
 		r.URL.Path == "/console/api/save/mutate" ||
@@ -99,6 +103,9 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		if gs.Packs != nil {
 			out["packs"] = gs.Packs.Status()
 		}
+		trStatus := gs.TranslationStatus()
+		out["translation_mode"] = trStatus.Mode
+		out["translations"] = trStatus
 		writeJSON(w, 200, out)
 
 	case "/console/api/locales":
@@ -152,11 +159,21 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		nc.ShowAllGachas = true
 		nc.UnlimitedStamina = true
 		nc.ShowConsoleShortcut = false
+		nc.TranslationMode = normalizeTranslationMode(nc.TranslationMode)
+		prevLang := gs.Cfg.Language
+		prevTMode := gs.Cfg.TranslationMode
 		gs.Cfg = nc
+		if prevLang != nc.Language || prevTMode != nc.TranslationMode {
+			gs.invalidateTranslationCachesLocked()
+		}
 		gs.syncDefaultPlayerNameLocked()
 		_ = gs.saveConfigLocked()
 		gs.writeHookIniLocked()
+		mgr := gs.I18n
 		gs.mu.Unlock()
+		if mgr != nil && (prevLang != nc.Language || prevTMode != nc.TranslationMode) {
+			mgr.Reload(nc.Language)
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "config": nc})
 
 	case "/console/api/save/reset":

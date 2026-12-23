@@ -1,6 +1,7 @@
 package com.legeclo.offline.ui
 
 import android.app.Application
+import android.content.ContentResolver
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -10,7 +11,10 @@ import com.legeclo.offline.OfflineConfig
 import com.legeclo.offline.ui.model.ConsoleAction
 import com.legeclo.offline.ui.model.ConsoleJsonParser
 import com.legeclo.offline.ui.model.ConsoleRoute
+import com.legeclo.offline.ui.model.ConsoleStatus
 import com.legeclo.offline.ui.model.ConsoleUiState
+import com.legeclo.offline.ui.model.TranslationsStatus
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -73,6 +77,17 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                 repo.postJson("/console/api/packs/cancel", JSONObject())
                 "msg_saved"
             }
+            is ConsoleAction.SetTranslationMode,
+            ConsoleAction.SyncTranslations,
+            ConsoleAction.RefreshTranslations,
+            is ConsoleAction.ImportTranslation,
+            -> launchTranslationAction(
+                scope = viewModelScope,
+                stateFlow = _state,
+                repo = repo,
+                resolver = getApplication<Application>().contentResolver,
+                action = action,
+            )
             is ConsoleAction.MutateSave -> runSaveMutation(
                 path = "/console/api/save/mutate",
                 body = JSONObject()
@@ -253,6 +268,113 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         const val CORE_READY_TIMEOUT_MS = 8000
         const val PACK_POLL_INTERVAL_MS = 1000L
     }
+}
+
+private const val TRANS_HTTP_OK = 200
+private const val ERR_COMMUNITY_URL_NOT_CONFIGURED = "COMMUNITY_URL_NOT_CONFIGURED"
+
+private data class TranslationOutcome(
+    val translations: TranslationsStatus? = null,
+    val messageKey: String? = null,
+    val messageDetail: String = "",
+    val isRawError: Boolean = false,
+)
+
+private fun launchTranslationAction(
+    scope: CoroutineScope,
+    stateFlow: MutableStateFlow<ConsoleUiState>,
+    repo: ConsoleRepository,
+    resolver: ContentResolver,
+    action: ConsoleAction,
+) {
+    val showBusy = action !is ConsoleAction.RefreshTranslations
+    scope.launch {
+        if (showBusy) stateFlow.update { it.copy(busy = true) }
+        val outcome = withContext(Dispatchers.IO) {
+            executeTranslationAction(
+                repo = repo,
+                resolver = resolver,
+                action = action,
+                curStatus = stateFlow.value.status,
+            )
+        }
+        stateFlow.update { cur ->
+            val nextStatus = outcome.translations?.let { tr ->
+                cur.status.copy(translationMode = tr.mode, translations = tr)
+            } ?: cur.status
+            val msg = formatTranslationMessage(cur, outcome)
+            cur.copy(
+                busy = if (showBusy) false else cur.busy,
+                status = nextStatus,
+                snackbarMessage = msg ?: cur.snackbarMessage,
+            )
+        }
+    }
+}
+
+private fun executeTranslationAction(
+    repo: ConsoleRepository,
+    resolver: ContentResolver,
+    action: ConsoleAction,
+    curStatus: ConsoleStatus,
+): TranslationOutcome = if (action is ConsoleAction.RefreshTranslations) {
+    TranslationOutcome(
+        translations = repo.fetchTranslationsStatus(curStatus.config.language, curStatus.translationMode),
+    )
+} else {
+    try {
+        val res = repo.performTranslationRequest(action, resolver)
+        mapTranslationResponse(action, curStatus.config.language, res)
+    } catch (e: IOException) {
+        mapTranslationFailure(action, e.message.orEmpty())
+    } catch (e: SecurityException) {
+        mapTranslationFailure(action, e.message.orEmpty())
+    } catch (e: JSONException) {
+        mapTranslationFailure(action, e.message.orEmpty())
+    }
+}
+
+private fun mapTranslationResponse(
+    action: ConsoleAction,
+    lang: String,
+    res: com.legeclo.offline.CoreApiClient.HttpResult?,
+): TranslationOutcome {
+    val errCode = res?.json?.optString("error").orEmpty()
+    return when {
+        res != null && res.statusCode == TRANS_HTTP_OK -> {
+            val fallbackMode = (action as? ConsoleAction.SetTranslationMode)?.mode.orEmpty()
+            val tr = ConsoleJsonParser.parseTranslations(res.json, lang, fallbackMode)
+            val okKey = when (action) {
+                is ConsoleAction.SetTranslationMode -> "msg_trans_mode_updated"
+                ConsoleAction.SyncTranslations -> "msg_trans_sync_ok"
+                is ConsoleAction.ImportTranslation -> "msg_trans_import_ok"
+                else -> null
+            }
+            TranslationOutcome(translations = tr, messageKey = okKey)
+        }
+        action is ConsoleAction.SyncTranslations && errCode == ERR_COMMUNITY_URL_NOT_CONFIGURED ->
+            TranslationOutcome(messageKey = "msg_trans_sync_unconfigured")
+        else -> {
+            val detail = errCode.ifEmpty { res?.let { "Error ${it.statusCode}" }.orEmpty() }
+            mapTranslationFailure(action, detail)
+        }
+    }
+}
+
+private fun mapTranslationFailure(action: ConsoleAction, detail: String): TranslationOutcome = when (action) {
+    ConsoleAction.SyncTranslations -> TranslationOutcome(messageKey = "msg_trans_sync_err", messageDetail = detail)
+    is ConsoleAction.ImportTranslation -> TranslationOutcome(
+        messageKey = "msg_trans_import_err",
+        messageDetail = detail,
+    )
+    else -> TranslationOutcome(messageDetail = detail.ifEmpty { "Error" }, isRawError = true)
+}
+
+private fun formatTranslationMessage(state: ConsoleUiState, outcome: TranslationOutcome): String? = when {
+    outcome.isRawError -> outcome.messageDetail.ifEmpty { null }
+    outcome.messageKey == null -> null
+    outcome.messageDetail.isNotEmpty() -> "${state.t(outcome.messageKey)}: ${outcome.messageDetail}"
+    else -> state.t(outcome.messageKey)
 }
 
 private fun applyPostActionState(state: ConsoleUiState, action: ConsoleAction): ConsoleUiState =

@@ -143,6 +143,8 @@ func (c *CoreDataFS) zipCandidates(category, rel string) []string {
 	)
 	if category == "locales" {
 		cands = append(cands, "locales/"+rel)
+	} else if category == "translations" {
+		cands = append(cands, "translations/"+rel, "generated/translations/"+rel)
 	} else {
 		cands = append(cands, "generated/"+category+"/"+rel)
 	}
@@ -168,8 +170,16 @@ func (c *CoreDataFS) existsExact(category, rel string) bool {
 		}
 		return false
 	}
-	st, err := os.Stat(c.dirPath(category, rel))
-	return err == nil && !st.IsDir()
+	if st, err := os.Stat(c.dirPath(category, rel)); err == nil && !st.IsDir() {
+		return true
+	}
+	if category == "translations" {
+		alt := filepath.Join(c.dirRoot, "translations", filepath.FromSlash(rel))
+		if st, err := os.Stat(alt); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *CoreDataFS) readExact(category, rel string) ([]byte, error) {
@@ -186,7 +196,11 @@ func (c *CoreDataFS) readExact(category, rel string) ([]byte, error) {
 		}
 		return nil, os.ErrNotExist
 	}
-	return os.ReadFile(c.dirPath(category, rel))
+	b, err := os.ReadFile(c.dirPath(category, rel))
+	if err == nil || category != "translations" {
+		return b, err
+	}
+	return os.ReadFile(filepath.Join(c.dirRoot, "translations", filepath.FromSlash(rel)))
 }
 
 func gunzipBytes(raw []byte) ([]byte, error) {

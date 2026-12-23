@@ -145,6 +145,15 @@ def build_core_data_zip(out_zip: Path):
         for lang in ("ja", "zh-TW", "en", "zh-CN"):
             zf.write(l_dir / lang / "console.json", f"offline_locales/{lang}/console.json")
 
+        # Optional bundled translation packs (already gzipped -> ZIP_STORED)
+        tr_dir = REPO / "generated" / "translations"
+        if tr_dir.is_dir():
+            tr_files = sorted(p for p in tr_dir.glob("*.lctrans.gz") if p.is_file())
+            for fp in tr_files:
+                zf.write(fp, f"translations/{fp.name}", compress_type=zipfile.ZIP_STORED)
+            if tr_files:
+                print(f"[win] Bundled {len(tr_files)} translation pack(s) into core_data.zip/translations/", flush=True)
+
     tmp.replace(out_zip)
     print(f"[win] Packed {out_zip} ({out_zip.stat().st_size:,} B)", flush=True)
 

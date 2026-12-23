@@ -126,14 +126,11 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
-	case p == "master_data/get_version":
+	case p == "master_data/get_version" || p == "master/check":
 		gs.mu.RLock()
 		lang := gs.langKey(gs.Cfg.Language)
-		guid := "60000000-0000-4000-8000-000000000001"
-		if m, ok := gs.MasterMeta.Languages[lang]; ok && m.GUID != "" {
-			guid = m.GUID
-		}
 		gs.mu.RUnlock()
+		guid := gs.EffectiveMasterVersionGUID(lang)
 		writeJSON(w, 200, map[string]any{"result": map[string]any{"MasterDataVersionGuid": guid}})
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return

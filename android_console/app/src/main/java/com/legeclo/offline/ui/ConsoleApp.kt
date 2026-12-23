@@ -79,13 +79,25 @@ fun ConsoleApp(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val latestClearSnackbar by rememberUpdatedState(onClearSnackbar)
+    val latestOnAction by rememberUpdatedState(onAction)
     var showNewSlotSheet by remember { mutableStateOf(false) }
+    var observedGameLang by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage
         if (!msg.isNullOrEmpty()) {
             snackbarHostState.showSnackbar(msg)
             latestClearSnackbar()
+        }
+    }
+
+    LaunchedEffect(uiState.status.coreReady, uiState.status.config.language) {
+        if (uiState.status.coreReady) {
+            val lang = uiState.status.config.language
+            if (observedGameLang != null && observedGameLang != lang) {
+                latestOnAction(ConsoleAction.RefreshTranslations)
+            }
+            observedGameLang = lang
         }
     }
 
@@ -216,6 +228,7 @@ private fun MainTabContent(
                 onLaunchGame = host.onLaunchGame,
                 onOpenSaveEditor = { onAction(ConsoleAction.OpenSaveEditor(null)) },
                 onSelectGameLang = host.onGameLanguageChanged,
+                onSelectTranslationMode = { onAction(ConsoleAction.SetTranslationMode(it)) },
                 onSelectSlot = { onAction(ConsoleAction.SelectSlot(it)) },
                 onToggleEconomy = { id, eco -> onAction(ConsoleAction.ToggleEconomy(id, eco)) },
                 onNewSlotClick = onShowNewSlotSheet,
@@ -241,6 +254,8 @@ private fun MainTabContent(
                     onAction(ConsoleAction.UpdateConfig { put("auto_download", enabled) })
                 },
                 onDownloadPacks = { onAction(ConsoleAction.StartPackDownload(it)) },
+                onSyncTranslations = { onAction(ConsoleAction.SyncTranslations) },
+                onImportTranslation = host.onImportTranslation,
             )
         }
     }

@@ -201,6 +201,8 @@ body{
 .seg-btn:last-child{border-right:none}
 .seg-btn.active{background:var(--secondary-container);color:var(--on-secondary-container)}
 .seg-btn.active::before{content:"\2713  ";font-weight:700}
+.trans-wrap{margin-top:12px}
+.trans-cov{margin-top:8px;font-size:12px;color:var(--on-surface-variant);font-variant-numeric:tabular-nums}
 .ico{width:20px;height:20px;fill:currentColor;display:block}
 
 /* Chips */
@@ -392,6 +394,14 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;list-style:none}
         <button class="seg-btn" data-lang="zh-TW" onclick="setGameLang('zh-TW')" data-i18n="lang_zh_tw">繁體中文</button>
         <button class="seg-btn" data-lang="en" onclick="setGameLang('en')" data-i18n="lang_en">English</button>
       </div>
+      <div id="trans-mode-wrap" class="trans-wrap" style="display:none">
+        <div class="seg-row" id="trans-mode-seg">
+          <button class="seg-btn" data-tmode="official" onclick="setTransMode('official')" data-i18n="trans_mode_official">僅官方</button>
+          <button class="seg-btn" data-tmode="community" onclick="setTransMode('community')" data-i18n="trans_mode_community">官方＋人工</button>
+          <button class="seg-btn" data-tmode="ai" onclick="setTransMode('ai')" data-i18n="trans_mode_ai">＋AI機翻</button>
+        </div>
+        <div class="trans-cov" id="trans-cov-line" style="display:none"></div>
+      </div>
       <div class="small" style="margin-top:10px" data-i18n="btn_restart_notice"></div>
     </div>
 
@@ -437,6 +447,32 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;list-style:none}
           <span class="switch-track"></span>
         </label>
       </div>
+    </div>
+
+    <div class="card" id="trans-packs-card">
+      <div class="slider-head" style="margin-bottom:4px">
+        <div class="card-title" style="margin:0" data-i18n="section_translation_packs">翻譯包</div>
+        <span class="tag" id="trans-lang-tag" style="display:none"></span>
+      </div>
+      <div class="list-item">
+        <div class="list-main">
+          <div class="list-title" data-i18n="label_trans_ai_pack">AI 機翻包</div>
+          <div class="list-sub" id="trans-ai-sub" style="display:none"></div>
+        </div>
+        <span class="tag" id="trans-ai-tag">-</span>
+      </div>
+      <div class="list-item">
+        <div class="list-main">
+          <div class="list-title" data-i18n="label_trans_community_pack">社群人工包</div>
+          <div class="list-sub" id="trans-comm-sub" style="display:none"></div>
+        </div>
+        <span class="tag" id="trans-comm-tag">-</span>
+      </div>
+      <div class="btn-row-grow" style="margin-top:12px">
+        <button class="btn btn-tonal btn-sm" id="btn-trans-sync" onclick="syncCommunityTrans()" data-i18n="btn_trans_sync">檢查社群翻譯更新</button>
+        <button class="btn btn-outlined btn-sm" id="btn-trans-import" onclick="triggerImportTrans()" data-i18n="btn_trans_import">匯入翻譯檔</button>
+      </div>
+      <input type="file" id="importTransFile" accept=".gz,.json" style="display:none" onchange="doImportTransFile(event)">
     </div>
 
     <div class="card">
@@ -783,7 +819,7 @@ details summary{cursor:pointer;font-weight:600;padding:6px 0;list-style:none}
 <div class="snackbar" id="snackbar"></div>
 
 <script>
-let ST = null, I18N = {}, INSP = null, CAT = null;
+let ST = null, I18N = {}, INSP = null, CAT = null, TR = null;
 let ACTIVE_VIEW = 'home';
 let ED_SLOT_ID = '', ED_PART = 1, ED_ITEM_GROUP = 'all';
 let IMPORT_TARGET_SLOT = '', PRESET_MODE_ACTION = 'create', PRESET_TARGET_SLOT = '';
@@ -840,10 +876,25 @@ async function apiPost(url, obj){
   return {status: r.status, data};
 }
 
+async function fetchTranslationsSafe(){
+  try {
+    const r = await fetch('/console/api/translations/status');
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (_e) {
+    return null;
+  }
+}
+
 async function loadAll(){
   ST = await apiGet('/console/api/status');
   const cl = (ST.config && ST.config.console_lang) || 'auto';
   I18N = await apiGet('/console/api/locales?lang=' + encodeURIComponent(cl));
+  TR = (ST && ST.translations) || null;
+  const curLang = (ST && ST.config && ST.config.language) || 'ja';
+  if (!TR || (TR.language && TR.language !== curLang)) {
+    TR = (await fetchTranslationsSafe()) || TR;
+  }
   applyI18n();
   renderStatus();
 }
@@ -893,7 +944,134 @@ function renderStatus(){
   document.getElementById('diag-logs').innerHTML = (ST.logs || []).slice(-30).reverse().map(l =>
     '<div>[' + esc(l.time) + '] ' + esc(l.method) + ' ' + esc(l.path) + ' -> ' + l.status + '</div>'
   ).join('');
+  renderTranslations();
   renderPacks(ST.packs);
+}
+
+function packTotalEntries(p){
+  if (!p) return 0;
+  return (p.scenario_lines || 0) + (p.master_cells || 0) + (p.gacha_fields || 0);
+}
+
+function formatPackSub(p){
+  if (!p || !p.installed) return '';
+  const n = packTotalEntries(p).toLocaleString('en-US');
+  const entries = t('trans_pack_entries', '{n} 條').replace('{n}', n);
+  return p.version ? (p.version + ' · ' + entries) : entries;
+}
+
+function renderTranslations(){
+  const lang = (ST && ST.config && ST.config.language) || 'ja';
+  const showMode = (lang === 'zh-TW' || lang === 'en');
+  const wrap = document.getElementById('trans-mode-wrap');
+  if (wrap) wrap.style.display = showMode ? 'block' : 'none';
+  const activeMode = (TR && (TR.mode || TR.configured_mode)) || (ST && ST.translation_mode) || 'official';
+  document.querySelectorAll('#trans-mode-seg .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.tmode === activeMode);
+  });
+  const covEl = document.getElementById('trans-cov-line');
+  if (covEl) {
+    if (showMode && TR && TR.coverage) {
+      const cov = TR.coverage;
+      const off = Number(cov.official_pct || 0).toFixed(1);
+      const hum = Number(cov.human_entries || 0).toLocaleString('en-US');
+      const ai = Number(cov.ai_entries || 0).toLocaleString('en-US');
+      covEl.textContent = t('trans_coverage_line', '官方 {official}% · 人工 {human} · AI {ai}')
+        .replace('{official}', off).replace('{human}', hum).replace('{ai}', ai);
+      covEl.style.display = 'block';
+    } else {
+      covEl.style.display = 'none';
+    }
+  }
+  const langTag = document.getElementById('trans-lang-tag');
+  if (langTag) {
+    if (showMode) { langTag.textContent = lang; langTag.style.display = 'inline-flex'; }
+    else { langTag.style.display = 'none'; }
+  }
+  const aiP = TR && TR.ai_pack;
+  const commP = TR && TR.community_pack;
+  const aiInst = !!(aiP && aiP.installed);
+  const commInst = !!(commP && commP.installed);
+  const aiTag = document.getElementById('trans-ai-tag');
+  aiTag.textContent = aiInst ? t('trans_pack_installed', '已安裝') : t('trans_pack_uninstalled', '未安裝');
+  aiTag.className = 'tag ' + (aiInst ? 'tag-ok' : '');
+  const aiSub = document.getElementById('trans-ai-sub');
+  aiSub.textContent = formatPackSub(aiP);
+  aiSub.style.display = aiInst ? 'block' : 'none';
+
+  const commTag = document.getElementById('trans-comm-tag');
+  commTag.textContent = commInst ? t('trans_pack_installed', '已安裝') : t('trans_pack_uninstalled', '未安裝');
+  commTag.className = 'tag ' + (commInst ? 'tag-ok' : '');
+  const commSub = document.getElementById('trans-comm-sub');
+  commSub.textContent = formatPackSub(commP);
+  commSub.style.display = commInst ? 'block' : 'none';
+}
+
+async function setTransMode(mode){
+  const curMode = (TR && (TR.mode || TR.configured_mode)) || (ST && ST.translation_mode) || '';
+  if (mode === curMode) return;
+  const {status, data} = await apiPost('/console/api/translations/mode', {mode});
+  if (status === 200) {
+    TR = data;
+    if (ST) { ST.translations = data; ST.translation_mode = data.mode || mode; }
+    renderTranslations();
+    snack(t('msg_trans_mode_updated', '已切換翻譯來源，重啟遊戲後生效'));
+  } else {
+    snack((data && data.error) || ('Error ' + status));
+  }
+}
+
+async function syncCommunityTrans(){
+  const btn = document.getElementById('btn-trans-sync');
+  if (btn) btn.disabled = true;
+  try {
+    const {status, data} = await apiPost('/console/api/translations/sync', {});
+    if (status === 200) {
+      TR = data;
+      if (ST) { ST.translations = data; ST.translation_mode = data.mode || ST.translation_mode; }
+      renderTranslations();
+      snack(t('msg_trans_sync_ok', '已更新社群翻譯包'));
+    } else if (data && data.error === 'COMMUNITY_URL_NOT_CONFIGURED') {
+      snack(t('msg_trans_sync_unconfigured', '社群翻譯平台尚未設定'));
+    } else {
+      const detail = data && data.error ? (': ' + data.error) : '';
+      snack(t('msg_trans_sync_err', '社群翻譯更新失敗') + detail);
+    }
+  } catch (_e) {
+    snack(t('msg_trans_sync_err', '社群翻譯更新失敗'));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function triggerImportTrans(){ document.getElementById('importTransFile').click(); }
+async function doImportTransFile(ev){
+  const f = ev.target.files[0]; ev.target.value = '';
+  if (!f) return;
+  const btn = document.getElementById('btn-trans-import');
+  if (btn) btn.disabled = true;
+  try {
+    const buf = await f.arrayBuffer();
+    const r = await fetch('/console/api/translations/import?layer=community', {
+      method:'POST',
+      headers:{'Content-Type':'application/octet-stream'},
+      body:buf
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok) {
+      TR = data;
+      if (ST) { ST.translations = data; ST.translation_mode = data.mode || ST.translation_mode; }
+      renderTranslations();
+      snack(t('msg_trans_import_ok', '已匯入翻譯檔，重啟遊戲後生效'));
+    } else {
+      const detail = data && data.error ? (': ' + data.error) : '';
+      snack(t('msg_trans_import_err', '翻譯檔匯入失敗') + detail);
+    }
+  } catch (_e) {
+    snack(t('msg_trans_import_err', '翻譯檔匯入失敗'));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function modeLabel(m){
@@ -990,7 +1168,11 @@ async function saveConfig(patch){
   else if (v === 'settings') openSettings();
 }); }
 }
-async function setGameLang(lang){ await saveConfig({language: lang}); }
+async function setGameLang(lang){
+  await saveConfig({language: lang});
+  const fresh = await fetchTranslationsSafe();
+  if (fresh) { TR = fresh; renderTranslations(); }
+}
 async function switchConsoleLang(lang){ await saveConfig({console_lang: lang}); }
 function openSettings(){ openModal('modal-settings'); }
 

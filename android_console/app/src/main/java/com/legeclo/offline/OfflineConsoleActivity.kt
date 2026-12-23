@@ -44,6 +44,14 @@ class OfflineConsoleActivity : ComponentActivity() {
         }
     }
 
+    private val importTranslationLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.dispatch(ConsoleAction.ImportTranslation(uri))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -55,6 +63,7 @@ class OfflineConsoleActivity : ComponentActivity() {
             onLaunchGame = ::launchUnityGame,
             onExportSlot = ::startExportSlot,
             onImportSlot = ::startImportSlot,
+            onImportTranslation = ::startImportTranslation,
             onGameLanguageChanged = ::changeGameLanguage,
         )
 
@@ -107,6 +116,10 @@ class OfflineConsoleActivity : ComponentActivity() {
     private fun startImportSlot(slotId: String) {
         pendingImportSlotId = slotId
         importLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+    }
+
+    private fun startImportTranslation() {
+        importTranslationLauncher.launch(arrayOf("*/*"))
     }
 
     private fun changeGameLanguage(langCode: String) {

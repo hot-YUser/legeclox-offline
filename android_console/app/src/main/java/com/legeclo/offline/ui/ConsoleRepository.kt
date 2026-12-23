@@ -11,7 +11,10 @@ import com.legeclo.offline.ui.model.EditorCatalogData
 import com.legeclo.offline.ui.model.OfflineConfigData
 import com.legeclo.offline.ui.model.PacksStatus
 import com.legeclo.offline.ui.model.SaveInspector
+import com.legeclo.offline.ui.model.TranslationsStatus
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
 
 private const val EXPORT_TIMEOUT_MS = 15_000
@@ -25,7 +28,56 @@ internal class ConsoleRepository(private val port: Int) {
             port,
             "/console/api/locales?lang=" + URLEncoder.encode(cl, "UTF-8"),
         )
-        return ConsoleJsonParser.parseStatus(st, hasPerm) to ConsoleJsonParser.parseI18n(loc)
+        var parsed = ConsoleJsonParser.parseStatus(st, hasPerm)
+        val needTransFetch = !parsed.translations.loaded ||
+            parsed.translations.language != parsed.config.language
+        if (needTransFetch) {
+            val tr = fetchTranslationsStatus(parsed.config.language, parsed.translationMode)
+            if (tr != null) {
+                parsed = parsed.copy(translationMode = tr.mode, translations = tr)
+            }
+        }
+        return parsed to ConsoleJsonParser.parseI18n(loc)
+    }
+
+    fun fetchTranslationsStatus(fallbackLang: String, fallbackMode: String = ""): TranslationsStatus? =
+        try {
+            val obj = CoreApiClient.getJson(port, "/console/api/translations/status")
+            ConsoleJsonParser.parseTranslations(obj, fallbackLang, fallbackMode)
+        } catch (_: IOException) {
+            null
+        } catch (_: JSONException) {
+            null
+        }
+
+    fun performTranslationRequest(
+        action: ConsoleAction,
+        resolver: ContentResolver,
+    ): CoreApiClient.HttpResult? = when (action) {
+        is ConsoleAction.SetTranslationMode -> CoreApiClient.postJsonWithStatus(
+            port,
+            "/console/api/translations/mode",
+            JSONObject().put("mode", action.mode).toString(),
+        )
+        ConsoleAction.SyncTranslations -> CoreApiClient.postJsonWithStatus(
+            port,
+            "/console/api/translations/sync",
+            "{}",
+        )
+        is ConsoleAction.ImportTranslation -> {
+            val bytes = resolver.openInputStream(action.uri)?.use { it.readBytes() }
+            if (bytes == null) {
+                null
+            } else {
+                CoreApiClient.postRawBytesWithStatus(
+                    port,
+                    "/console/api/translations/import?layer=community",
+                    bytes,
+                    "application/octet-stream",
+                )
+            }
+        }
+        else -> null
     }
 
     fun fetchPacks(): PacksStatus =
