@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <elf.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <link.h>
@@ -229,9 +230,51 @@ void plat_open_console(void) {
     }
 }
 
+static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int get_cfg_port(void) {
+    pthread_mutex_lock(&g_cfg_mu);
+    int port = g_hcfg.port;
+    pthread_mutex_unlock(&g_cfg_mu);
+    return port;
+}
+
+static int send_all_posix(int fd, const void* buf, size_t len) {
+    const uint8_t* data = (const uint8_t*)buf;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, flags);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
+static int parse_http_status_code(const char* raw, size_t hdr_len) {
+    size_t p = 0;
+    while (p < hdr_len && raw[p] != ' ' && raw[p] != '\r' && raw[p] != '\n') p++;
+    while (p < hdr_len && raw[p] == ' ') p++;
+    if (p >= hdr_len || raw[p] < '0' || raw[p] > '9') return -1;
+    int sc = 0;
+    while (p < hdr_len && raw[p] >= '0' && raw[p] <= '9') {
+        sc = sc * 10 + (int)(raw[p] - '0');
+        p++;
+    }
+    return sc;
+}
+
 int plat_http_local(const char* method, const char* path, const char* body_json, char* resp_buf, size_t resp_cap) {
-    if (!resp_buf || resp_cap == 0) return -1;
+    if (!method || !path || !resp_buf || resp_cap == 0) return -1;
     resp_buf[0] = '\0';
+    int port = get_cfg_port();
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct timeval tv;
@@ -243,7 +286,7 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)g_hcfg.port);
+    addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
         close(fd);
@@ -252,10 +295,14 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     size_t blen = body_json ? strlen(body_json) : 0;
     char req[2048];
     int n = snprintf(req, sizeof(req),
-        "%s %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
-        method, path, g_hcfg.port, blen);
-    if (n > 0) (void)send(fd, req, (size_t)n, 0);
-    if (blen > 0) (void)send(fd, body_json, blen, 0);
+        "%s %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        method, path, port, blen);
+    if (n <= 0 || (size_t)n >= sizeof(req) ||
+        !send_all_posix(fd, req, (size_t)n) ||
+        (blen > 0 && !send_all_posix(fd, body_json, blen))) {
+        close(fd);
+        return -1;
+    }
 
     size_t cap = resp_cap + 2048;
     char* raw = (char*)malloc(cap);
@@ -263,7 +310,11 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     size_t tot = 0;
     while (tot + 1 < cap) {
         ssize_t r = recv(fd, raw + tot, cap - 1 - tot, 0);
-        if (r <= 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
         tot += (size_t)r;
     }
     raw[tot] = '\0';
@@ -271,8 +322,13 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
 
     char* body = strstr(raw, "\r\n\r\n");
     if (!body) { free(raw); return -1; }
+    int status = parse_http_status_code(raw, (size_t)(body - raw));
+    if (status < 200 || status >= 300) {
+        free(raw);
+        return -1;
+    }
     body += 4;
-    size_t out_len = strlen(body);
+    size_t out_len = tot - (size_t)(body - raw);
     if (out_len >= resp_cap) out_len = resp_cap - 1;
     memcpy(resp_buf, body, out_len);
     resp_buf[out_len] = '\0';
@@ -280,25 +336,12 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     return (int)out_len;
 }
 
-static int send_all_posix(int fd, const uint8_t* data, size_t len) {
-    int flags = 0;
-#ifdef MSG_NOSIGNAL
-    flags = MSG_NOSIGNAL;
-#endif
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = send(fd, data + sent, len - sent, flags);
-        if (n <= 0) return 0;
-        sent += (size_t)n;
-    }
-    return 1;
-}
-
 int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, uint8_t** out_body, size_t* out_len) {
     if (out_body) *out_body = NULL;
     if (out_len) *out_len = 0;
     if (!path || (in_len > 0 && !in_body)) return -1;
 
+    int port = get_cfg_port();
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct timeval tv;
@@ -310,7 +353,7 @@ int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)g_hcfg.port);
+    addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
         close(fd);
@@ -320,9 +363,9 @@ int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, 
     char hdr[1024];
     int hlen = snprintf(hdr, sizeof(hdr),
         "POST %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/octet-stream\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        path, g_hcfg.port, in_len);
+        path, port, in_len);
     if (hlen <= 0 || (size_t)hlen >= sizeof(hdr) ||
-        !send_all_posix(fd, (const uint8_t*)hdr, (size_t)hlen) ||
+        !send_all_posix(fd, hdr, (size_t)hlen) ||
         (in_len > 0 && !send_all_posix(fd, in_body, in_len))) {
         close(fd);
         return -1;
@@ -351,7 +394,11 @@ int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, 
             cap = next_cap;
         }
         ssize_t r = recv(fd, raw + tot, cap - tot, 0);
-        if (r <= 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
         tot += (size_t)r;
 
         if (!hdr_parsed && tot >= 4) {
@@ -361,17 +408,7 @@ int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, 
                     body_off = i + 4;
                     hdr_parsed = 1;
                     // Parse status code from first line
-                    size_t p = 0;
-                    while (p < hdr_end && raw[p] != ' ' && raw[p] != '\r' && raw[p] != '\n') p++;
-                    while (p < hdr_end && raw[p] == ' ') p++;
-                    if (p < hdr_end && raw[p] >= '0' && raw[p] <= '9') {
-                        int sc = 0;
-                        while (p < hdr_end && raw[p] >= '0' && raw[p] <= '9') {
-                            sc = sc * 10 + (int)(raw[p] - '0');
-                            p++;
-                        }
-                        status = sc;
-                    }
+                    status = parse_http_status_code((const char*)raw, hdr_end);
                     // Parse Content-Length header case-insensitively
                     size_t ls = 0;
                     while (ls < hdr_end) {
@@ -699,17 +736,30 @@ JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_armUnityInit(
             (*env)->ExceptionClear(env);
         }
     }
+    char lang_buf[sizeof(g_hcfg.lang)] = "";
+    char ext_buf[sizeof(g_hcfg.assets_root)] = "";
+    apply_str_arg(env, lang, lang_buf, sizeof(lang_buf), 0);
+    apply_str_arg(env, extDir, ext_buf, sizeof(ext_buf), 1);
+    lang_buf[sizeof(lang_buf) - 1] = '\0';
+    ext_buf[sizeof(ext_buf) - 1] = '\0';
+
+    char lang_snap[sizeof(g_hcfg.lang)] = "";
+    pthread_mutex_lock(&g_cfg_mu);
     snprintf(g_hcfg.platform, sizeof(g_hcfg.platform), "dgs");
     if (port > 0 && port < 65536) g_hcfg.port = (int)port;
-    apply_str_arg(env, lang, g_hcfg.lang, sizeof(g_hcfg.lang), 0);
-    apply_str_arg(env, extDir, g_hcfg.assets_root, sizeof(g_hcfg.assets_root), 1);
-    snprintf(g_hcfg.archive_dir, sizeof(g_hcfg.archive_dir), "%s", g_hcfg.assets_root);
+    if (lang_buf[0] != '\0') memcpy(g_hcfg.lang, lang_buf, sizeof(g_hcfg.lang));
+    if (ext_buf[0] != '\0') {
+        memcpy(g_hcfg.assets_root, ext_buf, sizeof(g_hcfg.assets_root));
+        memcpy(g_hcfg.archive_dir, ext_buf, sizeof(g_hcfg.archive_dir));
+    }
     g_hcfg.hide_red_dots = hideRedDots ? 1 : 0;
     g_hcfg.skip_opening_movie = skipOpeningMovie ? 1 : 0;
+    memcpy(lang_snap, g_hcfg.lang, sizeof(lang_snap));
+    pthread_mutex_unlock(&g_cfg_mu);
 
     if (hook_common_is_installed()) {
         plat_log("[v6hook] Hooks already installed; refreshed runtime config lang=%s hide_red_dots=%d skip_op=%d",
-                 g_hcfg.lang, g_hcfg.hide_red_dots, g_hcfg.skip_opening_movie);
+                 lang_snap, hideRedDots ? 1 : 0, skipOpeningMovie ? 1 : 0);
         return;
     }
 
@@ -721,7 +771,7 @@ JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_armUnityInit(
     apply_str_arg(env, unityPath, unity_buf, sizeof(unity_buf), 0);
     apply_str_arg(env, apkPath, apk_buf, sizeof(apk_buf), 0);
     apply_str_arg(env, langCoreZip, zip_buf, sizeof(zip_buf), 0);
-    if (strcmp(g_hcfg.lang, "ja") != 0 && zip_buf[0] != '\0') {
+    if (strcmp(lang_snap, "ja") != 0 && zip_buf[0] != '\0') {
         arm_libunity_vfs_if_needed(unity_buf, apk_buf, zip_buf);
     }
 
@@ -756,9 +806,20 @@ JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_armUnityInit(
 JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_updateConfig(
         JNIEnv* env, jclass cls, jstring lang, jint hideRedDots, jint skipOpeningMovie) {
     (void)cls;
-    apply_str_arg(env, lang, g_hcfg.lang, sizeof(g_hcfg.lang), 0);
-    g_hcfg.hide_red_dots = hideRedDots ? 1 : 0;
-    g_hcfg.skip_opening_movie = skipOpeningMovie ? 1 : 0;
+    char lang_buf[sizeof(g_hcfg.lang)] = "";
+    apply_str_arg(env, lang, lang_buf, sizeof(lang_buf), 0);
+    lang_buf[sizeof(lang_buf) - 1] = '\0';
+
+    char lang_snap[sizeof(g_hcfg.lang)] = "";
+    int hide_val = hideRedDots ? 1 : 0;
+    int skip_val = skipOpeningMovie ? 1 : 0;
+    pthread_mutex_lock(&g_cfg_mu);
+    if (lang_buf[0] != '\0') memcpy(g_hcfg.lang, lang_buf, sizeof(g_hcfg.lang));
+    g_hcfg.hide_red_dots = hide_val;
+    g_hcfg.skip_opening_movie = skip_val;
+    memcpy(lang_snap, g_hcfg.lang, sizeof(lang_snap));
+    pthread_mutex_unlock(&g_cfg_mu);
+
     plat_log("[v6hook] Updated runtime config -> lang=%s hide_red_dots=%d skip_op=%d",
-             g_hcfg.lang, g_hcfg.hide_red_dots, g_hcfg.skip_opening_movie);
+             lang_snap, hide_val, skip_val);
 }

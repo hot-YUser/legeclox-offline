@@ -45,8 +45,34 @@ typedef uint32_t (*fn_gchandle_new_weak)(void* obj, uint8_t track_resurrection);
 typedef void* (*fn_gchandle_get_target)(uint32_t gchandle);
 typedef void (*fn_gchandle_free)(uint32_t gchandle);
 typedef void* (*fn_class_get_parent)(void* klass);
+typedef void (*fn_gc_wbarrier_set_field)(void* obj, void** target, void* value);
 static fn_class_get_elem_cls p_cls_get_elem_cls = NULL;
 static fn_class_get_parent p_cls_get_parent = NULL;
+static fn_gc_wbarrier_set_field p_gc_wbarrier_set_field = NULL;
+
+static inline void ui_set_managed_field(void* obj, void** slot, void* val) {
+    if (!slot) return;
+    if (p_gc_wbarrier_set_field && obj && val) {
+        p_gc_wbarrier_set_field(obj, slot, val);
+    } else {
+        *slot = val;
+    }
+}
+
+static size_t g_off_obj_cached_ptr = 0;
+
+static inline void* unity_obj_cached_ptr(void* obj) {
+    if (!obj || !g_off_obj_cached_ptr) return NULL;
+    return *(void**)((uint8_t*)obj + g_off_obj_cached_ptr);
+}
+
+static int is_unity_obj_alive(void* obj) {
+    if (!obj) return 0;
+    if (g_off_obj_cached_ptr) {
+        return *(void**)((uint8_t*)obj + g_off_obj_cached_ptr) != NULL;
+    }
+    return 1;
+}
 static fn_class_is_vt p_cls_is_vt = NULL;
 static fn_arr_elem_size p_arr_elem_size = NULL;
 static fn_cls_arr_elem_size p_cls_arr_elem_size = NULL;
@@ -275,12 +301,79 @@ static void* create_panel_go(const char* name, void* parent_tr, float w, float h
         if (img) {
             Color4 col = { r, g, b, a };
             invoke_1(g_mi_img_set_color, img, &col);
+            if (g_mi_gfx_set_raycast) {
+                uint8_t rc = 1;
+                invoke_1(g_mi_gfx_set_raycast, img, &rc);
+            }
             if (!rt) rt = get_comp_transform(img);
         }
     }
     if (rt && g_mi_tr_set_last) invoke_0(g_mi_tr_set_last, rt);
     if (out_rt) *out_rt = rt;
     return go;
+}
+
+static void* create_modal_mask_go(const char* name, void* parent_tr, void** out_rt) {
+    if (out_rt) *out_rt = NULL;
+    if (!g_cls_gameobject || !g_mi_go_ctor1 || !g_mi_go_addcomp || !p_object_new || !p_class_get_type || !p_type_get_object) {
+        return NULL;
+    }
+    void* go = p_object_new(g_cls_gameobject);
+    if (!go) return NULL;
+    invoke_1(g_mi_go_ctor1, go, p_string_new(name));
+    if (g_mi_go_set_layer) {
+        int32_t ui_layer = 5;
+        invoke_1(g_mi_go_set_layer, go, &ui_layer);
+    }
+
+    void* rt_type = p_type_get_object(p_class_get_type(g_cls_recttransform));
+    void* rt = invoke_1(g_mi_go_addcomp, go, rt_type);
+    if (!rt && g_mi_go_get_tr) rt = invoke_0(g_mi_go_get_tr, go);
+
+    if (parent_tr && rt && g_mi_tr_set_parent) {
+        uint8_t world_pos = 0;
+        invoke_2(g_mi_tr_set_parent, rt, parent_tr, &world_pos);
+    }
+    if (p_tr_set_lpos && rt) {
+        Vec3 z0 = { 0.0f, 0.0f, 0.0f };
+        p_tr_set_lpos(rt, &z0, NULL);
+    }
+    // Stretch edge-to-edge (anchorMin=0,0 anchorMax=1,1) with generous padding to cover 20:9 / safe-area edges
+    set_rect(rt, 0.0f, 0.0f, 1.0f, 1.0f, 0.5f, 0.5f, 0.0f, 0.0f, 2000.0f, 2000.0f);
+    if (p_tr_set_scale && rt) {
+        Vec3 s = { 1.0f, 1.0f, 1.0f };
+        p_tr_set_scale(rt, &s, NULL);
+    }
+    if (g_cls_image) {
+        void* img_type = p_type_get_object(p_class_get_type(g_cls_image));
+        void* img = invoke_1(g_mi_go_addcomp, go, img_type);
+        if (img) {
+            if (g_mi_img_set_color) {
+                Color4 col = { 0.0f, 0.0f, 0.0f, 0.55f };
+                invoke_1(g_mi_img_set_color, img, &col);
+            }
+            if (g_mi_gfx_set_raycast) {
+                uint8_t rc = 1;
+                invoke_1(g_mi_gfx_set_raycast, img, &rc);
+            }
+            if (!rt) rt = get_comp_transform(img);
+        }
+    }
+    if (p_go_set_active) p_go_set_active(go, 0, NULL);
+    if (out_rt) *out_rt = rt;
+    return go;
+}
+
+static void set_go_active_safe(void* go, int active) {
+    if (go && is_unity_obj_alive(go) && p_go_set_active) {
+        p_go_set_active(go, (uint8_t)(active ? 1 : 0), NULL);
+    }
+}
+
+static void destroy_go_safe(void* go) {
+    if (go && is_unity_obj_alive(go) && g_mi_obj_destroy) {
+        invoke_1(g_mi_obj_destroy, NULL, go);
+    }
 }
 
 static void* clone_button(void* template_btn, void* parent_tr, float x, float y, float w, float h, float scale_xy, const char* label) {
@@ -817,6 +910,9 @@ enum {
 
 typedef struct {
     void* btn;
+    void* btn_cptr;
+    void* owner;
+    void* owner_cptr;
     int   owner_tag; // 1=GuildEx, 2=EventTop, 3=GachaPage
     int   action;
     int   arg;
@@ -825,6 +921,10 @@ typedef struct {
 #define MAX_INJECTED_BTNS 160
 static InjectedBtn g_btn_reg[MAX_INJECTED_BTNS];
 static int g_btn_reg_cnt = 0;
+
+static void* get_cur_owner_by_tag(int owner_tag);
+static void* get_cur_owner_cptr_by_tag(int owner_tag);
+static void  reset_ui_state_for_tag(int owner_tag, int destroy_objs);
 
 static void clear_btns_for_owner(int owner_tag) {
     int w = 0;
@@ -838,11 +938,31 @@ static void clear_btns_for_owner(int owner_tag) {
 
 static void reg_btn(void* btn, int owner_tag, int action, int arg) {
     if (!btn || g_btn_reg_cnt >= MAX_INJECTED_BTNS) return;
+    if (!is_unity_obj_alive(btn)) return;
+    void* owner = get_cur_owner_by_tag(owner_tag);
+    if (!owner || !is_unity_obj_alive(owner)) return;
     g_btn_reg[g_btn_reg_cnt].btn = btn;
+    g_btn_reg[g_btn_reg_cnt].btn_cptr = unity_obj_cached_ptr(btn);
+    g_btn_reg[g_btn_reg_cnt].owner = owner;
+    g_btn_reg[g_btn_reg_cnt].owner_cptr = unity_obj_cached_ptr(owner);
     g_btn_reg[g_btn_reg_cnt].owner_tag = owner_tag;
     g_btn_reg[g_btn_reg_cnt].action = action;
     g_btn_reg[g_btn_reg_cnt].arg = arg;
     g_btn_reg_cnt++;
+}
+
+static int is_btn_entry_alive(const InjectedBtn* e) {
+    if (!e || !e->btn || !e->owner) return 0;
+    if (!is_unity_obj_alive(e->btn) || !is_unity_obj_alive(e->owner)) return 0;
+    if (g_off_obj_cached_ptr) {
+        void* bc = unity_obj_cached_ptr(e->btn);
+        void* oc = unity_obj_cached_ptr(e->owner);
+        if (!bc || bc != e->btn_cptr) return 0;
+        if (!oc || oc != e->owner_cptr) return 0;
+    }
+    if (get_cur_owner_by_tag(e->owner_tag) != e->owner) return 0;
+    if (g_off_obj_cached_ptr && get_cur_owner_cptr_by_tag(e->owner_tag) != e->owner_cptr) return 0;
+    return 1;
 }
 
 static void dispatch_injected_click(int action, int arg);
@@ -853,12 +973,34 @@ static void hook_AlterButtonSimple_InvokeOnShortPointerClick(void* self, void* m
     if (g_off_btn_suspend && *(uint8_t*)((uint8_t*)self + g_off_btn_suspend)) return;
 
     // 1. Check our injected button registry first (zero GC / zero managed delegate)
+    //    Verify both button and owner m_CachedPtr so destroyed/reallocated buttons are never hijacked.
+    int matched = 0;
+    int matched_action = 0;
+    int matched_arg = 0;
     for (int i = 0; i < g_btn_reg_cnt; i++) {
         if (g_btn_reg[i].btn == self) {
-            if (g_mi_btn_play_se) invoke_0(g_mi_btn_play_se, self);
-            dispatch_injected_click(g_btn_reg[i].action, g_btn_reg[i].arg);
-            return;
+            if (!is_btn_entry_alive(&g_btn_reg[i])) {
+                int dead_tag = g_btn_reg[i].owner_tag;
+                int dead_owner = !is_unity_obj_alive(g_btn_reg[i].owner) ||
+                                 (g_off_obj_cached_ptr && unity_obj_cached_ptr(g_btn_reg[i].owner) != g_btn_reg[i].owner_cptr);
+                if (dead_owner) {
+                    reset_ui_state_for_tag(dead_tag, 0);
+                } else {
+                    for (int j = i; j + 1 < g_btn_reg_cnt; j++) g_btn_reg[j] = g_btn_reg[j + 1];
+                    g_btn_reg_cnt--;
+                }
+                break;
+            }
+            matched = 1;
+            matched_action = g_btn_reg[i].action;
+            matched_arg = g_btn_reg[i].arg;
+            break;
         }
+    }
+    if (matched) {
+        if (g_mi_btn_play_se) invoke_0(g_mi_btn_play_se, self);
+        dispatch_injected_click(matched_action, matched_arg);
+        return;
     }
 
     // 2. Original AlterButtonSimple click dispatch (verbatim IL2CPP logic)
@@ -888,8 +1030,11 @@ static void hook_AlterButtonSimple_InvokeOnShortPointerClick(void* self, void* m
 
 static volatile int g_in_guild_ex_page = 0;
 static void* g_cur_gx_beh = NULL;
+static void* g_cur_gx_cptr = NULL;
 static void* g_gx_tpl = NULL;
 static void* g_gx_root_tr = NULL;
+static void* g_gx_mask_go = NULL;
+static void* g_gx_mask_rt = NULL;
 static void* g_gx_panel_go = NULL;
 static void* g_gx_panel_rt = NULL;
 static int   g_gx_modal_built = 0;
@@ -1035,7 +1180,9 @@ static void refresh_gx_ui_labels(void) {
 
 static void ensure_gx_modal_built(void) {
     if (g_gx_modal_built || !g_gx_tpl || !g_gx_root_tr) return;
-    // Parent backdrop AND all modal buttons directly onto proven root_tr in strict sibling order!
+    // Parent mask, backdrop AND all modal buttons directly onto proven root_tr in strict sibling order!
+    g_gx_mask_rt = NULL;
+    g_gx_mask_go = create_modal_mask_go("OfflineGuildExMask", g_gx_root_tr, &g_gx_mask_rt);
     g_gx_panel_rt = NULL;
     g_gx_panel_go = create_panel_go("OfflineGuildExPanel", g_gx_root_tr, 1040.0f, 540.0f, 0.06f, 0.08f, 0.14f, 0.94f, &g_gx_panel_rt);
     for (int i = 0; i < 10; i++) {
@@ -1058,18 +1205,20 @@ static void ensure_gx_modal_built(void) {
 static void set_gx_modal_visible(int open) {
     g_gx_panel_open = open ? 1 : 0;
     if (open) ensure_gx_modal_built();
-    if (g_gx_panel_go && p_go_set_active) {
-        p_go_set_active(g_gx_panel_go, (uint8_t)g_gx_panel_open, NULL);
-        if (open && g_gx_panel_rt && g_mi_tr_set_last) {
-            invoke_0(g_mi_tr_set_last, g_gx_panel_rt);
-        }
+    set_go_active_safe(g_gx_mask_go, g_gx_panel_open);
+    if (open && g_gx_mask_rt && is_unity_obj_alive(g_gx_mask_rt) && g_mi_tr_set_last) {
+        invoke_0(g_mi_tr_set_last, g_gx_mask_rt);
+    }
+    set_go_active_safe(g_gx_panel_go, g_gx_panel_open);
+    if (open && g_gx_panel_rt && is_unity_obj_alive(g_gx_panel_rt) && g_mi_tr_set_last) {
+        invoke_0(g_mi_tr_set_last, g_gx_panel_rt);
     }
     set_comp_active(g_gx_btn_prev,      g_gx_panel_open, open);
     set_comp_active(g_gx_btn_page_info, g_gx_panel_open, open);
     set_comp_active(g_gx_btn_next,      g_gx_panel_open, open);
     set_comp_active(g_gx_btn_close,     g_gx_panel_open, open);
     for (int i = 0; i < 10; i++) {
-        if (open && g_gx_btn_rows[i] && g_mi_tr_set_last) {
+        if (open && g_gx_btn_rows[i] && is_unity_obj_alive(g_gx_btn_rows[i]) && g_mi_tr_set_last) {
             void* tr = get_comp_transform(g_gx_btn_rows[i]);
             if (tr) invoke_0(g_mi_tr_set_last, tr);
         }
@@ -1088,7 +1237,10 @@ static void build_gx_ingame_ui(void* beh) {
     clear_btns_for_owner(1);
     g_gx_tpl = tpl;
     g_gx_root_tr = root_tr;
+    g_gx_mask_go = NULL;
+    g_gx_mask_rt = NULL;
     g_gx_panel_go = NULL;
+    g_gx_panel_rt = NULL;
     g_gx_modal_built = 0;
     g_gx_panel_open = 0;
     g_gx_btn_round = NULL;
@@ -1138,14 +1290,22 @@ static void clear_gx_battle_state(void) {
 static void hook_GuildQuestExBehaviour_PeriodInitialize(void* self, void* method) {
     (void)method;
     if (!self) return;
+    void* self_cptr = unity_obj_cached_ptr(self);
     clear_gx_battle_state();
     g_in_guild_ex_page = 1;
     sync_guild_ex_state();
     sync_gx_era_projection();
+    if (!is_unity_obj_alive(self) || (g_off_obj_cached_ptr && unity_obj_cached_ptr(self) != self_cptr)) {
+        reset_ui_state_for_tag(1, 0);
+        return;
+    }
     sync_join_guild_ex_scores(self);
 
-    if (g_cur_gx_beh != self) {
+    if (g_cur_gx_beh != self || (g_off_obj_cached_ptr && g_cur_gx_cptr != self_cptr)) {
+        reset_ui_state_for_tag(1, 1);
+        g_in_guild_ex_page = 1;
         g_cur_gx_beh = self;
+        g_cur_gx_cptr = self_cptr;
         build_gx_ingame_ui(self);
     } else {
         refresh_gx_ui_labels();
@@ -1172,19 +1332,11 @@ static void hook_GuildQuestExBehaviour_PeriodInitialize(void* self, void* method
     }
 }
 
-static size_t g_off_obj_cached_ptr = 0;
-
 static int is_gx_page_active(void) {
     if (!g_in_guild_ex_page || !g_cur_gx_beh) return 0;
-    if (g_off_obj_cached_ptr && *(void**)((uint8_t*)g_cur_gx_beh + g_off_obj_cached_ptr) == NULL) {
-        g_cur_gx_beh = NULL;
-        g_gx_tpl = NULL;
-        g_gx_root_tr = NULL;
-        g_gx_panel_go = NULL;
-        g_gx_modal_built = 0;
-        g_gx_panel_open = 0;
-        g_in_guild_ex_page = 0;
-        clear_btns_for_owner(1);
+    if (!is_unity_obj_alive(g_cur_gx_beh) ||
+        (g_off_obj_cached_ptr && unity_obj_cached_ptr(g_cur_gx_beh) != g_cur_gx_cptr)) {
+        reset_ui_state_for_tag(1, 0);
         return 0;
     }
     return 1;
@@ -1304,11 +1456,11 @@ static void filter_list_by_str_field(void* list, size_t elem_str_off, const char
             char buf[64];
             hook_common_str_to_utf8(id_str, buf, sizeof(buf));
             if (is_in_sorted_list(buf, sorted_base, sorted_cnt, stride)) {
-                elems[w++] = el;
+                ui_set_managed_field(arr, &elems[w++], el);
             }
         }
     }
-    for (int32_t i = w; i < cnt; i++) elems[i] = NULL;
+    for (int32_t i = w; i < cnt; i++) ui_set_managed_field(arr, &elems[i], NULL);
     *psize = w;
     plat_log("[v6ui] Era filter [%s] (ref): %d -> %d (v%s)",
              tag ? tag : "?", cnt, w, g_gx_version);
@@ -1735,7 +1887,7 @@ static void hook_BattleController_SetupModelRoot(void* self, void* method) {
     p_runtime_invoke(g_mi_model_root_ctor2, mr, params, &exc);
     if (exc) plat_log("[v6ui] WARN ModelRoot..ctor exc=%p", exc);
     if (g_off_bc_model_root) {
-        *(void**)((uint8_t*)self + g_off_bc_model_root) = mr;
+        ui_set_managed_field(self, (void**)((uint8_t*)self + g_off_bc_model_root), mr);
     }
     if (g_in_gx_battle && p_gch_new_weak) {
         if (g_gx_battle_weak_gch && p_gch_free) {
@@ -1925,7 +2077,7 @@ static void* get_or_make_era_status_clone(void* orig, const char* cid) {
         void* sub_cl = shallow_clone_il2cpp_obj(sub_orig);
         if (sub_cl) {
             write_ucs_vec(sub_cl, vecs[i]);
-            *(void**)((uint8_t*)cl + g_off_ucsl_sub[i]) = sub_cl;
+            ui_set_managed_field(cl, (void**)((uint8_t*)cl + g_off_ucsl_sub[i]), sub_cl);
         }
     }
     gx_pin_obj(cl);
@@ -2013,7 +2165,11 @@ static void* get_or_make_era_supp_clone(void* orig, const char* cid) {
     GxCharProj* cp = find_gx_proj(cid);
     if (!cp || cp->is_main) return orig;
     if (cp->cached_char_clone && cp->cached_char_orig == orig) {
-        if (g_off_usc_link) *(void**)((uint8_t*)cp->cached_char_clone + g_off_usc_link) = *(void**)((uint8_t*)orig + g_off_usc_link);
+        if (g_off_usc_link) {
+            ui_set_managed_field(cp->cached_char_clone,
+                                 (void**)((uint8_t*)cp->cached_char_clone + g_off_usc_link),
+                                 *(void**)((uint8_t*)orig + g_off_usc_link));
+        }
         if (g_off_usc_new)  *(uint8_t*)((uint8_t*)cp->cached_char_clone + g_off_usc_new) = *(uint8_t*)((uint8_t*)orig + g_off_usc_new);
         return cp->cached_char_clone;
     }
@@ -2028,7 +2184,7 @@ static void* get_or_make_era_supp_clone(void* orig, const char* cid) {
             void* al_cls = p_object_get_class(orig_al);
             void* al_ctor = al_cls ? p_class_get_method_from_name(al_cls, ".ctor", 0) : NULL;
             void* empty_al = make_empty_obj(al_cls, al_ctor);
-            if (empty_al) *(void**)((uint8_t*)cl + g_off_usc_addlink) = empty_al;
+            if (empty_al) ui_set_managed_field(cl, (void**)((uint8_t*)cl + g_off_usc_addlink), empty_al);
         }
     }
     gx_pin_obj(cl);
@@ -2193,8 +2349,11 @@ static void* hook_UAEE_GetEnchantListByEquipId(void* self, int64_t user_equip_id
 // ---- 8. Active Event Switcher (All 125 Events + Eve_Slot_001) ----
 
 static void* g_cur_ev_beh = NULL;
+static void* g_cur_ev_cptr = NULL;
 static void* g_ev_tpl = NULL;
 static void* g_ev_root_tr = NULL;
+static void* g_ev_mask_go = NULL;
+static void* g_ev_mask_rt = NULL;
 static void* g_ev_panel_go = NULL;
 static void* g_ev_panel_rt = NULL;
 static int   g_ev_modal_built = 0;
@@ -2321,6 +2480,8 @@ static void refresh_ev_ui_labels(void) {
 
 static void ensure_ev_modal_built(void) {
     if (g_ev_modal_built || !g_ev_tpl || !g_ev_root_tr) return;
+    g_ev_mask_rt = NULL;
+    g_ev_mask_go = create_modal_mask_go("OfflineEventSwitcherMask", g_ev_root_tr, &g_ev_mask_rt);
     g_ev_panel_rt = NULL;
     g_ev_panel_go = create_panel_go("OfflineEventSwitcherPanel", g_ev_root_tr, 1060.0f, 550.0f, 0.06f, 0.08f, 0.14f, 0.94f, &g_ev_panel_rt);
     for (int c = 0; c < 6; c++) {
@@ -2349,11 +2510,13 @@ static void ensure_ev_modal_built(void) {
 static void set_ev_modal_visible(int open) {
     g_ev_panel_open = open ? 1 : 0;
     if (open) ensure_ev_modal_built();
-    if (g_ev_panel_go && p_go_set_active) {
-        p_go_set_active(g_ev_panel_go, (uint8_t)g_ev_panel_open, NULL);
-        if (open && g_ev_panel_rt && g_mi_tr_set_last) {
-            invoke_0(g_mi_tr_set_last, g_ev_panel_rt);
-        }
+    set_go_active_safe(g_ev_mask_go, g_ev_panel_open);
+    if (open && g_ev_mask_rt && is_unity_obj_alive(g_ev_mask_rt) && g_mi_tr_set_last) {
+        invoke_0(g_mi_tr_set_last, g_ev_mask_rt);
+    }
+    set_go_active_safe(g_ev_panel_go, g_ev_panel_open);
+    if (open && g_ev_panel_rt && is_unity_obj_alive(g_ev_panel_rt) && g_mi_tr_set_last) {
+        invoke_0(g_mi_tr_set_last, g_ev_panel_rt);
     }
     for (int c = 0; c < 6; c++) set_comp_active(g_ev_btn_cats[c], g_ev_panel_open, open);
     set_comp_active(g_ev_btn_close,     g_ev_panel_open, open);
@@ -2361,7 +2524,7 @@ static void set_ev_modal_visible(int open) {
     set_comp_active(g_ev_btn_page_info, g_ev_panel_open, open);
     set_comp_active(g_ev_btn_next,      g_ev_panel_open, open);
     for (int i = 0; i < 10; i++) {
-        if (open && g_ev_btn_rows[i] && g_mi_tr_set_last) {
+        if (open && g_ev_btn_rows[i] && is_unity_obj_alive(g_ev_btn_rows[i]) && g_mi_tr_set_last) {
             void* tr = get_comp_transform(g_ev_btn_rows[i]);
             if (tr) invoke_0(g_mi_tr_set_last, tr);
         }
@@ -2381,7 +2544,10 @@ static void build_ev_ingame_ui(void* beh) {
     clear_btns_for_owner(2);
     g_ev_tpl = tpl;
     g_ev_root_tr = root_tr;
+    g_ev_mask_go = NULL;
+    g_ev_mask_rt = NULL;
     g_ev_panel_go = NULL;
+    g_ev_panel_rt = NULL;
     g_ev_modal_built = 0;
     g_ev_panel_open = 0;
     g_ev_btn_toggle = NULL;
@@ -2442,9 +2608,18 @@ static void hook_EventQuestTop_PlayBgm(void* self, void* method) {
     }
 
     // 3. Inject in-game event switcher once per EventQuestTopBehaviour page instance
-    if (!g_ev_loaded) sync_event_state();
-    if (g_cur_ev_beh != self) {
+    void* self_cptr = unity_obj_cached_ptr(self);
+    if (!g_ev_loaded) {
+        sync_event_state();
+        if (!is_unity_obj_alive(self) || (g_off_obj_cached_ptr && unity_obj_cached_ptr(self) != self_cptr)) {
+            reset_ui_state_for_tag(2, 0);
+            return;
+        }
+    }
+    if (g_cur_ev_beh != self || (g_off_obj_cached_ptr && g_cur_ev_cptr != self_cptr)) {
+        reset_ui_state_for_tag(2, 1);
         g_cur_ev_beh = self;
+        g_cur_ev_cptr = self_cptr;
         build_ev_ingame_ui(self);
     } else {
         refresh_ev_ui_labels();
@@ -2459,7 +2634,7 @@ static void* hook_ReEventIndexPage_OnLoaded(void* self, void* method) {
     if (!g_cls_re_ev_idx_onloaded || !p_object_new) return NULL;
     void* coro = p_object_new(g_cls_re_ev_idx_onloaded);
     if (coro && g_off_re_idx_this) {
-        *(void**)((uint8_t*)coro + g_off_re_idx_this) = self;
+        ui_set_managed_field(coro, (void**)((uint8_t*)coro + g_off_re_idx_this), self);
     }
     return coro;
 }
@@ -2486,19 +2661,13 @@ static uint8_t hook_EventDataStore_IsReEvent(void* self, void* quest_group_id, v
 static void hook_EventQuestTop_OnDestroy(void* self, void* method) {
     (void)method;
     if (g_cur_ev_beh == self) {
-        g_cur_ev_beh = NULL;
-        g_ev_tpl = NULL;
-        g_ev_root_tr = NULL;
-        g_ev_panel_go = NULL;
-        g_ev_modal_built = 0;
-        g_ev_panel_open = 0;
-        clear_btns_for_owner(2);
+        reset_ui_state_for_tag(2, 0);
     }
     if (g_off_ev_artc && g_mi_artc_dispose) {
         void* artc = *(void**)((uint8_t*)self + g_off_ev_artc);
         if (artc) {
             invoke_0(g_mi_artc_dispose, artc);
-            *(void**)((uint8_t*)self + g_off_ev_artc) = NULL;
+            ui_set_managed_field(self, (void**)((uint8_t*)self + g_off_ev_artc), NULL);
         }
     }
     if (g_mi_ucb_ondestroy) invoke_0(g_mi_ucb_ondestroy, self);
@@ -2575,14 +2744,18 @@ static int g_gch_orig_orders_cnt = 0;
 
 // GachaPageBehaviour UI handles
 static void* g_cur_gacha_beh = NULL;
+static void* g_cur_gacha_cptr = NULL;
 static void* g_gch_tpl = NULL;
 static void* g_gch_root_tr = NULL;
+static void* g_gch_mask_go = NULL;
+static void* g_gch_mask_rt = NULL;
 static void* g_gch_panel_go = NULL;
 static void* g_gch_panel_rt = NULL;
 static int   g_gch_modal_built = 0;
 static void* g_gch_btn_toggle = NULL;
 static void* g_gch_search_go = NULL;
 static void* g_gch_search_input = NULL;
+static void* g_gch_search_cptr = NULL;
 static void* g_gch_btn_search = NULL;
 static void* g_gch_btn_clear = NULL;
 static void* g_gch_btn_sort = NULL;
@@ -3237,12 +3410,15 @@ static void gacha_try_clone_search_input(void* parent_tr) {
     }
     g_gch_search_go = cloned_go;
     g_gch_search_input = inp_comp;
+    g_gch_search_cptr = unity_obj_cached_ptr(inp_comp);
     if (p_go_set_active) p_go_set_active(cloned_go, 0, NULL);
     plat_log("[v6ui] Cloned official TMP_InputField from FriendSearchPopup (go=%p inp=%p)", cloned_go, inp_comp);
 }
 
 static void ensure_gacha_modal_built(void) {
     if (g_gch_modal_built || !g_gch_tpl || !g_gch_root_tr) return;
+    g_gch_mask_rt = NULL;
+    g_gch_mask_go = create_modal_mask_go("OfflineGachaFilterMask", g_gch_root_tr, &g_gch_mask_rt);
     g_gch_panel_rt = NULL;
     g_gch_panel_go = create_panel_go("OfflineGachaFilterPanel", g_gch_root_tr, 1120.0f, 590.0f, 0.05f, 0.07f, 0.13f, 0.95f, &g_gch_panel_rt);
 
@@ -3309,18 +3485,18 @@ static void ensure_gacha_modal_built(void) {
 static void set_gacha_modal_visible(int open) {
     g_gch_panel_open = open ? 1 : 0;
     if (open) ensure_gacha_modal_built();
-    if (g_gch_panel_go && p_go_set_active) {
-        p_go_set_active(g_gch_panel_go, (uint8_t)g_gch_panel_open, NULL);
-        if (open && g_gch_panel_rt && g_mi_tr_set_last) {
-            invoke_0(g_mi_tr_set_last, g_gch_panel_rt);
-        }
+    set_go_active_safe(g_gch_mask_go, g_gch_panel_open);
+    if (open && g_gch_mask_rt && is_unity_obj_alive(g_gch_mask_rt) && g_mi_tr_set_last) {
+        invoke_0(g_mi_tr_set_last, g_gch_mask_rt);
     }
-    if (g_gch_search_go && p_go_set_active) {
-        p_go_set_active(g_gch_search_go, (uint8_t)g_gch_panel_open, NULL);
-        if (open && g_mi_go_get_tr && g_mi_tr_set_last) {
-            void* tr = invoke_0(g_mi_go_get_tr, g_gch_search_go);
-            if (tr) invoke_0(g_mi_tr_set_last, tr);
-        }
+    set_go_active_safe(g_gch_panel_go, g_gch_panel_open);
+    if (open && g_gch_panel_rt && is_unity_obj_alive(g_gch_panel_rt) && g_mi_tr_set_last) {
+        invoke_0(g_mi_tr_set_last, g_gch_panel_rt);
+    }
+    set_go_active_safe(g_gch_search_go, g_gch_panel_open);
+    if (open && g_gch_search_go && is_unity_obj_alive(g_gch_search_go) && g_mi_go_get_tr && g_mi_tr_set_last) {
+        void* tr = invoke_0(g_mi_go_get_tr, g_gch_search_go);
+        if (tr) invoke_0(g_mi_tr_set_last, tr);
     }
     set_comp_active(g_gch_btn_search,       g_gch_panel_open, open);
     set_comp_active(g_gch_btn_clear,        g_gch_panel_open, open);
@@ -3436,12 +3612,16 @@ static void gacha_jump_to_group_id(void* beh, const char* target_gid) {
     }
 
     if (g_off_gpb_cur_idx) *(int32_t*)((uint8_t*)beh + g_off_gpb_cur_idx) = found_idx;
-    if (g_off_gpb_gid && p_string_new) *(void**)((uint8_t*)beh + g_off_gpb_gid) = p_string_new(target_gid);
+    if (g_off_gpb_gid && p_string_new) {
+        ui_set_managed_field(beh, (void**)((uint8_t*)beh + g_off_gpb_gid), p_string_new(target_gid));
+    }
     if (g_off_gpb_tab_name && p_dsu_get_gacha_ds && p_gds_get_info && g_off_ggib_tab_name && p_string_new) {
         void* ds = p_dsu_get_gacha_ds(NULL);
         void* info = ds ? p_gds_get_info(ds, p_string_new(target_gid), NULL) : NULL;
         if (info) {
-            *(void**)((uint8_t*)beh + g_off_gpb_tab_name) = *(void**)((uint8_t*)info + g_off_ggib_tab_name);
+            ui_set_managed_field(beh,
+                                 (void**)((uint8_t*)beh + g_off_gpb_tab_name),
+                                 *(void**)((uint8_t*)info + g_off_ggib_tab_name));
         }
     }
 
@@ -3495,9 +3675,13 @@ static void gacha_rebuild_left_and_jump(const char* optional_jump_gid) {
     }
 
     // Reset current banner selection so Setup() always binds cleanly to index 0 of the newly filtered list
-    if (g_off_gpb_gid && p_string_new)      *(void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_gid)      = p_string_new("");
-    if (g_off_gpb_tab_name && p_string_new) *(void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_tab_name) = p_string_new("");
-    if (g_off_gpb_cur_idx)                  *(int32_t*)((uint8_t*)g_cur_gacha_beh + g_off_gpb_cur_idx) = 0;
+    if (g_off_gpb_gid && p_string_new) {
+        ui_set_managed_field(g_cur_gacha_beh, (void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_gid), p_string_new(""));
+    }
+    if (g_off_gpb_tab_name && p_string_new) {
+        ui_set_managed_field(g_cur_gacha_beh, (void**)((uint8_t*)g_cur_gacha_beh + g_off_gpb_tab_name), p_string_new(""));
+    }
+    if (g_off_gpb_cur_idx) *(int32_t*)((uint8_t*)g_cur_gacha_beh + g_off_gpb_cur_idx) = 0;
 
     gacha_apply_order_to_datastore();
     if (g_mi_gch_setup) {
@@ -3557,10 +3741,13 @@ static void build_gacha_ingame_ui(void* beh) {
     clear_btns_for_owner(3);
     g_gch_tpl = NULL;
     g_gch_root_tr = root_tr;
+    g_gch_mask_go = NULL;
+    g_gch_mask_rt = NULL;
     g_gch_panel_go = NULL;
     g_gch_panel_rt = NULL;
     g_gch_search_go = NULL;
     g_gch_search_input = NULL;
+    g_gch_search_cptr = NULL;
     g_gch_modal_built = 0;
     g_gch_panel_open = 0;
     g_gch_ver_picker_mode = 0;
@@ -3608,8 +3795,11 @@ static void hook_GachaPageBehaviour_UpdateCategoryList(void* self, void* method)
     g_in_gch_uc = 1;
 
     // 2. Inject Gacha Finder UI once Setup() -> CreateGachaDetail() has created _gachaPageDetailGroupView
-    if (g_cur_gacha_beh != self || !g_gch_btn_toggle) {
+    void* self_cptr = unity_obj_cached_ptr(self);
+    if (g_cur_gacha_beh != self || (g_off_obj_cached_ptr && g_cur_gacha_cptr != self_cptr) || !g_gch_btn_toggle) {
+        reset_ui_state_for_tag(3, 1);
         g_cur_gacha_beh = self;
+        g_cur_gacha_cptr = self_cptr;
         build_gacha_ingame_ui(self);
     } else {
         gacha_refresh_toggle_label();
@@ -3632,24 +3822,12 @@ static void hook_GachaPageBehaviour_UpdateCategoryList(void* self, void* method)
 static void* hook_GachaPageBehaviour_Close(void* self, void* method) {
     (void)method;
     if (g_cur_gacha_beh == self) {
-        if (g_gch_panel_open) set_gacha_modal_visible(0);
-        g_cur_gacha_beh = NULL;
-        g_gch_tpl = NULL;
-        g_gch_root_tr = NULL;
-        g_gch_panel_go = NULL;
-        g_gch_panel_rt = NULL;
-        g_gch_search_go = NULL;
-        g_gch_search_input = NULL;
-        g_gch_btn_toggle = NULL;
-        for (int i = 0; i < 20; i++) g_gch_btn_vcells[i] = NULL;
-        g_gch_modal_built = 0;
-        g_gch_panel_open = 0;
-        clear_btns_for_owner(3);
+        reset_ui_state_for_tag(3, 0);
     }
     if (!g_cls_gch_close || !p_object_new) return NULL;
     void* coro = p_object_new(g_cls_gch_close);
     if (coro && g_off_gch_close_this) {
-        *(void**)((uint8_t*)coro + g_off_gch_close_this) = self;
+        ui_set_managed_field(coro, (void**)((uint8_t*)coro + g_off_gch_close_this), self);
     }
     return coro;
 }
@@ -3716,14 +3894,223 @@ static uint8_t hook_GachaUseCase_IsReleasedGachaGroup(void* gacha_group_id, void
     return 1;
 }
 
+static void* get_cur_owner_by_tag(int owner_tag) {
+    if (owner_tag == 1) return g_cur_gx_beh;
+    if (owner_tag == 2) return g_cur_ev_beh;
+    if (owner_tag == 3) return g_cur_gacha_beh;
+    return NULL;
+}
+
+static void* get_cur_owner_cptr_by_tag(int owner_tag) {
+    if (owner_tag == 1) return g_cur_gx_cptr;
+    if (owner_tag == 2) return g_cur_ev_cptr;
+    if (owner_tag == 3) return g_cur_gacha_cptr;
+    return NULL;
+}
+
+static void reset_ui_state_for_tag(int owner_tag, int destroy_objs) {
+    clear_btns_for_owner(owner_tag);
+    if (owner_tag == 1) {
+        set_go_active_safe(g_gx_mask_go, 0);
+        set_go_active_safe(g_gx_panel_go, 0);
+        if (destroy_objs) {
+            destroy_go_safe(g_gx_mask_go);
+            destroy_go_safe(g_gx_panel_go);
+            if (g_gx_btn_round && is_unity_obj_alive(g_gx_btn_round) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gx_btn_round, NULL));
+            for (int f = 1; f <= 3; f++) if (g_gx_btn_force[f] && is_unity_obj_alive(g_gx_btn_force[f]) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gx_btn_force[f], NULL));
+            if (g_gx_btn_era && is_unity_obj_alive(g_gx_btn_era) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gx_btn_era, NULL));
+            for (int i = 0; i < 10; i++) if (g_gx_btn_rows[i] && is_unity_obj_alive(g_gx_btn_rows[i]) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gx_btn_rows[i], NULL));
+            if (g_gx_btn_prev && is_unity_obj_alive(g_gx_btn_prev) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gx_btn_prev, NULL));
+            if (g_gx_btn_page_info && is_unity_obj_alive(g_gx_btn_page_info) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gx_btn_page_info, NULL));
+            if (g_gx_btn_next && is_unity_obj_alive(g_gx_btn_next) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gx_btn_next, NULL));
+            if (g_gx_btn_close && is_unity_obj_alive(g_gx_btn_close) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gx_btn_close, NULL));
+        }
+        g_cur_gx_beh = NULL;
+        g_cur_gx_cptr = NULL;
+        g_gx_tpl = NULL;
+        g_gx_root_tr = NULL;
+        g_gx_mask_go = NULL;
+        g_gx_mask_rt = NULL;
+        g_gx_panel_go = NULL;
+        g_gx_panel_rt = NULL;
+        g_gx_modal_built = 0;
+        g_gx_panel_open = 0;
+        g_in_guild_ex_page = 0;
+        g_gx_btn_round = NULL;
+        for (int f = 1; f <= 3; f++) g_gx_btn_force[f] = NULL;
+        g_gx_btn_era = NULL;
+        for (int i = 0; i < 10; i++) g_gx_btn_rows[i] = NULL;
+        g_gx_btn_prev = NULL;
+        g_gx_btn_page_info = NULL;
+        g_gx_btn_next = NULL;
+        g_gx_btn_close = NULL;
+    } else if (owner_tag == 2) {
+        set_go_active_safe(g_ev_mask_go, 0);
+        set_go_active_safe(g_ev_panel_go, 0);
+        if (destroy_objs) {
+            destroy_go_safe(g_ev_mask_go);
+            destroy_go_safe(g_ev_panel_go);
+            if (g_ev_btn_toggle && is_unity_obj_alive(g_ev_btn_toggle) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_ev_btn_toggle, NULL));
+            for (int c = 0; c < 6; c++) if (g_ev_btn_cats[c] && is_unity_obj_alive(g_ev_btn_cats[c]) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_ev_btn_cats[c], NULL));
+            for (int i = 0; i < 10; i++) if (g_ev_btn_rows[i] && is_unity_obj_alive(g_ev_btn_rows[i]) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_ev_btn_rows[i], NULL));
+            if (g_ev_btn_prev && is_unity_obj_alive(g_ev_btn_prev) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_ev_btn_prev, NULL));
+            if (g_ev_btn_page_info && is_unity_obj_alive(g_ev_btn_page_info) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_ev_btn_page_info, NULL));
+            if (g_ev_btn_next && is_unity_obj_alive(g_ev_btn_next) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_ev_btn_next, NULL));
+            if (g_ev_btn_close && is_unity_obj_alive(g_ev_btn_close) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_ev_btn_close, NULL));
+        }
+        g_cur_ev_beh = NULL;
+        g_cur_ev_cptr = NULL;
+        g_ev_tpl = NULL;
+        g_ev_root_tr = NULL;
+        g_ev_mask_go = NULL;
+        g_ev_mask_rt = NULL;
+        g_ev_panel_go = NULL;
+        g_ev_panel_rt = NULL;
+        g_ev_modal_built = 0;
+        g_ev_panel_open = 0;
+        g_ev_btn_toggle = NULL;
+        for (int c = 0; c < 6; c++) g_ev_btn_cats[c] = NULL;
+        for (int i = 0; i < 10; i++) g_ev_btn_rows[i] = NULL;
+        g_ev_btn_prev = NULL;
+        g_ev_btn_page_info = NULL;
+        g_ev_btn_next = NULL;
+        g_ev_btn_close = NULL;
+    } else if (owner_tag == 3) {
+        set_go_active_safe(g_gch_mask_go, 0);
+        set_go_active_safe(g_gch_panel_go, 0);
+        set_go_active_safe(g_gch_search_go, 0);
+        if (destroy_objs) {
+            destroy_go_safe(g_gch_mask_go);
+            destroy_go_safe(g_gch_panel_go);
+            destroy_go_safe(g_gch_search_go);
+            if (g_gch_btn_toggle && is_unity_obj_alive(g_gch_btn_toggle) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_toggle, NULL));
+            if (g_gch_btn_search && is_unity_obj_alive(g_gch_btn_search) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_search, NULL));
+            if (g_gch_btn_clear && is_unity_obj_alive(g_gch_btn_clear) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_clear, NULL));
+            if (g_gch_btn_sort && is_unity_obj_alive(g_gch_btn_sort) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_sort, NULL));
+            if (g_gch_btn_reset && is_unity_obj_alive(g_gch_btn_reset) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_reset, NULL));
+            if (g_gch_btn_close && is_unity_obj_alive(g_gch_btn_close) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_close, NULL));
+            for (int i = 0; i < 8; i++) if (g_gch_btn_cats[i] && is_unity_obj_alive(g_gch_btn_cats[i]) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_cats[i], NULL));
+            for (int i = 0; i < 5; i++) if (g_gch_btn_vquick[i] && is_unity_obj_alive(g_gch_btn_vquick[i]) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_vquick[i], NULL));
+            if (g_gch_btn_vpick_toggle && is_unity_obj_alive(g_gch_btn_vpick_toggle) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_vpick_toggle, NULL));
+            for (int i = 0; i < 10; i++) {
+                if (g_gch_btn_rows[i] && is_unity_obj_alive(g_gch_btn_rows[i]) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_rows[i], NULL));
+                if (g_gch_btn_pins[i] && is_unity_obj_alive(g_gch_btn_pins[i]) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_pins[i], NULL));
+            }
+            for (int i = 0; i < 20; i++) if (g_gch_btn_vcells[i] && is_unity_obj_alive(g_gch_btn_vcells[i]) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_vcells[i], NULL));
+            if (g_gch_btn_prev && is_unity_obj_alive(g_gch_btn_prev) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_prev, NULL));
+            if (g_gch_btn_page_info && is_unity_obj_alive(g_gch_btn_page_info) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_page_info, NULL));
+            if (g_gch_btn_next && is_unity_obj_alive(g_gch_btn_next) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_next, NULL));
+            if (g_gch_btn_apply && is_unity_obj_alive(g_gch_btn_apply) && p_comp_get_go) destroy_go_safe(p_comp_get_go(g_gch_btn_apply, NULL));
+        } else {
+            // Ensure no active buttons stay orphaned even without Destroy
+            if (g_gch_btn_close) set_comp_active(g_gch_btn_close, 0, 0);
+            if (g_gch_btn_search) set_comp_active(g_gch_btn_search, 0, 0);
+            if (g_gch_btn_clear) set_comp_active(g_gch_btn_clear, 0, 0);
+            if (g_gch_btn_sort) set_comp_active(g_gch_btn_sort, 0, 0);
+            if (g_gch_btn_reset) set_comp_active(g_gch_btn_reset, 0, 0);
+            for (int i = 0; i < 8; i++) set_comp_active(g_gch_btn_cats[i], 0, 0);
+            for (int i = 0; i < 5; i++) set_comp_active(g_gch_btn_vquick[i], 0, 0);
+            set_comp_active(g_gch_btn_vpick_toggle, 0, 0);
+            for (int i = 0; i < 10; i++) {
+                set_comp_active(g_gch_btn_rows[i], 0, 0);
+                set_comp_active(g_gch_btn_pins[i], 0, 0);
+            }
+            for (int i = 0; i < 20; i++) set_comp_active(g_gch_btn_vcells[i], 0, 0);
+            set_comp_active(g_gch_btn_prev, 0, 0);
+            set_comp_active(g_gch_btn_page_info, 0, 0);
+            set_comp_active(g_gch_btn_next, 0, 0);
+            set_comp_active(g_gch_btn_apply, 0, 0);
+        }
+        g_cur_gacha_beh = NULL;
+        g_cur_gacha_cptr = NULL;
+        g_gch_tpl = NULL;
+        g_gch_root_tr = NULL;
+        g_gch_mask_go = NULL;
+        g_gch_mask_rt = NULL;
+        g_gch_panel_go = NULL;
+        g_gch_panel_rt = NULL;
+        g_gch_search_go = NULL;
+        g_gch_search_input = NULL;
+        g_gch_search_cptr = NULL;
+        g_gch_btn_toggle = NULL;
+        g_gch_btn_search = NULL;
+        g_gch_btn_clear = NULL;
+        g_gch_btn_sort = NULL;
+        g_gch_btn_reset = NULL;
+        g_gch_btn_close = NULL;
+        for (int i = 0; i < 8; i++) g_gch_btn_cats[i] = NULL;
+        for (int i = 0; i < 5; i++) g_gch_btn_vquick[i] = NULL;
+        g_gch_btn_vpick_toggle = NULL;
+        for (int i = 0; i < 10; i++) { g_gch_btn_rows[i] = NULL; g_gch_btn_pins[i] = NULL; }
+        for (int i = 0; i < 20; i++) g_gch_btn_vcells[i] = NULL;
+        g_gch_btn_prev = NULL;
+        g_gch_btn_page_info = NULL;
+        g_gch_btn_next = NULL;
+        g_gch_btn_apply = NULL;
+        g_gch_modal_built = 0;
+        g_gch_panel_open = 0;
+        g_gch_ver_picker_mode = 0;
+    }
+}
+
+static int ensure_owner_alive(int owner_tag, void* expected_owner, void* expected_cptr) {
+    void* cur = get_cur_owner_by_tag(owner_tag);
+    if (!expected_owner || cur != expected_owner || !is_unity_obj_alive(expected_owner) ||
+        (g_off_obj_cached_ptr && unity_obj_cached_ptr(expected_owner) != expected_cptr)) {
+        reset_ui_state_for_tag(owner_tag, 0);
+        return 0;
+    }
+    return 1;
+}
+
+static int is_gacha_search_input_alive(void* self) {
+    if (!self || self != g_gch_search_input) return 0;
+    if (!g_cur_gacha_beh || !is_unity_obj_alive(g_cur_gacha_beh) || !is_unity_obj_alive(self) ||
+        (g_off_obj_cached_ptr &&
+         (unity_obj_cached_ptr(g_cur_gacha_beh) != g_cur_gacha_cptr ||
+          unity_obj_cached_ptr(self) != g_gch_search_cptr))) {
+        reset_ui_state_for_tag(3, 0);
+        return 0;
+    }
+    return 1;
+}
+
+typedef void* (*fn_any_ret0)(void* self, void* method);
+static fn_any_ret0 p_orig_gx_close = NULL;
+static fn_any_ret0 p_orig_title_reset_env = NULL;
+static void* g_cls_title_page = NULL;
+
+static void* hook_GuildQuestExBehaviour_Close(void* self, void* method) {
+    if (self && g_cur_gx_beh == self) {
+        reset_ui_state_for_tag(1, 1);
+    }
+    return p_orig_gx_close ? p_orig_gx_close(self, method) : NULL;
+}
+
+static void* hook_TitlePagePageBehaviour_ResetEnviroment(void* self, void* method) {
+    if (self && g_cls_title_page && p_object_get_class && p_object_get_class(self) == g_cls_title_page) {
+        reset_ui_state_for_tag(1, 0);
+        reset_ui_state_for_tag(2, 0);
+        reset_ui_state_for_tag(3, 0);
+        g_btn_reg_cnt = 0;
+        clear_gx_battle_state();
+        g_ev_ctx_active = 0;
+        g_active_ev_qg_id[0] = '\0';
+    }
+    return p_orig_title_reset_env ? p_orig_title_reset_env(self, method) : NULL;
+}
+
 static void hook_TMP_InputField_SendOnSubmit(void* self, void* method) {
     (void)method;
     if (!self) return;
-    if (self == g_gch_search_input && g_gch_panel_open) {
+    if (is_gacha_search_input_alive(self) && g_gch_panel_open) {
+        void* owner = g_cur_gacha_beh;
+        void* owner_cptr = g_cur_gacha_cptr;
         gacha_read_input_to_var();
         g_gch_page = 1;
         g_gch_ver_picker_mode = 0;
         gacha_sync_state(0, 1, 0);
+        if (!ensure_owner_alive(3, owner, owner_cptr)) return;
         gacha_refresh_ui_labels();
         return;
     }
@@ -3740,11 +4127,14 @@ static void hook_TMP_InputField_SendOnSubmit(void* self, void* method) {
 static void hook_TMP_InputField_SendOnEndEdit(void* self, void* method) {
     (void)method;
     if (!self) return;
-    if (self == g_gch_search_input && g_gch_panel_open) {
+    if (is_gacha_search_input_alive(self) && g_gch_panel_open) {
+        void* owner = g_cur_gacha_beh;
+        void* owner_cptr = g_cur_gacha_cptr;
         gacha_read_input_to_var();
         g_gch_page = 1;
         g_gch_ver_picker_mode = 0;
         gacha_sync_state(0, 1, 0);
+        if (!ensure_owner_alive(3, owner, owner_cptr)) return;
         gacha_refresh_ui_labels();
         return;
     }
@@ -3764,7 +4154,10 @@ static void dispatch_injected_click(int action, int arg) {
     switch (action) {
     case ACT_GX_TOGGLE_PANEL:
         if (!g_gx_panel_open) {
+            void* owner = g_cur_gx_beh;
+            void* owner_cptr = g_cur_gx_cptr;
             sync_guild_ex_state();
+            if (!ensure_owner_alive(1, owner, owner_cptr)) break;
             set_gx_modal_visible(1);
         } else {
             set_gx_modal_visible(0);
@@ -3781,34 +4174,45 @@ static void dispatch_injected_click(int action, int arg) {
         if ((g_gx_page + 1) * 10 < g_gx_sched_count) g_gx_page++;
         refresh_gx_ui_labels();
         break;
-    case ACT_GX_SET_FORCE:
+    case ACT_GX_SET_FORCE: {
+        void* owner = g_cur_gx_beh;
+        void* owner_cptr = g_cur_gx_cptr;
         post_guild_ex_select(g_gx_schedule_id, arg, g_gx_era_lock);
-        if (g_cur_gx_beh) {
-            hook_GuildQuestExBehaviour_PeriodInitialize(g_cur_gx_beh, NULL);
-            if (g_mi_gx_dmg_init) invoke_0(g_mi_gx_dmg_init, g_cur_gx_beh);
-        }
+        if (!ensure_owner_alive(1, owner, owner_cptr)) break;
+        hook_GuildQuestExBehaviour_PeriodInitialize(owner, NULL);
+        if (ensure_owner_alive(1, owner, owner_cptr) && g_mi_gx_dmg_init) invoke_0(g_mi_gx_dmg_init, owner);
         break;
-    case ACT_GX_TOGGLE_ERA:
+    }
+    case ACT_GX_TOGGLE_ERA: {
+        void* owner = g_cur_gx_beh;
+        void* owner_cptr = g_cur_gx_cptr;
         post_guild_ex_select(g_gx_schedule_id, g_gx_force_type, !g_gx_era_lock);
         sync_gx_era_projection();
+        if (!ensure_owner_alive(1, owner, owner_cptr)) break;
         refresh_gx_ui_labels();
         break;
+    }
     case ACT_GX_PICK_ROW: {
         int idx = g_gx_page * 10 + arg;
         if (idx >= 0 && idx < g_gx_sched_count) {
+            void* owner = g_cur_gx_beh;
+            void* owner_cptr = g_cur_gx_cptr;
             post_guild_ex_select(g_gx_scheds[idx].schedule_id, g_gx_force_type, g_gx_era_lock);
+            if (!ensure_owner_alive(1, owner, owner_cptr)) break;
             set_gx_modal_visible(0);
-            if (g_cur_gx_beh) {
-                hook_GuildQuestExBehaviour_PeriodInitialize(g_cur_gx_beh, NULL);
-                if (g_mi_gx_rank_init) invoke_0(g_mi_gx_rank_init, g_cur_gx_beh);
-                if (g_mi_gx_dmg_init) invoke_0(g_mi_gx_dmg_init, g_cur_gx_beh);
-            }
+            hook_GuildQuestExBehaviour_PeriodInitialize(owner, NULL);
+            if (!ensure_owner_alive(1, owner, owner_cptr)) break;
+            if (g_mi_gx_rank_init) invoke_0(g_mi_gx_rank_init, owner);
+            if (ensure_owner_alive(1, owner, owner_cptr) && g_mi_gx_dmg_init) invoke_0(g_mi_gx_dmg_init, owner);
         }
         break;
     }
     case ACT_EV_TOGGLE_PANEL:
         if (!g_ev_panel_open) {
+            void* owner = g_cur_ev_beh;
+            void* owner_cptr = g_cur_ev_cptr;
             sync_event_state();
+            if (!ensure_owner_alive(2, owner, owner_cptr)) break;
             set_ev_modal_visible(1);
         } else {
             set_ev_modal_visible(0);
@@ -3834,52 +4238,72 @@ static void dispatch_injected_click(int action, int arg) {
         int fi = g_ev_page * 10 + arg;
         if (fi >= 0 && fi < g_ev_filtered_cnt) {
             const EvItemInfo* ei = &g_events[g_ev_filtered[fi]];
-            post_event_select(ei->event_id);
+            char picked_id[48];
+            int picked_pat = ei->pattern;
+            snprintf(picked_id, sizeof(picked_id), "%s", ei->event_id);
+            void* owner = g_cur_ev_beh;
+            void* owner_cptr = g_cur_ev_cptr;
+            post_event_select(picked_id);
+            if (!ensure_owner_alive(2, owner, owner_cptr)) break;
             set_ev_modal_visible(0);
-            if (g_cur_ev_beh) {
-                // Deactivate previous pattern plate & quest button groups so Setup() switches cleanly (including Pattern 3 Slot!)
-                if (g_off_ev_plate_grp && p_comp_get_go && p_go_set_active) {
-                    void* arr = *(void**)((uint8_t*)g_cur_ev_beh + g_off_ev_plate_grp);
-                    if (arr) {
-                        int32_t len = *(int32_t*)((uint8_t*)arr + 24);
-                        void** elems = (void**)((uint8_t*)arr + 32);
-                        for (int32_t k = 0; k < len && k < 16; k++) {
-                            if (elems[k]) {
-                                void* go = p_comp_get_go(elems[k], NULL);
-                                if (go) p_go_set_active(go, 0, NULL);
-                            }
+
+            // Deactivate previous pattern plate & quest button groups so Setup() switches cleanly (including Pattern 3 Slot!)
+            if (g_off_ev_plate_grp && p_comp_get_go && p_go_set_active) {
+                void* arr = *(void**)((uint8_t*)owner + g_off_ev_plate_grp);
+                if (arr) {
+                    int32_t len = *(int32_t*)((uint8_t*)arr + 24);
+                    void** elems = (void**)((uint8_t*)arr + 32);
+                    for (int32_t k = 0; k < len && k < 16; k++) {
+                        if (elems[k] && is_unity_obj_alive(elems[k])) {
+                            void* go = p_comp_get_go(elems[k], NULL);
+                            if (go) p_go_set_active(go, 0, NULL);
                         }
                     }
                 }
-                if (g_off_ev_btn_grp && p_go_set_active) {
-                    void* arr = *(void**)((uint8_t*)g_cur_ev_beh + g_off_ev_btn_grp);
-                    if (arr) {
-                        int32_t len = *(int32_t*)((uint8_t*)arr + 24);
-                        void** elems = (void**)((uint8_t*)arr + 32);
-                        for (int32_t k = 0; k < len && k < 16; k++) {
-                            if (elems[k]) p_go_set_active(elems[k], 0, NULL);
-                        }
-                    }
-                }
-                // Clear existing AlterButtonSimple click listeners before re-calling Setup() (prevents AddListenerOnClick stacking!)
-                if (g_off_btn_short_ev) {
-                    for (int k = 0; k < g_off_ev_btns_cnt; k++) {
-                        void* b = *(void**)((uint8_t*)g_cur_ev_beh + g_off_ev_btns[k]);
-                        if (b) *(void**)((uint8_t*)b + g_off_btn_short_ev) = NULL;
-                    }
-                }
-                if (g_mi_ev_setup) invoke_0(g_mi_ev_setup, g_cur_ev_beh);
-                hook_EventQuestTop_PlayBgm(g_cur_ev_beh, NULL);
             }
-            plat_log("[v6ui] Switched active event to %s (pat=%d)", ei->event_id, ei->pattern);
+            if (g_off_ev_btn_grp && p_go_set_active) {
+                void* arr = *(void**)((uint8_t*)owner + g_off_ev_btn_grp);
+                if (arr) {
+                    int32_t len = *(int32_t*)((uint8_t*)arr + 24);
+                    void** elems = (void**)((uint8_t*)arr + 32);
+                    for (int32_t k = 0; k < len && k < 16; k++) {
+                        if (elems[k] && is_unity_obj_alive(elems[k])) p_go_set_active(elems[k], 0, NULL);
+                    }
+                }
+            }
+            // Clear existing AlterButtonSimple click listeners before re-calling Setup() (prevents AddListenerOnClick stacking!)
+            if (g_off_btn_short_ev) {
+                for (int k = 0; k < g_off_ev_btns_cnt; k++) {
+                    void* b = *(void**)((uint8_t*)owner + g_off_ev_btns[k]);
+                    if (b && is_unity_obj_alive(b)) {
+                        ui_set_managed_field(b, (void**)((uint8_t*)b + g_off_btn_short_ev), NULL);
+                    }
+                }
+            }
+            // Clear PageComponentBehaviour._backKeyObserver.m_onBackKey listeners before re-running Setup()
+            // (mirrors gacha_rebuild_left_and_jump via RemoveAllListeners to avoid NRE if Setup() calls AddListener)
+            if (g_off_pcb_backkey_obs && g_off_bko_on_backkey && g_mi_ueb_remove_all) {
+                void* bko = *(void**)((uint8_t*)owner + g_off_pcb_backkey_obs);
+                if (bko) {
+                    void* ev = *(void**)((uint8_t*)bko + g_off_bko_on_backkey);
+                    if (ev) invoke_0(g_mi_ueb_remove_all, ev);
+                }
+            }
+            if (g_mi_ev_setup) invoke_0(g_mi_ev_setup, owner);
+            if (!ensure_owner_alive(2, owner, owner_cptr)) break;
+            hook_EventQuestTop_PlayBgm(owner, NULL);
+            plat_log("[v6ui] Switched active event to %s (pat=%d)", picked_id, picked_pat);
         }
         break;
     }
     case ACT_GCH_TOGGLE_PANEL:
         if (!g_gch_panel_open) {
+            void* owner = g_cur_gacha_beh;
+            void* owner_cptr = g_cur_gacha_cptr;
             g_gch_page = 1;
             g_gch_ver_picker_mode = 0;
             gacha_sync_state(1, 0, 0);
+            if (!ensure_owner_alive(3, owner, owner_cptr)) break;
             set_gacha_modal_visible(1);
         } else {
             set_gacha_modal_visible(0);
@@ -3893,22 +4317,32 @@ static void dispatch_injected_click(int action, int arg) {
             set_gacha_modal_visible(0);
         }
         break;
-    case ACT_GCH_SEARCH:
+    case ACT_GCH_SEARCH: {
+        void* owner = g_cur_gacha_beh;
+        void* owner_cptr = g_cur_gacha_cptr;
         gacha_read_input_to_var();
         g_gch_page = 1;
         g_gch_ver_picker_mode = 0;
         gacha_sync_state(0, 1, 0);
+        if (!ensure_owner_alive(3, owner, owner_cptr)) break;
         gacha_refresh_ui_labels();
         break;
-    case ACT_GCH_CLEAR_Q:
+    }
+    case ACT_GCH_CLEAR_Q: {
+        void* owner = g_cur_gacha_beh;
+        void* owner_cptr = g_cur_gacha_cptr;
         g_gch_q[0] = '\0';
         gacha_sync_input_from_var();
         g_gch_page = 1;
         g_gch_ver_picker_mode = 0;
         gacha_sync_state(0, 1, 0);
+        if (!ensure_owner_alive(3, owner, owner_cptr)) break;
         gacha_refresh_ui_labels();
         break;
-    case ACT_GCH_CYCLE_SORT:
+    }
+    case ACT_GCH_CYCLE_SORT: {
+        void* owner = g_cur_gacha_beh;
+        void* owner_cptr = g_cur_gacha_cptr;
         if (strcmp(g_gch_sort, "default") == 0)      snprintf(g_gch_sort, sizeof(g_gch_sort), "newest");
         else if (strcmp(g_gch_sort, "newest") == 0)  snprintf(g_gch_sort, sizeof(g_gch_sort), "oldest");
         else if (strcmp(g_gch_sort, "oldest") == 0)  snprintf(g_gch_sort, sizeof(g_gch_sort), "pinned");
@@ -3916,44 +4350,66 @@ static void dispatch_injected_click(int action, int arg) {
         g_gch_page = 1;
         g_gch_ver_picker_mode = 0;
         gacha_sync_state(0, 1, 0);
+        if (!ensure_owner_alive(3, owner, owner_cptr)) break;
         gacha_refresh_ui_labels();
         break;
-    case ACT_GCH_RESET:
+    }
+    case ACT_GCH_RESET: {
+        void* owner = g_cur_gacha_beh;
+        void* owner_cptr = g_cur_gacha_cptr;
         gacha_post_apply(1);
+        if (!ensure_owner_alive(3, owner, owner_cptr)) break;
         gacha_sync_input_from_var();
         g_gch_page = 1;
         g_gch_ver_picker_mode = 0;
         gacha_sync_state(1, 1, 0);
+        if (!ensure_owner_alive(3, owner, owner_cptr)) break;
         gacha_rebuild_left_and_jump(NULL);
         break;
-    case ACT_GCH_SET_CAT:
+    }
+    case ACT_GCH_SET_CAT: {
+        void* owner = g_cur_gacha_beh;
+        void* owner_cptr = g_cur_gacha_cptr;
         snprintf(g_gch_cat, sizeof(g_gch_cat), "%s", gacha_cat_code(arg));
         g_gch_page = 1;
         g_gch_ver_picker_mode = 0;
         gacha_sync_state(0, 1, 0);
+        if (!ensure_owner_alive(3, owner, owner_cptr)) break;
         gacha_refresh_ui_labels();
         break;
-    case ACT_GCH_SET_VER_QUICK:
+    }
+    case ACT_GCH_SET_VER_QUICK: {
+        void* owner = g_cur_gacha_beh;
+        void* owner_cptr = g_cur_gacha_cptr;
         snprintf(g_gch_ver, sizeof(g_gch_ver), "%s", gacha_vquick_code(arg));
         g_gch_page = 1;
         g_gch_ver_picker_mode = 0;
         gacha_sync_state(0, 1, 0);
+        if (!ensure_owner_alive(3, owner, owner_cptr)) break;
         gacha_refresh_ui_labels();
         break;
-    case ACT_GCH_TOGGLE_VER_PICKER:
+    }
+    case ACT_GCH_TOGGLE_VER_PICKER: {
+        void* owner = g_cur_gacha_beh;
+        void* owner_cptr = g_cur_gacha_cptr;
         g_gch_ver_picker_mode = !g_gch_ver_picker_mode;
         if (g_gch_ver_picker_mode && g_gch_vers_cnt == 0) {
             gacha_sync_state(0, 0, 0);
+            if (!ensure_owner_alive(3, owner, owner_cptr)) break;
         }
         gacha_refresh_ui_labels();
         break;
+    }
     case ACT_GCH_PICK_VER: {
         int idx = g_gch_ver_page * 20 + arg;
         if (idx >= 0 && idx < g_gch_vers_cnt) {
+            void* owner = g_cur_gacha_beh;
+            void* owner_cptr = g_cur_gacha_cptr;
             snprintf(g_gch_ver, sizeof(g_gch_ver), "%s", g_gch_vers[idx].v);
             g_gch_ver_picker_mode = 0;
             g_gch_page = 1;
             gacha_sync_state(0, 1, 0);
+            if (!ensure_owner_alive(3, owner, owner_cptr)) break;
             gacha_refresh_ui_labels();
         }
         break;
@@ -3964,8 +4420,11 @@ static void dispatch_injected_click(int action, int arg) {
             gacha_refresh_ui_labels();
         } else {
             if (g_gch_page > 1) {
+                void* owner = g_cur_gacha_beh;
+                void* owner_cptr = g_cur_gacha_cptr;
                 g_gch_page--;
                 gacha_sync_state(0, 1, 0);
+                if (!ensure_owner_alive(3, owner, owner_cptr)) break;
                 gacha_refresh_ui_labels();
             }
         }
@@ -3976,17 +4435,24 @@ static void dispatch_injected_click(int action, int arg) {
             gacha_refresh_ui_labels();
         } else {
             if (g_gch_page < g_gch_pages) {
+                void* owner = g_cur_gacha_beh;
+                void* owner_cptr = g_cur_gacha_cptr;
                 g_gch_page++;
                 gacha_sync_state(0, 1, 0);
+                if (!ensure_owner_alive(3, owner, owner_cptr)) break;
                 gacha_refresh_ui_labels();
             }
         }
         break;
     case ACT_GCH_TOGGLE_PIN:
         if (arg >= 0 && arg < g_gch_items_cnt) {
+            void* owner = g_cur_gacha_beh;
+            void* owner_cptr = g_cur_gacha_cptr;
             gacha_post_pin(g_gch_items[arg].id);
             g_gch_order_dirty = 1;
+            if (!ensure_owner_alive(3, owner, owner_cptr)) break;
             gacha_sync_state(0, 1, 0);
+            if (!ensure_owner_alive(3, owner, owner_cptr)) break;
             gacha_refresh_ui_labels();
         }
         break;
@@ -3994,9 +4460,12 @@ static void dispatch_injected_click(int action, int arg) {
         if (arg >= 0 && arg < g_gch_items_cnt) {
             char target_id[48];
             snprintf(target_id, sizeof(target_id), "%s", g_gch_items[arg].id);
+            void* owner = g_cur_gacha_beh;
+            void* owner_cptr = g_cur_gacha_cptr;
             g_gch_order_dirty = 0;
             gacha_read_input_to_var();
             gacha_post_apply(0);
+            if (!ensure_owner_alive(3, owner, owner_cptr)) break;
             gacha_rebuild_left_and_jump(target_id);
         }
         break;
@@ -4005,9 +4474,12 @@ static void dispatch_injected_click(int action, int arg) {
             g_gch_ver_picker_mode = 0;
             gacha_refresh_ui_labels();
         } else if (g_gch_total > 0) {
+            void* owner = g_cur_gacha_beh;
+            void* owner_cptr = g_cur_gacha_cptr;
             g_gch_order_dirty = 0;
             gacha_read_input_to_var();
             gacha_post_apply(0);
+            if (!ensure_owner_alive(3, owner, owner_cptr)) break;
             gacha_rebuild_left_and_jump(NULL);
         }
         break;
@@ -4028,14 +4500,6 @@ static void*    g_ai_badge_win_go = NULL;
 static void*    g_ai_badge_win_cptr = NULL;
 static uint32_t g_ai_badge_gch = 0;
 static void*    g_ai_badge_raw = NULL;
-
-static int is_unity_obj_alive(void* obj) {
-    if (!obj) return 0;
-    if (g_off_obj_cached_ptr) {
-        return *(void**)((uint8_t*)obj + g_off_obj_cached_ptr) != NULL;
-    }
-    return 1;
-}
 
 static void release_ai_badge_cache(void) {
     if (g_ai_badge_gch && p_gch_free) {
@@ -4437,6 +4901,28 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
         void* m_pi = p_class_get_method_from_name(cls_gxb, "PeriodInitialize", 0);
         // NOTE: GuildQuestExBehaviour.OnDestroy is a 12B tail-call thunk; liveness is tracked via m_CachedPtr!
         if (m_pi && *(void**)m_pi) plat_patch_jmp(*(void**)m_pi, (void*)hook_GuildQuestExBehaviour_PeriodInitialize);
+        void* m_gx_cl = p_class_get_method_from_name(cls_gxb, "Close", 0);
+        if (m_gx_cl && *(void**)m_gx_cl) {
+            void* orig = NULL;
+            int ok_gx_cl = plat_patch_hook(*(void**)m_gx_cl, (void*)hook_GuildQuestExBehaviour_Close, &orig);
+            if (ok_gx_cl && orig) p_orig_gx_close = (fn_any_ret0)orig;
+            plat_log("[v6ui] Hooked GuildQuestExBehaviour.Close ok=%d", ok_gx_cl);
+        }
+    }
+
+    // 3b. Clear injected UI button/search caches cleanly when returning to Title
+    {
+        void* cls_tp = p_class_from_name(app_img, "Alter.UI", "TitlePagePageBehaviour");
+        if (cls_tp) {
+            g_cls_title_page = cls_tp;
+            void* m_rst = p_class_get_method_from_name(cls_tp, "ResetEnviroment", 0);
+            if (m_rst && *(void**)m_rst) {
+                void* orig = NULL;
+                int ok_rst = plat_patch_hook(*(void**)m_rst, (void*)hook_TitlePagePageBehaviour_ResetEnviroment, &orig);
+                if (ok_rst && orig) p_orig_title_reset_env = (fn_any_ret0)orig;
+                plat_log("[v6ui] Hooked TitlePagePageBehaviour.ResetEnviroment ok=%d", ok_rst);
+            }
+        }
     }
 
     // 4. Guild Quest Ex Era-Authentic Roster Filters (Main / Support / Equipment / Amulet)
@@ -5187,4 +5673,5 @@ void ingame_ui_bind_extra_symbols(void* il2cpp_lib) {
     p_gch_new_weak      = (fn_gchandle_new_weak)plat_dlsym(il2cpp_lib, "il2cpp_gchandle_new_weakref");
     p_gch_get_target    = (fn_gchandle_get_target)plat_dlsym(il2cpp_lib, "il2cpp_gchandle_get_target");
     p_gch_free          = (fn_gchandle_free)plat_dlsym(il2cpp_lib, "il2cpp_gchandle_free");
+    p_gc_wbarrier_set_field = (fn_gc_wbarrier_set_field)plat_dlsym(il2cpp_lib, "il2cpp_gc_wbarrier_set_field");
 }

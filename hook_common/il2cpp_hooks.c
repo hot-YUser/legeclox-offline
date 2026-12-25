@@ -1,9 +1,56 @@
 #include "hook_platform.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+// ---- 0. Cross-Platform Synchronization & Safe Config Copy ----
+#ifdef _WIN32
+typedef CRITICAL_SECTION HookMutex;
+static HookMutex g_adv_id_mu;
+static HookMutex g_slot_mu;
+static INIT_ONCE g_hook_mu_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_hook_mutexes_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_adv_id_mu);
+    InitializeCriticalSection(&g_slot_mu);
+    return TRUE;
+}
+
+static inline void ensure_hook_mutexes(void) {
+    InitOnceExecuteOnce(&g_hook_mu_once, init_hook_mutexes_cb, NULL, NULL);
+}
+static inline void hook_mutex_lock(HookMutex* m)   { ensure_hook_mutexes(); EnterCriticalSection(m); }
+static inline void hook_mutex_unlock(HookMutex* m) { LeaveCriticalSection(m); }
+static inline uintptr_t hook_current_tid(void)     { return (uintptr_t)GetCurrentThreadId(); }
+#else
+typedef pthread_mutex_t HookMutex;
+static HookMutex g_adv_id_mu = PTHREAD_MUTEX_INITIALIZER;
+static HookMutex g_slot_mu   = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void ensure_hook_mutexes(void)       {}
+static inline void hook_mutex_lock(HookMutex* m)   { pthread_mutex_lock(m); }
+static inline void hook_mutex_unlock(HookMutex* m) { pthread_mutex_unlock(m); }
+static inline uintptr_t hook_current_tid(void)     { return (uintptr_t)pthread_self(); }
+#endif
+
+static void copy_cfg_lang(char* out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    size_t n = sizeof(g_hcfg.lang);
+    if (n > out_sz) n = out_sz;
+    if (n > 1) memcpy(out, g_hcfg.lang, n - 1);
+    out[n - 1] = '\0';
+}
 
 HookConfig g_hcfg = {
     18590,
@@ -45,12 +92,34 @@ typedef void* (*fn_array_new)(void* elem_cls, uintptr_t len);
 typedef uint32_t (*fn_array_length)(void* arr);
 typedef void  (*fn_field_static_get_value)(void* field, void* value);
 typedef void* (*fn_resolve_icall)(const char* name);
+typedef void  (*fn_gc_wbarrier_set_field)(void* obj, void** targetAddress, void* value);
 static fn_value_box p_value_box = NULL;
 static fn_array_new p_array_new = NULL;
 static fn_array_length p_array_length = NULL;
 static fn_field_static_get_value p_field_static_get_value = NULL;
 static fn_resolve_icall p_resolve_icall = NULL;
+static fn_gc_wbarrier_set_field p_gc_wbarrier_set_field = NULL;
 static void* g_cls_system_byte = NULL;
+
+static inline void set_managed_field(void* obj, void** slot, void* val) {
+    if (!slot) return;
+    if (p_gc_wbarrier_set_field && obj) {
+        p_gc_wbarrier_set_field(obj, slot, val);
+    } else {
+        *slot = val;
+    }
+}
+
+static void* find_nested_type(void* parent_cls, const char* target_name) {
+    if (!parent_cls || !target_name || !p_class_get_nested_types || !p_class_get_name) return NULL;
+    void* iter = NULL;
+    void* nested = NULL;
+    while ((nested = p_class_get_nested_types(parent_cls, &iter)) != NULL) {
+        const char* nname = p_class_get_name(nested);
+        if (nname && strcmp(nname, target_name) == 0) return nested;
+    }
+    return NULL;
+}
 
 typedef struct {
     void* klass;
@@ -157,7 +226,7 @@ static void hook_TellMeDomainProductionConfig_ctor(void* self, void* method) {
     (void)method;
     for (int i = 0; i < g_cfg_field_count; i++) {
         void* s = p_string_new(g_cfg_fields[i].value);
-        *(void**)((uint8_t*)self + g_cfg_fields[i].offset) = s;
+        set_managed_field(self, (void**)((uint8_t*)self + g_cfg_fields[i].offset), s);
     }
     plat_log("[v6hook] TellMeDomainProductionConfig..ctor redirected %d fields to 127.0.0.1:%d",
              g_cfg_field_count, g_hcfg.port);
@@ -264,20 +333,20 @@ static void hook_PlayerIdentifierModel_ctor(void* self, void* pid, void* pwd, vo
             p_orig_pim_ctor(self, pid, pwd, idt, acc, method);
             return;
         }
-        if (g_pim_off_pid) *(void**)((uint8_t*)self + g_pim_off_pid) = pid;
-        if (g_pim_off_pwd) *(void**)((uint8_t*)self + g_pim_off_pwd) = pwd;
-        if (g_pim_off_idt) *(void**)((uint8_t*)self + g_pim_off_idt) = idt;
-        if (g_pim_off_acc) *(void**)((uint8_t*)self + g_pim_off_acc) = acc;
+        if (g_pim_off_pid) set_managed_field(self, (void**)((uint8_t*)self + g_pim_off_pid), pid);
+        if (g_pim_off_pwd) set_managed_field(self, (void**)((uint8_t*)self + g_pim_off_pwd), pwd);
+        if (g_pim_off_idt) set_managed_field(self, (void**)((uint8_t*)self + g_pim_off_idt), idt);
+        if (g_pim_off_acc) set_managed_field(self, (void**)((uint8_t*)self + g_pim_off_acc), acc);
         return;
     }
     if (p_orig_pim_ctor) {
         p_orig_pim_ctor(self, pid, pwd, idt, acc, method);
         return;
     }
-    *(void**)((uint8_t*)self + 0x10) = pid;
-    *(void**)((uint8_t*)self + 0x18) = pwd;
-    *(void**)((uint8_t*)self + 0x20) = idt;
-    *(void**)((uint8_t*)self + 0x28) = acc;
+    set_managed_field(self, (void**)((uint8_t*)self + 0x10), pid);
+    set_managed_field(self, (void**)((uint8_t*)self + 0x18), pwd);
+    set_managed_field(self, (void**)((uint8_t*)self + 0x20), idt);
+    set_managed_field(self, (void**)((uint8_t*)self + 0x28), acc);
 }
 
 static uint8_t hook_ServiceEndAnnouncement(void* close_action, void* skip_action, uint8_t is_force, uint8_t is_chk, void* method) {
@@ -331,16 +400,17 @@ static void hook_EventRotationBehaviour_Setup(void* self, void* model, void* met
                         plat_log("[v6hook] Filtered EOS banner from EventRotationBehaviour: %s", buf);
                         continue;
                     }
-                    elems[w++] = elems[i];
+                    set_managed_field(arr, &elems[w], elems[i]);
+                    w++;
                 }
-                for (int32_t i = w; i < cnt; i++) elems[i] = NULL;
+                for (int32_t i = w; i < cnt; i++) set_managed_field(arr, &elems[i], NULL);
                 *psize = w;
                 remaining = w;
             }
         }
     }
     if (g_erb_off_viewmodel) {
-        *(void**)((uint8_t*)self + g_erb_off_viewmodel) = model;
+        set_managed_field(self, (void**)((uint8_t*)self + g_erb_off_viewmodel), model);
     }
     if (remaining <= 0) {
         if (p_comp_get_go && p_go_set_active) {
@@ -389,11 +459,13 @@ static uint8_t hook_LegendMastery_AnyCanLegendEnhance_1(int32_t group_id, void* 
 
 // ---- 2c3. MenuPlatePageBehaviour menuSupportButton -> Open Offline Console (ICF-guarded) ----
 typedef void* (*fn_base_get_state)(void* self, void* method);
+typedef int32_t (*fn_substate_get_state)(void* st, void* method);
 typedef uint8_t (*fn_substate_is_state)(void* st, int32_t state, void* method);
 typedef void (*fn_substate_set_state)(void* st, int32_t state, uint8_t force, void* method);
 
 static void* g_cls_menu_plate = NULL;
 static fn_base_get_state p_base_get_state = NULL;
+static fn_substate_get_state p_substate_get_state = NULL;
 static fn_substate_is_state p_substate_is_state = NULL;
 static fn_substate_set_state p_substate_set_state = NULL;
 
@@ -489,8 +561,10 @@ static int g_op_logged = 0;
 
 static void* hook_PathUtility_GetOpeningMoviePath(void* method) {
     (void)method;
-    int is_tw = (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0);
-    int is_en = (strcmp(g_hcfg.lang, "en") == 0 || strcmp(g_hcfg.lang, "EN") == 0);
+    char lang_buf[32];
+    copy_cfg_lang(lang_buf, sizeof(lang_buf));
+    int is_tw = (strcmp(lang_buf, "zh-TW") == 0 || strcmp(lang_buf, "zh_tw") == 0);
+    int is_en = (strcmp(lang_buf, "en") == 0 || strcmp(lang_buf, "EN") == 0);
     if (is_tw || is_en) {
         const char* suf = is_tw ? "zh_tw" : "en";
         char cand[1024];
@@ -512,7 +586,7 @@ static void* hook_PathUtility_GetOpeningMoviePath(void* method) {
             if (plat_file_exists(cand)) {
                 if (!g_op_logged) {
                     g_op_logged = 1;
-                    plat_log("[v6hook] Opening PV redirected (%s) -> %s", g_hcfg.lang, cand);
+                    plat_log("[v6hook] Opening PV redirected (%s) -> %s", lang_buf, cand);
                 }
                 return p_string_new(cand);
             }
@@ -602,31 +676,23 @@ static void* hook_FileInstaller_FileInstall(void* self, void* file_path, void* e
     return NULL;
 }
 
-// ---- 2e0. Thread-Safe Scenario ID Capture & Live EVSC4.00 Binary Overlay ----
-static volatile int g_adv_id_lock = 0;
-static char g_cur_adv_id[128] = "";
-
-static void adv_id_set(const char* id) {
-    if (!id || id[0] == '\0') return;
-    while (__sync_lock_test_and_set(&g_adv_id_lock, 1)) {}
-    snprintf(g_cur_adv_id, sizeof(g_cur_adv_id), "%s", id);
-    __sync_lock_release(&g_adv_id_lock);
-}
-
-static void adv_id_get(char* out, size_t out_sz) {
-    if (!out || out_sz == 0) return;
-    while (__sync_lock_test_and_set(&g_adv_id_lock, 1)) {}
-    snprintf(out, out_sz, "%s", g_cur_adv_id);
-    __sync_lock_release(&g_adv_id_lock);
-}
+// ---- 2e0. Thread-Safe Scenario ID FIFO Ring & Live EVSC4.00 Binary Overlay (P1-9) ----
+// Separates authoritative LoadRequestTextAsset FIFO queue from speculative resolve_overlay_buf
+// fallback so preloading/path-probing scenario B never clobbers scenario A before AdvEVSCData.setData.
+#define ADV_REQ_RING_CAP 16
+static char g_adv_req_ring[ADV_REQ_RING_CAP][128];
+static int  g_adv_req_head = 0;
+static int  g_adv_req_count = 0;
+static char g_adv_fallback_id[128] = "";
 
 static int is_valid_adv_id_char(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
 }
 
-static void capture_adv_id_from_path(const char* raw_path) {
-    if (!raw_path || raw_path[0] == '\0') return;
+static int extract_adv_id_from_path(const char* raw_path, char* id_out, size_t id_sz) {
+    if (!raw_path || raw_path[0] == '\0' || !id_out || id_sz == 0) return 0;
+    id_out[0] = '\0';
     char norm[512];
     size_t len = 0;
     for (const char* s = raw_path; *s && len + 1 < sizeof(norm); s++) {
@@ -641,7 +707,7 @@ static void capture_adv_id_from_path(const char* raw_path) {
             break;
         }
     }
-    if (!marker || marker[0] == '\0') return;
+    if (!marker || marker[0] == '\0') return 0;
 
     char id[128];
     size_t j = 0;
@@ -657,13 +723,50 @@ static void capture_adv_id_from_path(const char* raw_path) {
         j -= 5;
         id[j] = '\0';
     } else {
-        return; // Not an EVSC scenario asset
+        return 0; // Not an EVSC scenario asset
     }
-    if (j == 0) return;
+    if (j == 0) return 0;
     for (size_t i = 0; i < j; i++) {
-        if (!is_valid_adv_id_char(id[i])) return;
+        if (!is_valid_adv_id_char(id[i])) return 0;
     }
-    adv_id_set(id);
+    snprintf(id_out, id_sz, "%s", id);
+    return 1;
+}
+
+static void adv_id_push_request(const char* id) {
+    if (!id || id[0] == '\0') return;
+    hook_mutex_lock(&g_adv_id_mu);
+    if (g_adv_req_count >= ADV_REQ_RING_CAP) {
+        g_adv_req_head = (g_adv_req_head + 1) % ADV_REQ_RING_CAP;
+        g_adv_req_count--;
+    }
+    int tail = (g_adv_req_head + g_adv_req_count) % ADV_REQ_RING_CAP;
+    snprintf(g_adv_req_ring[tail], sizeof(g_adv_req_ring[tail]), "%s", id);
+    g_adv_req_count++;
+    snprintf(g_adv_fallback_id, sizeof(g_adv_fallback_id), "%s", id);
+    hook_mutex_unlock(&g_adv_id_mu);
+}
+
+static void adv_id_note_overlay_path(const char* id) {
+    if (!id || id[0] == '\0') return;
+    hook_mutex_lock(&g_adv_id_mu);
+    snprintf(g_adv_fallback_id, sizeof(g_adv_fallback_id), "%s", id);
+    hook_mutex_unlock(&g_adv_id_mu);
+}
+
+static void adv_id_consume_for_setdata(char* out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    hook_mutex_lock(&g_adv_id_mu);
+    if (g_adv_req_count > 0) {
+        snprintf(out, out_sz, "%s", g_adv_req_ring[g_adv_req_head]);
+        snprintf(g_adv_fallback_id, sizeof(g_adv_fallback_id), "%s", g_adv_req_ring[g_adv_req_head]);
+        g_adv_req_head = (g_adv_req_head + 1) % ADV_REQ_RING_CAP;
+        g_adv_req_count--;
+    } else if (g_adv_fallback_id[0] != '\0') {
+        snprintf(out, out_sz, "%s", g_adv_fallback_id);
+    }
+    hook_mutex_unlock(&g_adv_id_mu);
 }
 
 typedef void* (*fn_adv_load_req_text)(void* self, void* bundle_name, void* method);
@@ -674,18 +777,23 @@ static fn_adv_evsc_set_data p_orig_adv_evsc_set_data = NULL;
 static void* hook_AdvBehaviourResourceDelegate_LoadRequestTextAsset(void* self, void* bundle_name, void* method) {
     if (bundle_name) {
         char path_buf[512];
+        char id_buf[128];
         il2cpp_str_to_utf8(bundle_name, path_buf, sizeof(path_buf));
-        capture_adv_id_from_path(path_buf);
+        if (extract_adv_id_from_path(path_buf, id_buf, sizeof(id_buf))) {
+            adv_id_push_request(id_buf);
+        }
     }
     return p_orig_adv_load_req_text ? p_orig_adv_load_req_text(self, bundle_name, method) : NULL;
 }
 
 static uint8_t hook_AdvEVSCData_setData(void* self, void* binary, void* method) {
     void* target_bin = binary;
-    if (g_hcfg.lang[0] != '\0' && strcmp(g_hcfg.lang, "ja") != 0 &&
+    char lang_buf[32];
+    copy_cfg_lang(lang_buf, sizeof(lang_buf));
+    if (lang_buf[0] != '\0' && strcmp(lang_buf, "ja") != 0 &&
         binary != NULL && g_cls_system_byte != NULL && p_array_new != NULL) {
         char adv_id[128];
-        adv_id_get(adv_id, sizeof(adv_id));
+        adv_id_consume_for_setdata(adv_id, sizeof(adv_id));
         if (adv_id[0] != '\0') {
             size_t in_len = p_array_length
                 ? (size_t)p_array_length(binary)
@@ -717,10 +825,17 @@ static uint8_t hook_AdvEVSCData_setData(void* self, void* binary, void* method) 
 static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
     while (*r == '/') r++;
     if (strchr(r, '/') == NULL) return 0;
-    capture_adv_id_from_path(r);
+    {
+        char ov_id[128];
+        if (extract_adv_id_from_path(r, ov_id, sizeof(ov_id))) {
+            adv_id_note_overlay_path(ov_id);
+        }
+    }
 
-    int is_tw = (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0);
-    int is_en = (strcmp(g_hcfg.lang, "en") == 0 || strcmp(g_hcfg.lang, "EN") == 0);
+    char lang_buf[32];
+    copy_cfg_lang(lang_buf, sizeof(lang_buf));
+    int is_tw = (strcmp(lang_buf, "zh-TW") == 0 || strcmp(lang_buf, "zh_tw") == 0);
+    int is_en = (strcmp(lang_buf, "en") == 0 || strcmp(lang_buf, "EN") == 0);
     const char* ov_sub = is_tw ? "tw_overlay" : (is_en ? "en_overlay" : NULL);
     int is_winr = (strcmp(g_hcfg.platform, "winr") == 0);
 
@@ -818,7 +933,9 @@ static void* resolve_overlay_path(const char* r, void* fallback_str) {
     if (resolve_overlay_buf(r, cand, sizeof(cand))) return p_string_new(cand);
     if (r && strchr(r, '/') != NULL && g_missing_res_warn_cnt < 20) {
         g_missing_res_warn_cnt++;
-        plat_log("[v6hook] WARN unresolved resource path (lang=%s plat=%s): %s", g_hcfg.lang, g_hcfg.platform, r);
+        char lang_buf[32];
+        copy_cfg_lang(lang_buf, sizeof(lang_buf));
+        plat_log("[v6hook] WARN unresolved resource path (lang=%s plat=%s): %s", lang_buf, g_hcfg.platform, r);
     }
     if (fallback_str) return fallback_str;
     ensure_local_res_dir();
@@ -885,8 +1002,10 @@ static fn_void_int32 p_prefs_delete_key = NULL;
 static fn_bool_0 p_tut_is_playing = NULL;
 
 static char g_slot_prefs_tag[96] = "s_slot_1_e1";
-static time_t g_slot_prefs_last_poll = 0;
 static int g_slot_prefs_inited = 0;
+static int g_slot_prefs_dirty = 0;
+static volatile int g_slot_poller_started = 0;
+static volatile int g_slot_poller_wake = 0;
 
 static int is_global_device_pref_key(int32_t t) {
     // Official PlayerPrefsHelperMethod.GetIgnoreKeyList() global device/UI preference keys
@@ -934,7 +1053,7 @@ static int parse_json_int_field(const char* json, const char* key, int def_val) 
     return atoi(p);
 }
 
-static void flush_playerprefs_cache(void) {
+static void flush_playerprefs_cache(const char* tag_for_log) {
     if (!g_fld_prefs_cache || !p_field_static_get_value || !p_object_get_class || !p_runtime_invoke) return;
     void* dict = NULL;
     p_field_static_get_value(g_fld_prefs_cache, &dict);
@@ -944,33 +1063,116 @@ static void flush_playerprefs_cache(void) {
     if (m_clr) {
         void* exc = NULL;
         p_runtime_invoke(m_clr, dict, NULL, &exc);
-        if (!exc) plat_log("[v6hook] Flushed PlayerPrefsHelperMethod.Cache for slot switch (%s)", g_slot_prefs_tag);
+        if (!exc) plat_log("[v6hook] Flushed PlayerPrefsHelperMethod.Cache for slot switch (%s)",
+                           tag_for_log ? tag_for_log : "");
+    }
+}
+
+// Performs HTTP GET /offline/slot/active off the UnityMain hot path (sync once at init, then bg thread).
+static void poll_active_slot_once(void) {
+    char resp[512];
+    int n = plat_http_local("GET", "/offline/slot/active", NULL, resp, sizeof(resp));
+    if (n <= 0 || resp[0] == '\0') return;
+    char sid[48];
+    parse_json_str_field(resp, "slot_id", sid, sizeof(sid));
+    int ep = parse_json_int_field(resp, "prefs_epoch", 1);
+    if (ep <= 0) ep = 1;
+    if (sid[0] == '\0') snprintf(sid, sizeof(sid), "slot_1");
+    char next_tag[96];
+    snprintf(next_tag, sizeof(next_tag), "s_%s_e%d", sid, ep);
+
+    int log_init = 0;
+    int log_switch = 0;
+    hook_mutex_lock(&g_slot_mu);
+    if (!g_slot_prefs_inited) {
+        snprintf(g_slot_prefs_tag, sizeof(g_slot_prefs_tag), "%s", next_tag);
+        g_slot_prefs_inited = 1;
+        log_init = 1;
+    } else if (strcmp(g_slot_prefs_tag, next_tag) != 0) {
+        snprintf(g_slot_prefs_tag, sizeof(g_slot_prefs_tag), "%s", next_tag);
+        g_slot_prefs_dirty = 1;
+        log_switch = 1;
+    }
+    hook_mutex_unlock(&g_slot_mu);
+
+    if (log_init) {
+        plat_log("[v6hook] Slot PlayerPrefs isolation active: prefix=%s", next_tag);
+    } else if (log_switch) {
+        plat_log("[v6hook] Slot switch detected on bg poller -> prefix=%s (queued cache flush)", next_tag);
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI slot_prefs_poller_thread(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        for (int i = 0; i < 20; i++) {
+            Sleep(100);
+            if (__sync_bool_compare_and_swap(&g_slot_poller_wake, 1, 0)) break;
+        }
+        poll_active_slot_once();
+    }
+    return 0;
+}
+#else
+static void* slot_prefs_poller_thread(void* arg) {
+    (void)arg;
+    for (;;) {
+        for (int i = 0; i < 20; i++) {
+            usleep(100000);
+            if (__sync_bool_compare_and_swap(&g_slot_poller_wake, 1, 0)) break;
+        }
+        poll_active_slot_once();
+    }
+    return NULL;
+}
+#endif
+
+static void start_slot_prefs_poller(void) {
+    if (!__sync_bool_compare_and_swap(&g_slot_poller_started, 0, 1)) return;
+#ifdef _WIN32
+    HANDLE h = CreateThread(NULL, 0, slot_prefs_poller_thread, NULL, 0, NULL);
+    if (h) {
+        CloseHandle(h);
+    } else {
+        g_slot_poller_started = 0;
+        plat_log("[v6hook] WARN CreateThread for slot prefs poller failed");
+    }
+#else
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, slot_prefs_poller_thread, NULL) == 0) {
+        pthread_detach(tid);
+    } else {
+        g_slot_poller_started = 0;
+        plat_log("[v6hook] WARN pthread_create for slot prefs poller failed");
+    }
+#endif
+}
+
+// Non-blocking UnityMain helper: reads cached slot tag & flushes managed cache if bg poller flagged dirty.
+static void get_active_slot_tag_and_flush(char* out, size_t out_sz) {
+    char local_tag[96];
+    int dirty = 0;
+    hook_mutex_lock(&g_slot_mu);
+    snprintf(local_tag, sizeof(local_tag), "%s", g_slot_prefs_tag);
+    if (g_slot_prefs_dirty) {
+        dirty = 1;
+        g_slot_prefs_dirty = 0;
+    }
+    hook_mutex_unlock(&g_slot_mu);
+    if (dirty) {
+        flush_playerprefs_cache(local_tag);
+    }
+    if (out && out_sz > 0) {
+        snprintf(out, out_sz, "%s", local_tag);
     }
 }
 
 static void refresh_active_slot_tag(int force) {
-    time_t now = time(NULL);
-    if (!force && g_slot_prefs_inited && (now - g_slot_prefs_last_poll) < 2) return;
-    g_slot_prefs_last_poll = now;
-    char resp[512];
-    int n = plat_http_local("GET", "/offline/slot/active", NULL, resp, sizeof(resp));
-    if (n > 0 && resp[0] != '\0') {
-        char sid[48];
-        parse_json_str_field(resp, "slot_id", sid, sizeof(sid));
-        int ep = parse_json_int_field(resp, "prefs_epoch", 1);
-        if (ep <= 0) ep = 1;
-        if (sid[0] == '\0') snprintf(sid, sizeof(sid), "slot_1");
-        char next_tag[96];
-        snprintf(next_tag, sizeof(next_tag), "s_%s_e%d", sid, ep);
-        if (!g_slot_prefs_inited) {
-            snprintf(g_slot_prefs_tag, sizeof(g_slot_prefs_tag), "%s", next_tag);
-            g_slot_prefs_inited = 1;
-            plat_log("[v6hook] Slot PlayerPrefs isolation active: prefix=%s", g_slot_prefs_tag);
-        } else if (strcmp(g_slot_prefs_tag, next_tag) != 0) {
-            snprintf(g_slot_prefs_tag, sizeof(g_slot_prefs_tag), "%s", next_tag);
-            flush_playerprefs_cache();
-        }
+    if (force) {
+        __sync_lock_test_and_set(&g_slot_poller_wake, 1);
     }
+    get_active_slot_tag_and_flush(NULL, 0);
 }
 
 void hook_common_on_battle_setup(void) {
@@ -1008,9 +1210,10 @@ static void* hook_PlayerPrefsTypeExtend_GetKey(int32_t type, void* method) {
         // Tutorial battle guard: isolate BattleOption to a guaranteed-empty key
         return p_string_new("__tut_clean_BattleOption");
     }
-    refresh_active_slot_tag(0);
+    char tag_buf[96];
+    get_active_slot_tag_and_flush(tag_buf, sizeof(tag_buf));
     char scoped[224];
-    snprintf(scoped, sizeof(scoped), "%s_%s", g_slot_prefs_tag, base_key);
+    snprintf(scoped, sizeof(scoped), "%s_%s", tag_buf, base_key);
     return p_string_new(scoped);
 }
 
@@ -1047,7 +1250,7 @@ static void* make_unity_action_arr1(void* ua) {
     if (!g_cls_unity_action || !p_array_new || !ua) return NULL;
     void* arr = p_array_new(g_cls_unity_action, 1);
     if (!arr) return NULL;
-    *(void**)((uint8_t*)arr + 32) = ua;
+    set_managed_field(arr, (void**)((uint8_t*)arr + 32), ua);
     return arr;
 }
 
@@ -1055,8 +1258,8 @@ static void hook_ItemConsumptionPopup_Initialize(
     void* self, void* item_name, int32_t item_count, void* decide_cb, void* cancel_cb, void* method) {
     (void)method;
     if (!self) return;
-    if (g_icp_off_decide) *(void**)((uint8_t*)self + g_icp_off_decide) = decide_cb;
-    if (g_icp_off_cancel) *(void**)((uint8_t*)self + g_icp_off_cancel) = cancel_cb;
+    if (g_icp_off_decide) set_managed_field(self, (void**)((uint8_t*)self + g_icp_off_decide), decide_cb);
+    if (g_icp_off_cancel) set_managed_field(self, (void**)((uint8_t*)self + g_icp_off_cancel), cancel_cb);
 
     void* btn_cancel = g_icp_off_btn_cancel ? *(void**)((uint8_t*)self + g_icp_off_btn_cancel) : NULL;
     void* btn_ok     = g_icp_off_btn_ok     ? *(void**)((uint8_t*)self + g_icp_off_btn_ok)     : NULL;
@@ -1081,7 +1284,9 @@ static void hook_ItemConsumptionPopup_Initialize(
         char name_buf[256];
         hook_common_str_to_utf8(item_name, name_buf, sizeof(name_buf));
         char formatted[512];
-        if (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0) {
+        char lang_buf[32];
+        copy_cfg_lang(lang_buf, sizeof(lang_buf));
+        if (strcmp(lang_buf, "zh-TW") == 0 || strcmp(lang_buf, "zh_tw") == 0) {
             // Verbatim official TW 4.3.0 literals from ItemConsumptionPopupBehaviour::Initialize
             snprintf(formatted, sizeof(formatted), "將消耗%d個<color=#ff8c00>%s</color>。\n確定要出擊嗎?", (int)item_count, name_buf);
         } else {
@@ -1098,6 +1303,407 @@ static void hook_ItemConsumptionPopup_Initialize(
         void* st = p_base_get_state(self, NULL);
         if (st) p_substate_set_state(st, 2, 1, NULL);
     }
+}
+
+// ---- 2h. Wave 3A Native Deadlock & Race Guards ----
+
+// ---- 2h1. P0-12: LoadingUiCanvas.EndLoadingScreen Inactive/Idle Guard (ICF-guarded) ----
+// Prevents setting state=2 on an inactive LoadingUiCanvas (which causes IsLoadingScreen()==true forever
+// and mis-parents PopupCanvas under LoadingController).
+// On Win64 GameAssembly.dll, MSVC /OPT:ICF folds 57 identical "this.state.SetState(2, true)" methods
+// to the same address; non-LoadingUiCanvas peers execute the exact original body untouched.
+typedef uint8_t (*fn_go_get_active_self)(void* go, void* method);
+static fn_go_get_active_self p_go_get_active_self = NULL;
+static void* g_cls_loading_ui_canvas = NULL;
+
+static void hook_LoadingUiCanvas_EndLoadingScreen(void* self, void* method) {
+    (void)method;
+    if (!self) return;
+    if (g_cls_loading_ui_canvas && p_object_get_class &&
+        p_object_get_class(self) == g_cls_loading_ui_canvas) {
+        if (p_comp_get_go && p_go_get_active_self) {
+            void* go = p_comp_get_go(self, NULL);
+            if (!go || !p_go_get_active_self(go, NULL)) {
+                return;
+            }
+        }
+        if (p_base_get_state && p_substate_is_state) {
+            void* st = p_base_get_state(self, NULL);
+            if (!st || p_substate_is_state(st, 0, NULL)) {
+                return;
+            }
+        }
+    }
+    if (p_base_get_state && p_substate_set_state) {
+        void* st = p_base_get_state(self, NULL);
+        if (st) p_substate_set_state(st, 2, 1, NULL);
+    }
+}
+
+// ---- 2h2. P0-10 & P0-11: Tutorial Engine Re-Entry Reset & Retry-Zero Softlock Guards ----
+typedef struct {
+    void* state;
+    void* ui_behaviour;
+    uint8_t is_transition;
+    uint8_t is_press;
+    void* tutorial_id;
+} StTutorialCommandParam;
+
+_Static_assert(sizeof(StTutorialCommandParam) == 32, "StTutorialCommandParam ABI size must be 32 bytes");
+
+typedef void*   (*fn_tut_get_commands)(void* self, void* tutorial_id, void* method);
+typedef uint8_t (*fn_tut_cmd_execute)(void* self, StTutorialCommandParam param, void* method);
+typedef void    (*fn_tut_set_can_input)(uint8_t can_input, void* method);
+
+static fn_tut_get_commands p_orig_tut_get_commands = NULL;
+static fn_tut_cmd_execute  p_orig_tut_btn_execute = NULL;
+static fn_tut_cmd_execute  p_orig_tut_thumb_execute = NULL;
+static fn_tut_cmd_execute  p_orig_tut_map_execute = NULL;
+static fn_tut_set_can_input p_tut_set_can_input = NULL;
+
+static void* g_cls_tut_btn = NULL;
+static void* g_cls_tut_thumb = NULL;
+static void* g_cls_tut_map = NULL;
+static void* g_cls_tut_wait_tr = NULL;
+
+static size_t g_tut_btn_off_clicked = 0;
+static size_t g_tut_btn_off_retry = 0;
+static size_t g_tut_thumb_off_retry = 0;
+static size_t g_tut_thumb_off_tapwait = 0;
+static size_t g_tut_map_off_retry = 0;
+static size_t g_tut_wait_off_chkpopup = 0;
+
+#define TUT_RETRY_SLOTS 32
+typedef struct {
+    void* inst;
+    int32_t retries;
+} TutRetrySlot;
+static TutRetrySlot g_tut_retry_slots[TUT_RETRY_SLOTS];
+
+static void tut_retry_clear(void* inst) {
+    if (!inst) return;
+    for (int i = 0; i < TUT_RETRY_SLOTS; i++) {
+        if (g_tut_retry_slots[i].inst == inst) {
+            g_tut_retry_slots[i].inst = NULL;
+            g_tut_retry_slots[i].retries = 0;
+        }
+    }
+}
+
+static int32_t tut_retry_inc(void* inst) {
+    if (!inst) return 1;
+    int empty = -1;
+    for (int i = 0; i < TUT_RETRY_SLOTS; i++) {
+        if (g_tut_retry_slots[i].inst == inst) {
+            g_tut_retry_slots[i].retries++;
+            return g_tut_retry_slots[i].retries;
+        }
+        if (empty < 0 && g_tut_retry_slots[i].inst == NULL) empty = i;
+    }
+    int slot = (empty >= 0) ? empty : 0;
+    g_tut_retry_slots[slot].inst = inst;
+    g_tut_retry_slots[slot].retries = 1;
+    return 1;
+}
+
+static void* hook_TutorialDataStore_GetTutorialCommands(void* self, void* tutorial_id, void* method) {
+    void* list = p_orig_tut_get_commands ? p_orig_tut_get_commands(self, tutorial_id, method) : NULL;
+    if (!list || !p_object_get_class) return list;
+
+    // TutorialDataStore.GetTutorialCommands has only one caller (TutorialCommandController.StartTutorial),
+    // so resetting mutable fields on cached command models here is 100% re-entry safe.
+    void* lcls = p_object_get_class(list);
+    void* f_items = lcls ? p_class_get_field_from_name(lcls, "_items") : NULL;
+    void* f_size  = lcls ? p_class_get_field_from_name(lcls, "_size") : NULL;
+    if (!f_items || !f_size) return list;
+
+    void* arr = *(void**)((uint8_t*)list + p_field_get_offset(f_items));
+    int32_t cnt = *(int32_t*)((uint8_t*)list + p_field_get_offset(f_size));
+    if (!arr || cnt <= 0 || cnt > 2048) return list;
+
+    void** elems = (void**)((uint8_t*)arr + 32);
+    for (int32_t i = 0; i < cnt; i++) {
+        void* elem = elems[i];
+        if (!elem) continue;
+        void* ecls = p_object_get_class(elem);
+        if (!ecls) continue;
+        if (ecls == g_cls_tut_btn) {
+            if (g_tut_btn_off_clicked) *(uint8_t*)((uint8_t*)elem + g_tut_btn_off_clicked) = 0;
+            if (g_tut_btn_off_retry)   *(int32_t*)((uint8_t*)elem + g_tut_btn_off_retry) = 0;
+            tut_retry_clear(elem);
+        } else if (ecls == g_cls_tut_thumb) {
+            if (g_tut_thumb_off_retry)   *(int32_t*)((uint8_t*)elem + g_tut_thumb_off_retry) = 0;
+            if (g_tut_thumb_off_tapwait) *(uint8_t*)((uint8_t*)elem + g_tut_thumb_off_tapwait) = 0;
+            tut_retry_clear(elem);
+        } else if (ecls == g_cls_tut_map) {
+            if (g_tut_map_off_retry) *(int32_t*)((uint8_t*)elem + g_tut_map_off_retry) = 0;
+            tut_retry_clear(elem);
+        } else if (ecls == g_cls_tut_wait_tr) {
+            if (g_tut_wait_off_chkpopup) *(uint8_t*)((uint8_t*)elem + g_tut_wait_off_chkpopup) = 0;
+        }
+    }
+    return list;
+}
+
+static uint8_t hook_TutDispButton_Execute(void* self, StTutorialCommandParam param, void* method) {
+    int32_t st_before = (param.state && p_substate_get_state) ? p_substate_get_state(param.state, NULL) : -1;
+    uint8_t ret = p_orig_tut_btn_execute ? p_orig_tut_btn_execute(self, param, method) : 0;
+    if (!self) return ret;
+    int32_t st_after = (param.state && p_substate_get_state) ? p_substate_get_state(param.state, NULL) : -1;
+
+    if (st_before == 0 && st_after == 10 && !ret) {
+        int32_t cnt = tut_retry_inc(self);
+        if (g_tut_btn_off_retry) *(int32_t*)((uint8_t*)self + g_tut_btn_off_retry) = cnt;
+        if (cnt >= 5) {
+            tut_retry_clear(self);
+            plat_log("[v6hook] P0-10 TutorialCommandUIDispButtonModel hit retry limit (%d) -> skipping missing button", (int)cnt);
+            if (p_tut_set_can_input) p_tut_set_can_input(0, NULL);
+            return 1;
+        }
+    } else if (ret || (st_before == 0 && st_after == 1)) {
+        tut_retry_clear(self);
+    }
+    return ret;
+}
+
+static uint8_t hook_TutDispUnitThumb_Execute(void* self, StTutorialCommandParam param, void* method) {
+    int32_t st_before = (param.state && p_substate_get_state) ? p_substate_get_state(param.state, NULL) : -1;
+    uint8_t ret = p_orig_tut_thumb_execute ? p_orig_tut_thumb_execute(self, param, method) : 0;
+    if (!self) return ret;
+    int32_t st_after = (param.state && p_substate_get_state) ? p_substate_get_state(param.state, NULL) : -1;
+
+    if ((st_before == 0 || st_before == 1) && st_after == 10 && !ret) {
+        int32_t cnt = tut_retry_inc(self);
+        if (g_tut_thumb_off_retry) *(int32_t*)((uint8_t*)self + g_tut_thumb_off_retry) = cnt;
+        if (cnt >= 5) {
+            tut_retry_clear(self);
+            plat_log("[v6hook] P0-10 TutorialCommandUIDispUnitThumbModel hit retry limit (%d) -> skipping missing thumb", (int)cnt);
+            if (p_tut_set_can_input) p_tut_set_can_input(0, NULL);
+            return 1;
+        }
+    } else if (ret || (st_after >= 2 && st_after != 10)) {
+        tut_retry_clear(self);
+    }
+    return ret;
+}
+
+static uint8_t hook_TutDispMapNode_Execute(void* self, StTutorialCommandParam param, void* method) {
+    int32_t st_before = (param.state && p_substate_get_state) ? p_substate_get_state(param.state, NULL) : -1;
+    uint8_t ret = p_orig_tut_map_execute ? p_orig_tut_map_execute(self, param, method) : 0;
+    if (!self) return ret;
+    int32_t st_after = (param.state && p_substate_get_state) ? p_substate_get_state(param.state, NULL) : -1;
+
+    if (st_before == 0 && st_after == 10 && !ret) {
+        int32_t cnt = tut_retry_inc(self);
+        if (g_tut_map_off_retry) *(int32_t*)((uint8_t*)self + g_tut_map_off_retry) = cnt;
+        if (cnt >= 5) {
+            tut_retry_clear(self);
+            plat_log("[v6hook] P0-10 TutorialCommandUIDispMapNodeModel hit retry limit (%d) -> advancing to hide state", (int)cnt);
+            if (param.state && p_substate_set_state) {
+                p_substate_set_state(param.state, 1, 1, NULL);
+            }
+            return 0;
+        }
+    } else if (ret || (st_before == 0 && st_after != 0 && st_after != 10)) {
+        tut_retry_clear(self);
+    }
+    return ret;
+}
+
+// ---- 2h3. P0-8, P0-9, P1-3: PopupController Guards ----
+typedef void    (*fn_bitflag_reset)(void* bf, void* method);
+typedef uint8_t (*fn_bitflag_has)(void* bf, int32_t bit, void* method);
+typedef void    (*fn_bitflag_bitop)(void* bf, int32_t bit, void* method);
+
+static fn_bitflag_reset p_bitflag_reset = NULL;
+static fn_bitflag_has   p_bitflag_has = NULL;
+static fn_bitflag_bitop p_bitflag_add = NULL;
+static fn_bitflag_bitop p_bitflag_del = NULL;
+
+static fn_void_self p_orig_pc_release_all = NULL;
+static fn_void_self p_orig_pc_update = NULL;
+static fn_void_self p_orig_pc_load_cb = NULL;
+
+static size_t g_pc_off_flag = 0;
+static size_t g_pc_off_req_popup = 0;
+static size_t g_pc_dc29_1_off_popup = 0;
+static size_t g_pc_dc29_1_off_locals1 = 0;
+static size_t g_pc_dc29_0_off_this = 0;
+
+static int g_pc_deferred_open_bit0 = 0;
+
+static void hook_PopupController_ReleaseAll(void* self, void* method) {
+    if (p_orig_pc_release_all) p_orig_pc_release_all(self, method);
+    g_pc_deferred_open_bit0 = 0;
+    if (self && g_pc_off_flag && p_bitflag_reset) {
+        void* flag = *(void**)((uint8_t*)self + g_pc_off_flag);
+        if (flag) p_bitflag_reset(flag, NULL);
+    }
+}
+
+static void hook_PopupController_LoadCb(void* self, void* method) {
+    if (!self || !p_orig_pc_load_cb) return;
+    void* closure_popup = g_pc_dc29_1_off_popup ? *(void**)((uint8_t*)self + g_pc_dc29_1_off_popup) : NULL;
+    void* locals1 = g_pc_dc29_1_off_locals1 ? *(void**)((uint8_t*)self + g_pc_dc29_1_off_locals1) : NULL;
+    void* controller = (locals1 && g_pc_dc29_0_off_this) ? *(void**)((uint8_t*)locals1 + g_pc_dc29_0_off_this) : NULL;
+
+    if (!closure_popup || !controller || !g_pc_off_req_popup) {
+        p_orig_pc_load_cb(self, method);
+        return;
+    }
+
+    void** req_slot = (void**)((uint8_t*)controller + g_pc_off_req_popup);
+    void* cur_req = *req_slot;
+    if (cur_req == closure_popup) {
+        // Fast path: no concurrent Open(B) overwrote _requestPopup during State 1 load
+        p_orig_pc_load_cb(self, method);
+        return;
+    }
+
+    // P0-8: _requestPopup was overwritten (or cleared) while this popup was loading!
+    // Temporarily restore closure->popup so PopupController.cs:307 reads a non-null entity,
+    // then restore pending_req and re-arm _flag bit 0 so popup B opens immediately after A.
+    void* pending_req = cur_req;
+    set_managed_field(controller, req_slot, closure_popup);
+    p_orig_pc_load_cb(self, method);
+
+    if (pending_req != NULL && *req_slot == closure_popup) {
+        set_managed_field(controller, req_slot, pending_req);
+        if (g_pc_off_flag && p_bitflag_add) {
+            void* flag = *(void**)((uint8_t*)controller + g_pc_off_flag);
+            if (flag) p_bitflag_add(flag, 0, NULL);
+        }
+        plat_log("[v6hook] P0-8 PopupController load guard preserved queued Open(B)=%p after load of A=%p",
+                 pending_req, closure_popup);
+    }
+}
+
+static void hook_PopupController_Update(void* self, void* method) {
+    if (!self || !p_orig_pc_update) return;
+    if (!g_pc_off_flag || !p_base_get_state || !p_substate_get_state ||
+        !p_bitflag_has || !p_bitflag_add || !p_bitflag_del) {
+        p_orig_pc_update(self, method);
+        return;
+    }
+
+    void* st = p_base_get_state(self, NULL);
+    void* flag = *(void**)((uint8_t*)self + g_pc_off_flag);
+    int32_t cur_state = st ? p_substate_get_state(st, NULL) : -1;
+
+    if (g_pc_deferred_open_bit0 && flag && (cur_state == 0 || cur_state == 3)) {
+        p_bitflag_add(flag, 0, NULL);
+        g_pc_deferred_open_bit0 = 0;
+    }
+
+    int hid_open_this_frame = 0;
+    if (cur_state == 2 && flag && p_bitflag_has(flag, 0, NULL) && p_bitflag_has(flag, 1, NULL)) {
+        // P0-9: Both Open (bit 0) and Close (bit 1) are pending while a popup is open (State 2).
+        // Hide bit 0 for this Update so Close (bit 1) runs first (State 3), then restore bit 0.
+        p_bitflag_del(flag, 0, NULL);
+        g_pc_deferred_open_bit0 = 1;
+        hid_open_this_frame = 1;
+    }
+
+    p_orig_pc_update(self, method);
+
+    if (hid_open_this_frame && g_pc_deferred_open_bit0) {
+        void* st_after = p_base_get_state(self, NULL);
+        int32_t next_state = st_after ? p_substate_get_state(st_after, NULL) : -1;
+        if (next_state == 3 || next_state == 0) {
+            void* flag_after = *(void**)((uint8_t*)self + g_pc_off_flag);
+            if (flag_after) p_bitflag_add(flag_after, 0, NULL);
+            g_pc_deferred_open_bit0 = 0;
+        }
+    }
+}
+
+// ---- 2h4. P0-7: NetworkManager.ResolveApiList Finally1 Callback-Disable Guard ----
+// Suppresses ONLY the single EventSystemUtility.Enable() inside <ResolveApiList>d__12.<>m__Finally1
+// when the API's Finish() callback in the same MoveNext() invocation explicitly called Disable()
+// (and did not re-Enable() before Finally1). Never alters global EventSystemUtility semantics.
+typedef uint8_t (*fn_bool_self)(void* self, void* method);
+typedef void    (*fn_void_static_0)(void* method);
+
+static fn_bool_self     p_orig_ral_movenext = NULL;
+static fn_void_self     p_orig_ral_finally1 = NULL;
+static fn_void_static_0 p_orig_es_enable = NULL;
+static fn_void_static_0 p_orig_es_disable = NULL;
+static size_t           g_ral_off_state = 0;
+
+static uintptr_t g_ral_track_tid = 0;
+static int       g_ral_armed = 0;
+static int       g_ral_cb_disabled = 0;
+static int       g_ral_in_finally1 = 0;
+
+static uint8_t hook_ResolveApiList_MoveNext(void* self, void* method) {
+    if (!p_orig_ral_movenext) return 0;
+    int32_t st = (self && g_ral_off_state) ? *(int32_t*)((uint8_t*)self + g_ral_off_state) : -1;
+    uintptr_t tid = hook_current_tid();
+
+    int arm_now = (st == 1 || st == 2 || st == 3);
+    if (arm_now) {
+        g_ral_track_tid = tid;
+        g_ral_armed = 1;
+        g_ral_cb_disabled = 0;
+        g_ral_in_finally1 = 0;
+    } else if (g_ral_armed && tid == g_ral_track_tid) {
+        // Defensive cleanup in case a previous MoveNext unwound via C++ exception
+        g_ral_armed = 0;
+        g_ral_cb_disabled = 0;
+        g_ral_in_finally1 = 0;
+    }
+
+    uint8_t res = p_orig_ral_movenext(self, method);
+
+    if (arm_now && tid == g_ral_track_tid) {
+        g_ral_armed = 0;
+        g_ral_cb_disabled = 0;
+        g_ral_in_finally1 = 0;
+    }
+    return res;
+}
+
+static void hook_ResolveApiList_Finally1(void* self, void* method) {
+    if (!p_orig_ral_finally1) return;
+    if (g_ral_armed && hook_current_tid() == g_ral_track_tid) {
+        int prev_fin = g_ral_in_finally1;
+        g_ral_in_finally1 = 1;
+        p_orig_ral_finally1(self, method);
+        g_ral_in_finally1 = prev_fin;
+        if (prev_fin == 0) {
+            // Disarm immediately after terminal Finally1 so C++ exception unwind
+            // past MoveNext's C epilogue can never leave g_ral_armed stuck at 1.
+            g_ral_cb_disabled = 0;
+            g_ral_armed = 0;
+        }
+        return;
+    }
+    p_orig_ral_finally1(self, method);
+}
+
+static void hook_EventSystemUtility_Disable(void* method) {
+    if (g_ral_armed && !g_ral_in_finally1 && hook_current_tid() == g_ral_track_tid) {
+        g_ral_cb_disabled = 1;
+    }
+    if (p_orig_es_disable) p_orig_es_disable(method);
+}
+
+static void hook_EventSystemUtility_Enable(void* method) {
+    if (g_ral_armed && hook_current_tid() == g_ral_track_tid) {
+        if (g_ral_in_finally1) {
+            int suppress = g_ral_cb_disabled;
+            g_ral_cb_disabled = 0;
+            g_ral_in_finally1 = 0;
+            g_ral_armed = 0;
+            if (suppress) {
+                plat_log("[v6hook] P0-7 Suppressed ResolveApiList.Finally1 Enable() overriding callback Disable()");
+                return;
+            }
+        } else {
+            g_ral_cb_disabled = 0;
+        }
+    }
+    if (p_orig_es_enable) p_orig_es_enable(method);
 }
 
 // ---- 3. Shared Synchronous Hook Installer ----
@@ -1125,6 +1731,7 @@ int hook_common_is_installed(void) {
 
 void hook_common_install_all(void* il2cpp_lib) {
     if (!__sync_bool_compare_and_swap(&g_hooks_installed, 0, 1)) return;
+    ensure_hook_mutexes();
     if (!il2cpp_lib) {
         plat_log("[v6hook] ERROR hook_common_install_all called with NULL lib");
         return;
@@ -1154,6 +1761,7 @@ void hook_common_install_all(void* il2cpp_lib) {
     p_array_length = (fn_array_length)plat_dlsym(il2cpp_lib, "il2cpp_array_length");
     p_field_static_get_value = (fn_field_static_get_value)plat_dlsym(il2cpp_lib, "il2cpp_field_static_get_value");
     p_resolve_icall = (fn_resolve_icall)plat_dlsym(il2cpp_lib, "il2cpp_resolve_icall");
+    p_gc_wbarrier_set_field = (fn_gc_wbarrier_set_field)plat_dlsym(il2cpp_lib, "il2cpp_gc_wbarrier_set_field");
     ingame_ui_bind_extra_symbols(il2cpp_lib);
 
     if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image || !p_image_get_name ||
@@ -1176,8 +1784,10 @@ void hook_common_install_all(void* il2cpp_lib) {
         void* go_cls = p_class_from_name(core_img, "UnityEngine", "GameObject");
         void* m_go = comp_cls ? p_class_get_method_from_name(comp_cls, "get_gameObject", 0) : NULL;
         void* m_sa = go_cls ? p_class_get_method_from_name(go_cls, "SetActive", 1) : NULL;
+        void* m_as = go_cls ? p_class_get_method_from_name(go_cls, "get_activeSelf", 0) : NULL;
         if (m_go && *(void**)m_go) p_comp_get_go = (fn_comp_get_go)(*(void**)m_go);
         if (m_sa && *(void**)m_sa) p_go_set_active = (fn_go_set_active)(*(void**)m_sa);
+        if (m_as && *(void**)m_as) p_go_get_active_self = (fn_go_get_active_self)(*(void**)m_as);
     }
 
     // A) TellMeDomainProductionConfig..ctor
@@ -1391,10 +2001,12 @@ void hook_common_install_all(void* il2cpp_lib) {
             if (m_gs && *(void**)m_gs) p_base_get_state = (fn_base_get_state)(*(void**)m_gs);
         }
         if (ss_cls) {
-            void* m_is = p_class_get_method_from_name(ss_cls, "IsState", 1);
-            void* m_ss = p_class_get_method_from_name(ss_cls, "SetState", 2);
-            if (m_is && *(void**)m_is) p_substate_is_state = (fn_substate_is_state)(*(void**)m_is);
-            if (m_ss && *(void**)m_ss) p_substate_set_state = (fn_substate_set_state)(*(void**)m_ss);
+            void* m_gst = p_class_get_method_from_name(ss_cls, "GetState", 0);
+            void* m_is  = p_class_get_method_from_name(ss_cls, "IsState", 1);
+            void* m_ss  = p_class_get_method_from_name(ss_cls, "SetState", 2);
+            if (m_gst && *(void**)m_gst) p_substate_get_state = (fn_substate_get_state)(*(void**)m_gst);
+            if (m_is  && *(void**)m_is)  p_substate_is_state  = (fn_substate_is_state)(*(void**)m_is);
+            if (m_ss  && *(void**)m_ss)  p_substate_set_state = (fn_substate_set_state)(*(void**)m_ss);
         }
     }
     void* mp_cls = p_class_from_name(img, "Alter.UI", "MenuPlatePageBehaviour");
@@ -1609,23 +2221,31 @@ void hook_common_install_all(void* il2cpp_lib) {
         void* tut_cls = p_class_from_name(img, "Domains.UseCase.Tutorial", "TutorialUseCase");
         if (tut_cls) {
             void* m_ip = p_class_get_method_from_name(tut_cls, "IsPlaying", 0);
+            void* m_sci = p_class_get_method_from_name(tut_cls, "SetCanInput", 1);
             if (m_ip && *(void**)m_ip) p_tut_is_playing = (fn_bool_0)(*(void**)m_ip);
+            if (m_sci && *(void**)m_sci) p_tut_set_can_input = (fn_tut_set_can_input)(*(void**)m_sci);
         }
         void* ppte_cls = p_class_from_name(img, "Common.CommonEnum", "PlayerPrefsTypeExtend");
         if (ppte_cls && g_cls_prefs_type && g_mi_enum_tostring && p_value_box) {
             void* m_gk = p_class_get_method_from_name(ppte_cls, "GetKey", 1);
             if (m_gk && *(void**)m_gk) {
-                refresh_active_slot_tag(1);
+                poll_active_slot_once();
+                start_slot_prefs_poller();
+                char init_tag[96];
+                get_active_slot_tag_and_flush(init_tag, sizeof(init_tag));
                 int ok = plat_patch_jmp(*(void**)m_gk, (void*)hook_PlayerPrefsTypeExtend_GetKey);
-                plat_log("[v6hook] Hooked PlayerPrefsTypeExtend.GetKey (slot prefs isolation + tutorial guard) ok=%d tag=%s",
-                         ok, g_slot_prefs_tag);
+                plat_log("[v6hook] Hooked PlayerPrefsTypeExtend.GetKey (bg-polled slot isolation + tutorial guard) ok=%d tag=%s",
+                         ok, init_tag);
             }
         }
     }
 
     // F1c) ItemConsumptionPopupBehaviour.Initialize localized wording (TW reordered official text + EN spacing)
-    if (strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0 ||
-        strcmp(g_hcfg.lang, "en") == 0 || strcmp(g_hcfg.lang, "EN") == 0) {
+    {
+        char init_lang[32];
+        copy_cfg_lang(init_lang, sizeof(init_lang));
+        if (strcmp(init_lang, "zh-TW") == 0 || strcmp(init_lang, "zh_tw") == 0 ||
+            strcmp(init_lang, "en") == 0 || strcmp(init_lang, "EN") == 0) {
         void* icp_cls = p_class_from_name(img, "Alter.UI", "ItemConsumptionPopupBehaviour");
         void* pop_cls = p_class_from_name(img, "Base.Component", "PopupComponentBehaviour");
         void* bb_cls  = p_class_from_name(img, "Common", "BaseBehaviour");
@@ -1669,8 +2289,9 @@ void hook_common_install_all(void* il2cpp_lib) {
                 p_ua_ctor && p_popup_setup_close && p_btn_change_normal && p_btn_set_listener &&
                 p_base_get_state && p_substate_set_state && g_mi_tmp_set_text_icp) {
                 int ok = plat_patch_jmp(*(void**)m_init, (void*)hook_ItemConsumptionPopup_Initialize);
-                plat_log("[v6hook] Hooked ItemConsumptionPopupBehaviour.Initialize (%s) ok=%d", g_hcfg.lang, ok);
+                plat_log("[v6hook] Hooked ItemConsumptionPopupBehaviour.Initialize (%s) ok=%d", init_lang, ok);
             }
+        }
         }
     }
 
@@ -1694,6 +2315,168 @@ void hook_common_install_all(void* il2cpp_lib) {
                 int ok = plat_patch_hook(*(void**)m_sd, (void*)hook_AdvEVSCData_setData, &orig);
                 if (ok && orig) p_orig_adv_evsc_set_data = (fn_adv_evsc_set_data)orig;
                 plat_log("[v6hook] Hooked Adventure.AdvEVSCData.setData(1) ok=%d", ok);
+            }
+        }
+    }
+
+    // F1e) Wave 3A Cross-Platform Client Deadlock & Race Guards
+    // 1. P0-12: LoadingUiCanvas.EndLoadingScreen inactive/state=0 guard (ICF-guarded jmp)
+    {
+        void* luc_cls = p_class_from_name(img, "Alter.UI", "LoadingUiCanvas");
+        if (luc_cls && p_base_get_state && p_substate_is_state && p_substate_set_state &&
+            p_comp_get_go && p_go_get_active_self) {
+            void* m_els = p_class_get_method_from_name(luc_cls, "EndLoadingScreen", 0);
+            if (m_els && *(void**)m_els) {
+                g_cls_loading_ui_canvas = luc_cls;
+                int ok = plat_patch_jmp(*(void**)m_els, (void*)hook_LoadingUiCanvas_EndLoadingScreen);
+                plat_log("[v6hook] P0-12 Hooked LoadingUiCanvas.EndLoadingScreen (ICF-guarded) ok=%d", ok);
+            }
+        }
+    }
+
+    // 2. P0-11 & P0-10: TutorialDataStore.GetTutorialCommands reset + TutorialCommandUIDisp* retry guard
+    {
+        g_cls_tut_btn     = p_class_from_name(img, "Domains.Master.Model", "TutorialCommandUIDispButtonModel");
+        g_cls_tut_thumb   = p_class_from_name(img, "Domains.Master.Model", "TutorialCommandUIDispUnitThumbModel");
+        g_cls_tut_map     = p_class_from_name(img, "Domains.Master.Model", "TutorialCommandUIDispMapNodeModel");
+        g_cls_tut_wait_tr = p_class_from_name(img, "Domains.Master.Model", "TutorialCommandWaitTransitionModel");
+
+        if (g_cls_tut_btn) {
+            void* f_clk = p_class_get_field_from_name(g_cls_tut_btn, "m_isClicked");
+            void* f_ret = p_class_get_field_from_name(g_cls_tut_btn, "m_retryCount");
+            if (f_clk) g_tut_btn_off_clicked = p_field_get_offset(f_clk);
+            if (f_ret) g_tut_btn_off_retry   = p_field_get_offset(f_ret);
+            void* m_ex = p_class_get_method_from_name(g_cls_tut_btn, "Execute", 1);
+            if (m_ex && *(void**)m_ex && p_substate_get_state) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_ex, (void*)hook_TutDispButton_Execute, &orig);
+                if (ok && orig) p_orig_tut_btn_execute = (fn_tut_cmd_execute)orig;
+                plat_log("[v6hook] P0-10 Hooked TutorialCommandUIDispButtonModel.Execute ok=%d", ok);
+            }
+        }
+        if (g_cls_tut_thumb) {
+            void* f_ret = p_class_get_field_from_name(g_cls_tut_thumb, "m_retryCount");
+            void* f_tw  = p_class_get_field_from_name(g_cls_tut_thumb, "_tapWait");
+            if (f_ret) g_tut_thumb_off_retry   = p_field_get_offset(f_ret);
+            if (f_tw)  g_tut_thumb_off_tapwait = p_field_get_offset(f_tw);
+            void* m_ex = p_class_get_method_from_name(g_cls_tut_thumb, "Execute", 1);
+            if (m_ex && *(void**)m_ex && p_substate_get_state) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_ex, (void*)hook_TutDispUnitThumb_Execute, &orig);
+                if (ok && orig) p_orig_tut_thumb_execute = (fn_tut_cmd_execute)orig;
+                plat_log("[v6hook] P0-10 Hooked TutorialCommandUIDispUnitThumbModel.Execute ok=%d", ok);
+            }
+        }
+        if (g_cls_tut_map) {
+            void* f_ret = p_class_get_field_from_name(g_cls_tut_map, "m_retryCount");
+            if (f_ret) g_tut_map_off_retry = p_field_get_offset(f_ret);
+            void* m_ex = p_class_get_method_from_name(g_cls_tut_map, "Execute", 1);
+            if (m_ex && *(void**)m_ex && p_substate_get_state && p_substate_set_state) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_ex, (void*)hook_TutDispMapNode_Execute, &orig);
+                if (ok && orig) p_orig_tut_map_execute = (fn_tut_cmd_execute)orig;
+                plat_log("[v6hook] P0-10 Hooked TutorialCommandUIDispMapNodeModel.Execute ok=%d", ok);
+            }
+        }
+        if (g_cls_tut_wait_tr) {
+            void* f_cp = p_class_get_field_from_name(g_cls_tut_wait_tr, "m_isCheckPopup");
+            if (f_cp) g_tut_wait_off_chkpopup = p_field_get_offset(f_cp);
+        }
+
+        void* tds_cls = p_class_from_name(img, "Domains.Master.DataStore", "TutorialDataStore");
+        if (tds_cls) {
+            void* m_gtc = p_class_get_method_from_name(tds_cls, "GetTutorialCommands", 1);
+            if (m_gtc && *(void**)m_gtc) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_gtc, (void*)hook_TutorialDataStore_GetTutorialCommands, &orig);
+                if (ok && orig) p_orig_tut_get_commands = (fn_tut_get_commands)orig;
+                plat_log("[v6hook] P0-11 Hooked TutorialDataStore.GetTutorialCommands ok=%d", ok);
+            }
+        }
+    }
+
+    // 3. P1-3, P0-8, P0-9: PopupController ReleaseAll / LoadCb NRE / Update Open-vs-Close priority
+    {
+        void* bf_cls = p_class_from_name(img, "Common.Utils", "BitFlag");
+        if (bf_cls) {
+            void* m_rst = p_class_get_method_from_name(bf_cls, "ResetFlag", 0);
+            void* m_has = p_class_get_method_from_name(bf_cls, "HasFlag", 1);
+            void* m_add = p_class_get_method_from_name(bf_cls, "AddFlag", 1);
+            void* m_del = p_class_get_method_from_name(bf_cls, "DelFlag", 1);
+            if (m_rst && *(void**)m_rst) p_bitflag_reset = (fn_bitflag_reset)(*(void**)m_rst);
+            if (m_has && *(void**)m_has) p_bitflag_has   = (fn_bitflag_has)(*(void**)m_has);
+            if (m_add && *(void**)m_add) p_bitflag_add   = (fn_bitflag_bitop)(*(void**)m_add);
+            if (m_del && *(void**)m_del) p_bitflag_del   = (fn_bitflag_bitop)(*(void**)m_del);
+        }
+        void* pc_cls = p_class_from_name(img, "Alter.UI", "PopupController");
+        if (pc_cls) {
+            void* f_flg = p_class_get_field_from_name(pc_cls, "_flag");
+            void* f_req = p_class_get_field_from_name(pc_cls, "_requestPopup");
+            if (f_flg) g_pc_off_flag      = p_field_get_offset(f_flg);
+            if (f_req) g_pc_off_req_popup = p_field_get_offset(f_req);
+
+            void* m_ra = p_class_get_method_from_name(pc_cls, "ReleaseAll", 0);
+            if (m_ra && *(void**)m_ra && g_pc_off_flag && p_bitflag_reset) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_ra, (void*)hook_PopupController_ReleaseAll, &orig);
+                if (ok && orig) p_orig_pc_release_all = (fn_void_self)orig;
+                plat_log("[v6hook] P1-3 Hooked PopupController.ReleaseAll ok=%d", ok);
+            }
+
+            void* m_up = p_class_get_method_from_name(pc_cls, "Update", 0);
+            if (m_up && *(void**)m_up && g_pc_off_flag && p_base_get_state && p_substate_get_state &&
+                p_bitflag_has && p_bitflag_add && p_bitflag_del) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_up, (void*)hook_PopupController_Update, &orig);
+                if (ok && orig) p_orig_pc_update = (fn_void_self)orig;
+                plat_log("[v6hook] P0-9 Hooked PopupController.Update ok=%d", ok);
+            }
+
+            void* dc0 = find_nested_type(pc_cls, "<>c__DisplayClass29_0");
+            void* dc1 = find_nested_type(pc_cls, "<>c__DisplayClass29_1");
+            if (dc0 && dc1 && g_pc_off_req_popup) {
+                void* f_this = p_class_get_field_from_name(dc0, "<>4__this");
+                void* f_pop  = p_class_get_field_from_name(dc1, "popup");
+                void* f_loc1 = p_class_get_field_from_name(dc1, "CS$<>8__locals1");
+                void* m_cb   = p_class_get_method_from_name(dc1, "<Update>b__1", 0);
+                if (f_this) g_pc_dc29_0_off_this    = p_field_get_offset(f_this);
+                if (f_pop)  g_pc_dc29_1_off_popup   = p_field_get_offset(f_pop);
+                if (f_loc1) g_pc_dc29_1_off_locals1 = p_field_get_offset(f_loc1);
+                if (m_cb && *(void**)m_cb && g_pc_dc29_0_off_this && g_pc_dc29_1_off_popup && g_pc_dc29_1_off_locals1) {
+                    void* orig = NULL;
+                    int ok = plat_patch_hook(*(void**)m_cb, (void*)hook_PopupController_LoadCb, &orig);
+                    if (ok && orig) p_orig_pc_load_cb = (fn_void_self)orig;
+                    plat_log("[v6hook] P0-8 Hooked PopupController.<>c__DisplayClass29_1.<Update>b__1 ok=%d", ok);
+                }
+            }
+        }
+    }
+
+    // 4. P0-7: NetworkManager.<ResolveApiList>d__12 Finally1 callback-Disable guard
+    {
+        void* nm_cls = p_class_from_name(img, "Common.Network", "NetworkManager");
+        void* es_cls = p_class_from_name(img, "Plugins.TxLib", "EventSystemUtility");
+        void* ral_cls = nm_cls ? find_nested_type(nm_cls, "<ResolveApiList>d__12") : NULL;
+        if (ral_cls && es_cls) {
+            void* f_st  = p_class_get_field_from_name(ral_cls, "<>1__state");
+            void* m_mn  = p_class_get_method_from_name(ral_cls, "MoveNext", 0);
+            void* m_fin = p_class_get_method_from_name(ral_cls, "<>m__Finally1", 0);
+            void* m_en  = p_class_get_method_from_name(es_cls, "Enable", 0);
+            void* m_dis = p_class_get_method_from_name(es_cls, "Disable", 0);
+            if (f_st) g_ral_off_state = p_field_get_offset(f_st);
+            if (g_ral_off_state && m_mn && *(void**)m_mn && m_fin && *(void**)m_fin &&
+                m_en && *(void**)m_en && m_dis && *(void**)m_dis) {
+                void *o_mn = NULL, *o_fin = NULL, *o_en = NULL, *o_dis = NULL;
+                int ok_en  = plat_patch_hook(*(void**)m_en,  (void*)hook_EventSystemUtility_Enable,  &o_en);
+                int ok_dis = plat_patch_hook(*(void**)m_dis, (void*)hook_EventSystemUtility_Disable, &o_dis);
+                int ok_fin = plat_patch_hook(*(void**)m_fin, (void*)hook_ResolveApiList_Finally1,    &o_fin);
+                int ok_mn  = plat_patch_hook(*(void**)m_mn,  (void*)hook_ResolveApiList_MoveNext,    &o_mn);
+                if (ok_en  && o_en)  p_orig_es_enable    = (fn_void_static_0)o_en;
+                if (ok_dis && o_dis) p_orig_es_disable   = (fn_void_static_0)o_dis;
+                if (ok_fin && o_fin) p_orig_ral_finally1 = (fn_void_self)o_fin;
+                if (ok_mn  && o_mn)  p_orig_ral_movenext = (fn_bool_self)o_mn;
+                plat_log("[v6hook] P0-7 Hooked ResolveApiList Finally1 guard ok=%d/%d/%d/%d",
+                         ok_en, ok_dis, ok_fin, ok_mn);
             }
         }
     }

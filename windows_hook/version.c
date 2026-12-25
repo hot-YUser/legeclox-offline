@@ -104,6 +104,8 @@ void __attribute__((noinline, used)) legeclo_ensure_real_version(void) {
 // ---- 2. UTF-8 <-> Wide Helpers, Logging & Platform Primitives ----
 static char g_base_dir[1024] = {0};
 static FILE* g_log = NULL;
+static SRWLOCK g_log_lock = SRWLOCK_INIT;
+static volatile LONG g_log_shutting_down = 0;
 
 static int utf8_to_wide(const char* src, wchar_t* dst, int dst_cnt) {
     if (!dst || dst_cnt <= 0) return 0;
@@ -145,13 +147,17 @@ static FILE* fopen_utf8(const char* path, const wchar_t* mode) {
 }
 
 void plat_log(const char* fmt, ...) {
-    if (!g_log) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
-    fprintf(g_log, "\n");
-    fflush(g_log);
-    va_end(ap);
+    if (InterlockedCompareExchange(&g_log_shutting_down, 0, 0) != 0) return;
+    AcquireSRWLockExclusive(&g_log_lock);
+    if (!g_log_shutting_down && g_log) {
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(g_log, fmt, ap);
+        fprintf(g_log, "\n");
+        fflush(g_log);
+        va_end(ap);
+    }
+    ReleaseSRWLockExclusive(&g_log_lock);
 }
 
 void* plat_dlsym(void* lib, const char* name) {
@@ -330,14 +336,41 @@ int plat_patch_hook(void* target, void* detour, void** orig_out) {
     *orig_out = NULL;
 
     const uint8_t* src = (const uint8_t*)target;
+    uint8_t tramp_buf[50]; // 64B slot - 14B absolute JMP epilogue
     int stolen = 0;
+    int tramp_len = 0;
     while (stolen < 12) {
+        // Relocate IL2CPP init-guard: cmp byte ptr [rip+disp32], imm8 (80 3D <disp32> <imm8>, 7B)
+        // -> push rax; mov rax, abs_addr; cmp byte ptr [rax], imm8; pop rax (15B, preserves RAX & RFLAGS)
+        if (src[stolen] == 0x80 && src[stolen + 1] == 0x3D) {
+            if (stolen + 7 > 32 || tramp_len + 15 > (int)sizeof(tramp_buf)) {
+                plat_log("[v6hook] REFUSED Win64 hook at %p: RIP-rel CMP overflow at +%d", target, stolen);
+                return 0;
+            }
+            int32_t disp = 0;
+            memcpy(&disp, src + stolen + 2, 4);
+            uint8_t imm = src[stolen + 6];
+            uint64_t abs_addr = (uint64_t)(uintptr_t)(src + stolen + 7) + (uint64_t)(int64_t)disp;
+            tramp_buf[tramp_len++] = 0x50; // push rax
+            tramp_buf[tramp_len++] = 0x48; // mov rax, imm64
+            tramp_buf[tramp_len++] = 0xB8;
+            memcpy(tramp_buf + tramp_len, &abs_addr, 8);
+            tramp_len += 8;
+            tramp_buf[tramp_len++] = 0x80; // cmp byte ptr [rax], imm8
+            tramp_buf[tramp_len++] = 0x38;
+            tramp_buf[tramp_len++] = imm;
+            tramp_buf[tramp_len++] = 0x58; // pop rax
+            stolen += 7;
+            continue;
+        }
         int ilen = x64_prologue_insn_len(src + stolen);
-        if (ilen <= 0 || stolen + ilen > 32) {
+        if (ilen <= 0 || stolen + ilen > 32 || tramp_len + ilen > (int)sizeof(tramp_buf)) {
             plat_log("[v6hook] REFUSED Win64 hook at %p: unsupported prologue byte 0x%02x at +%d",
                      target, src[stolen], stolen);
             return 0;
         }
+        memcpy(tramp_buf + tramp_len, src + stolen, (size_t)ilen);
+        tramp_len += ilen;
         stolen += ilen;
     }
 
@@ -368,17 +401,17 @@ int plat_patch_hook(void* target, void* detour, void** orig_out) {
     }
 
     uint8_t* slot = g_tramp_pool + g_tramp_used;
-    memcpy(slot, src, (size_t)stolen);
+    memcpy(slot, tramp_buf, (size_t)tramp_len);
     // jmp qword ptr [rip+0] (14B) - preserves all registers cleanly
-    slot[stolen + 0] = 0xFF;
-    slot[stolen + 1] = 0x25;
-    slot[stolen + 2] = 0x00;
-    slot[stolen + 3] = 0x00;
-    slot[stolen + 4] = 0x00;
-    slot[stolen + 5] = 0x00;
+    slot[tramp_len + 0] = 0xFF;
+    slot[tramp_len + 1] = 0x25;
+    slot[tramp_len + 2] = 0x00;
+    slot[tramp_len + 3] = 0x00;
+    slot[tramp_len + 4] = 0x00;
+    slot[tramp_len + 5] = 0x00;
     uint64_t resume_va = (uint64_t)(uintptr_t)target + (uint64_t)stolen;
-    memcpy(slot + stolen + 6, &resume_va, 8);
-    FlushInstructionCache(GetCurrentProcess(), slot, (size_t)stolen + 14);
+    memcpy(slot + tramp_len + 6, &resume_va, 8);
+    FlushInstructionCache(GetCurrentProcess(), slot, (size_t)tramp_len + 14);
 
     if (!VirtualProtect(g_tramp_pool, g_tramp_pool_sz, PAGE_EXECUTE_READ, &old_prot)) {
         InterlockedExchange(&g_tramp_lock, 0);
@@ -757,7 +790,12 @@ static void init_config(HMODULE self) {
     }
     char log_path[1280];
     snprintf(log_path, sizeof(log_path), "%slegeclo_hook.log", g_base_dir);
-    g_log = fopen_utf8(log_path, L"w");
+    AcquireSRWLockExclusive(&g_log_lock);
+    if (!g_log_shutting_down) {
+        if (g_log) fclose(g_log);
+        g_log = fopen_utf8(log_path, L"w");
+    }
+    ReleaseSRWLockExclusive(&g_log_lock);
 
     snprintf(g_hcfg.assets_root, sizeof(g_hcfg.assets_root), "%.500sassets", g_base_dir);
     snprintf(g_hcfg.archive_dir, sizeof(g_hcfg.archive_dir), "$LEGECLO_ARCHIVE_DIR");
@@ -980,7 +1018,18 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
             plat_log("[v6hook] DllMain UnityPlayer=%p iat_slots=%d need_fs=%d", (void*)up, slots, need_fs);
         }
     } else if (reason == DLL_PROCESS_DETACH) {
-        if (g_log) { fclose(g_log); g_log = NULL; }
+        InterlockedExchange(&g_log_shutting_down, 1);
+        if (reserved == NULL) {
+            AcquireSRWLockExclusive(&g_log_lock);
+            if (g_log) { fclose(g_log); g_log = NULL; }
+            ReleaseSRWLockExclusive(&g_log_lock);
+        } else {
+            // Process terminating: avoid deadlock if a terminated thread held g_log_lock.
+            if (TryAcquireSRWLockExclusive(&g_log_lock)) {
+                if (g_log) { fclose(g_log); g_log = NULL; }
+                ReleaseSRWLockExclusive(&g_log_lock);
+            }
+        }
     }
     return TRUE;
 }
