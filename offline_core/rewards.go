@@ -746,14 +746,14 @@ func (gs *GameState) recordAchievementsAndTrialsLocked(qid, bid string, qtype in
 	existingAch := map[string]bool{}
 	for _, it := range achArr {
 		if m, ok := it.(map[string]any); ok {
-			k := fmt.Sprintf("%s|%d", strField(m, "MasterQuestId"), toInt(m["AchievementIndex"], -1))
+			k := fmt.Sprintf("%s|%s|%d", strField(m, "MasterQuestId"), strField(m, "MasterAchievementId"), toInt(m["AchievementIndex"], -1))
 			existingAch[k] = true
 		}
 	}
 	existingTri := map[string]bool{}
 	for _, it := range triArr {
 		if m, ok := it.(map[string]any); ok {
-			k := fmt.Sprintf("%s|%d", strField(m, "MasterQuestId"), toInt(m["TrialIndex"], -1))
+			k := fmt.Sprintf("%s|%s|%d", strField(m, "MasterQuestId"), strField(m, "MasterTrialId"), toInt(m["TrialIndex"], -1))
 			existingTri[k] = true
 		}
 	}
@@ -767,7 +767,7 @@ func (gs *GameState) recordAchievementsAndTrialsLocked(qid, bid string, qtype in
 			}
 			cid := strField(m, "battleConditionId", "MasterAchievementId", "achievementConditionId")
 			idx := toInt(m["index"], toInt(m["AchievementIndex"], 0))
-			k := fmt.Sprintf("%s|%d", qid, idx)
+			k := fmt.Sprintf("%s|%s|%d", qid, cid, idx)
 			entry := map[string]any{
 				"quest_type":          qtype,
 				"MasterQuestId":       qid,
@@ -795,7 +795,7 @@ func (gs *GameState) recordAchievementsAndTrialsLocked(qid, bid string, qtype in
 			cid := strField(m, "battleConditionId", "MasterTrialId", "trialConditionId")
 			idx := toInt(m["index"], toInt(m["TrialIndex"], 0))
 			rewID := strField(m, "rewardId", "RewardId")
-			k := fmt.Sprintf("%s|%d", qid, idx)
+			k := fmt.Sprintf("%s|%s|%d", qid, cid, idx)
 			entry := map[string]any{
 				"quest_type":    qtype,
 				"MasterQuestId": qid,
@@ -815,6 +815,49 @@ func (gs *GameState) recordAchievementsAndTrialsLocked(qid, bid string, qtype in
 	}
 	res["TrialList"] = triArr
 	return newAchs, newTris, trialRewards
+}
+
+// recordSecretTreasureBoxesLocked persists newly collected battle secret treasure boxes
+// (BattleWinApi.simulationTreasureEventIdList) into res["userQuestTreasureBox"], resolves their
+// official RewardList drop rewards, and returns (newlyAcquiredBoxes, grantedRewardItems).
+func (gs *GameState) recordSecretTreasureBoxesLocked(qid string, qtype int, body map[string]any) ([]any, []any) {
+	raw, ok := body["simulationTreasureEventIdList"].([]any)
+	if !ok || len(raw) == 0 {
+		return []any{}, nil
+	}
+	res := gs.resultMapLocked()
+	boxArr, _ := res["userQuestTreasureBox"].([]any)
+	existing := map[string]bool{}
+	for _, it := range boxArr {
+		if m, ok2 := it.(map[string]any); ok2 {
+			k := fmt.Sprintf("%s|%s", strField(m, "master_quest_id"), strField(m, "master_secret_treasure_id"))
+			existing[k] = true
+		}
+	}
+	newBoxes := []any{}
+	var boxRewards []any
+	for _, v := range raw {
+		boxID, _ := v.(string)
+		boxID = strings.TrimSpace(boxID)
+		if boxID == "" {
+			continue
+		}
+		k := fmt.Sprintf("%s|%s", qid, boxID)
+		if existing[k] {
+			continue
+		}
+		existing[k] = true
+		entry := map[string]any{
+			"quest_type":                qtype,
+			"master_quest_id":           qid,
+			"master_secret_treasure_id": boxID,
+		}
+		boxArr = append(boxArr, entry)
+		newBoxes = append(newBoxes, entry)
+		boxRewards = append(boxRewards, gs.resolveRewardIDLocked(boxID, 1)...)
+	}
+	res["userQuestTreasureBox"] = boxArr
+	return newBoxes, boxRewards
 }
 
 // releaseContentRuleMapsLocked returns (no -> unlock, unlock -> []no) from ReleaseContentsSetting.csv catalog rules.

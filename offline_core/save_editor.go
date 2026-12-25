@@ -810,7 +810,64 @@ func (gs *GameState) setMainStoryProgressLocked(targetPart, targetChapter int) {
 	if ud, ok := res["UserData"].(map[string]any); ok && ud != nil {
 		ud["worldMapNodeId"] = nodeID
 	}
+	if tpl, err := gs.loadFullMaxTemplateLocked(); err == nil {
+		syncQuestRewardsForClearedQuests(res, tpl, map[int]bool{1: true})
+	}
 	gs.syncReleaseReadListsLocked()
+}
+
+func canonicalRewardQuestType(qt int) int {
+	if qt == 12 {
+		return questTypeEvent
+	}
+	return qt
+}
+
+// syncQuestRewardsForClearedQuests synchronizes AchievementList, TrialList, and userQuestTreasureBox
+// for the specified canonical quest types against the currently cleared quests in res["UserQuestList"],
+// cloning authoritative entries from tpl (full_max_user_data.json result).
+func syncQuestRewardsForClearedQuests(res, tpl map[string]any, qtypes map[int]bool) {
+	if res == nil || tpl == nil || len(qtypes) == 0 {
+		return
+	}
+	clearedQIDs := map[string]bool{}
+	if uqs, ok := res["UserQuestList"].([]any); ok {
+		for _, it := range uqs {
+			if m, ok2 := it.(map[string]any); ok2 && toInt(m["TotalClearCount"], 0) > 0 {
+				if qid := strField(m, "MasterQuestId"); qid != "" {
+					clearedQIDs[qid] = true
+				}
+			}
+		}
+	}
+	syncList := func(fieldKey, qidKey string) {
+		cur, _ := res[fieldKey].([]any)
+		out := make([]any, 0, len(cur))
+		for _, it := range cur {
+			if m, ok := it.(map[string]any); ok && qtypes[canonicalRewardQuestType(toInt(m["quest_type"], 0))] {
+				continue
+			}
+			out = append(out, it)
+		}
+		if tArr, ok := tpl[fieldKey].([]any); ok {
+			for _, it := range tArr {
+				m, ok2 := it.(map[string]any)
+				if !ok2 {
+					continue
+				}
+				if !qtypes[canonicalRewardQuestType(toInt(m["quest_type"], 0))] {
+					continue
+				}
+				if clearedQIDs[strField(m, qidKey)] {
+					out = append(out, deepCloneAny(m))
+				}
+			}
+		}
+		res[fieldKey] = out
+	}
+	syncList("AchievementList", "MasterQuestId")
+	syncList("TrialList", "MasterQuestId")
+	syncList("userQuestTreasureBox", "master_quest_id")
 }
 
 func (gs *GameState) ensureMainAtLeastLocked(reqPart, reqChapter int) {
@@ -1178,6 +1235,7 @@ func (gs *GameState) applyPart1ClearPresetLocked() error {
 		}
 	}
 	res["UserQuestList"] = keptQuests
+	syncQuestRewardsForClearedQuests(res, tpl, map[int]bool{1: true, questTypeSub: true, questTypeEvent: true})
 	res["event_info_list"] = []any{}
 	res["TowerQuestRecord"] = map[string]any{
 		"HighestFloor":        50,
@@ -1782,8 +1840,10 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 
 		if subMode == "none" {
 			replaceQuestType(questTypeSub, false)
+			syncQuestRewardsForClearedQuests(res, tpl, map[int]bool{questTypeSub: true})
 		} else if subMode == "all" {
 			replaceQuestType(questTypeSub, true)
+			syncQuestRewardsForClearedQuests(res, tpl, map[int]bool{questTypeSub: true})
 		}
 		if spMode == "none" {
 			replaceQuestType(questTypeSP, false)
@@ -1792,9 +1852,11 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 		}
 		if evMode == "none" {
 			replaceQuestType(questTypeEvent, false)
+			syncQuestRewardsForClearedQuests(res, tpl, map[int]bool{questTypeEvent: true})
 			res["event_info_list"] = []any{}
 		} else if evMode == "all" {
 			replaceQuestType(questTypeEvent, true)
+			syncQuestRewardsForClearedQuests(res, tpl, map[int]bool{questTypeEvent: true})
 			if te, ok := tpl["event_info_list"].([]any); ok {
 				res["event_info_list"] = deepCloneAny(te)
 			}

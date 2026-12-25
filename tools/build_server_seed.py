@@ -2932,13 +2932,66 @@ def main():
     # Engaged character IDs (all 244 engageable characters)
     engaged_ids = sorted({e["CharacterID"].strip() for e in engages if e.get("CharacterID", "").strip()})
 
-    # Map QuestGroupId -> EventId so event quests credit event points properly
+    # Map QuestGroupId -> EventId & ReEventFlag so event quests credit event points & achievements accurately
     ev_by_qgroup = {}
+    reev_qgroups = set()
     for e in events:
         qg = (e.get("QuestGroupId") or "").strip()
         eid = (e.get("EventId") or "").strip()
         if qg and eid:
             ev_by_qgroup[qg] = eid
+        if qg and (e.get("ReEventFlag") or "").strip().lower() == "true":
+            reev_qgroups.add(qg)
+
+    # Parse Battle/*.csv, BattleCondition/{DefaultCondition,TrialCondition}.csv, and
+    # SimulationEvent/{SimulationEvent,SimulationEventOther}.csv to derive authoritative
+    # AchievementList (3 stars), TrialList (challenges), and userQuestTreasureBox (secret chests).
+    battle_cond_map = {}
+    for bname in sorted(n for n in zf.namelist() if n.startswith("Battle/Battle_") and n.endswith(".csv")):
+        for r in read_csv_dicts(zf, bname):
+            if (r.get("VerID") or "").strip().lower() == "dummy":
+                continue
+            bid = (r.get("BattleID") or "").strip()
+            if not bid or bid.isdigit():
+                continue
+            ach_id = (r.get("AchievementConditionIId") or r.get("AchievementConditionId") or "").strip()
+            tri_raw = (r.get("TrialConditionId") or "").strip()
+            if ach_id or tri_raw:
+                battle_cond_map[bid] = (ach_id, tri_raw)
+
+    ach_def_indices = {}
+    for r in read_csv_dicts(zf, "BattleCondition/DefaultCondition.csv"):
+        if (r.get("Type") or "").strip() == "4":
+            cid = (r.get("BattleConditionID") or "").strip()
+            idx_v = safe_int(r.get("Index"), 0)
+            if cid:
+                ach_def_indices.setdefault(cid, []).append(idx_v)
+    for r in read_csv_dicts(zf, "BattleCondition/AchievementCondition.csv"):
+        cid = (r.get("BattleID") or "").strip()
+        idx_v = safe_int(r.get("Index"), 0)
+        if cid:
+            ach_def_indices.setdefault(cid, []).append(idx_v)
+
+    tri_cond_indices = {}
+    for r in read_csv_dicts(zf, "BattleCondition/TrialCondition.csv"):
+        tid = (r.get("BattleID") or "").strip()
+        idx_v = safe_int(r.get("Index"), 0)
+        if tid:
+            tri_cond_indices.setdefault(tid, []).append(idx_v)
+
+    secret_box_ids = {
+        (r.get("EventID") or "").strip()
+        for r in read_csv_dicts(zf, "SimulationEvent/SimulationEventOther.csv")
+        if (r.get("EventCategory") or "").strip() == "1" and (r.get("EventID") or "").strip()
+    }
+    battle_to_boxes = {}
+    for r in read_csv_dicts(zf, "SimulationEvent/SimulationEvent.csv"):
+        cv = (r.get("ContentValue") or "").strip()
+        bid = (r.get("BattleId") or "").strip()
+        if bid and cv in secret_box_ids:
+            lst = battle_to_boxes.setdefault(bid, [])
+            if cv not in lst:
+                lst.append(cv)
 
     # All Quests across all quest tables unlocked & cleared
     quest_tables = [
@@ -2959,8 +3012,14 @@ def main():
         (18, "Quest/OracleLiberatorQuest.csv", "QuestId"),
     ]
     user_quests_full = []
+    achievements_full = []
+    trials_full = []
+    treasure_boxes_full = []
     quest_catalog = {}
     seen_q = set()
+    seen_ach = set()
+    seen_tri = set()
+    seen_box = set()
     for qtype, qcsv, idcol in quest_tables:
         for r in read_csv_dicts(zf, qcsv):
             qid = r.get(idcol) or r.get("QuestID") or ""
@@ -2977,10 +3036,11 @@ def main():
                 "DailyItemUseCount": 0,
             })
             qg = (r.get("QuestGroupId") or "").strip()
+            bid = (r.get("BattleId") or r.get("BattleID") or r.get("BattleIdList") or "").strip()
             q_entry = {
                 "type": qtype,
                 "group_id": qg,
-                "battle_id": (r.get("BattleId") or r.get("BattleID") or r.get("BattleIdList") or "").strip(),
+                "battle_id": bid,
                 "stamina": safe_int(r.get("ConsumeStamina"), 0),
                 "player_exp": safe_int(r.get("AcquirePlayerRankExp"), 0),
                 "chara_exp": safe_int(r.get("AcquireExp"), 0),
@@ -3002,6 +3062,69 @@ def main():
             if qg and qg in ev_by_qgroup:
                 q_entry["event_id"] = ev_by_qgroup[qg]
             quest_catalog[qid] = q_entry
+
+            # Populate authoritative achievements (3 stars), trials (challenges), and secret treasure boxes
+            reward_qt = qtype
+            if qtype == 5:
+                # Official QuestGroup.csv & DefaultCondition.csv use QuestType=6 for CharacterQuest
+                reward_qt = 6
+            elif qtype == 8 and qg in reev_qgroups:
+                reward_qt = 12
+            if bid and bid in battle_cond_map:
+                ach_id, tri_raw = battle_cond_map[bid]
+                if ach_id:
+                    for idx_v in ach_def_indices.get(ach_id, [0, 1, 2]):
+                        ak = (qid, ach_id, idx_v)
+                        if ak not in seen_ach:
+                            seen_ach.add(ak)
+                            achievements_full.append({
+                                "quest_type": reward_qt,
+                                "MasterQuestId": qid,
+                                "MasterAchievementId": ach_id,
+                                "BattleId": bid,
+                                "AchievementIndex": idx_v,
+                            })
+                if tri_raw:
+                    for line in tri_raw.splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        tid = line.split(":", 1)[0].strip()
+                        if not tid:
+                            continue
+                        for idx_v in tri_cond_indices.get(tid, [0]):
+                            tk = (qid, tid, idx_v)
+                            if tk not in seen_tri:
+                                seen_tri.add(tk)
+                                trials_full.append({
+                                    "quest_type": reward_qt,
+                                    "MasterQuestId": qid,
+                                    "MasterTrialId": tid,
+                                    "BattleId": bid,
+                                    "TrialIndex": idx_v,
+                                })
+            if bid and bid in battle_to_boxes:
+                for box_id in battle_to_boxes[bid]:
+                    bk = (qid, box_id)
+                    if bk not in seen_box:
+                        seen_box.add(bk)
+                        treasure_boxes_full.append({
+                            "quest_type": reward_qt,
+                            "master_quest_id": qid,
+                            "master_secret_treasure_id": box_id,
+                        })
+
+    # Hard build-time assertions matching official JP 5.1.0 Master CSVs & live server captures
+    _sub_ach_cnt = sum(1 for a in achievements_full if a["quest_type"] == 2)
+    _sub_tri_cnt = sum(1 for t in trials_full if t["quest_type"] == 2)
+    _sub_box_cnt = sum(1 for b in treasure_boxes_full if b["quest_type"] == 2)
+    _main_box_cnt = sum(1 for b in treasure_boxes_full if b["quest_type"] == 1)
+    _guild_ach_cnt = sum(1 for a in achievements_full if a["quest_type"] == 9)
+    assert _sub_ach_cnt == 504, f"Expected 504 SubQuest achievements (12ch x 2diff x 7 x 3★), got {_sub_ach_cnt}"
+    assert _sub_tri_cnt == 336, f"Expected 336 SubQuest trials (12ch x 2diff x 7 x 2), got {_sub_tri_cnt}"
+    assert _sub_box_cnt == 120, f"Expected 120 SubQuest secret boxes (12ch x 2diff x 5), got {_sub_box_cnt}"
+    assert _main_box_cnt == 109, f"Expected 109 MainQuest secret boxes, got {_main_box_cnt}"
+    assert _guild_ach_cnt == 162, f"Expected 162 GuildQuest achievements, got {_guild_ach_cnt}"
 
     # All Missions marked Achieved + Received (ZERO red dots while keeping top-left entrances intact!)
     # Official IL2CPP UserAssetMissionDataStore.UpdateUserMissionList:
@@ -3320,10 +3443,10 @@ def main():
                 "UserQuestList": user_quests_full if maxed else [],
                 "WeeklySkipQuestList": [],
                 "daily_reward_received_list": daily_reward_received_full if maxed else [],
-                "userQuestTreasureBox": [],
+                "userQuestTreasureBox": treasure_boxes_full if maxed else [],
                 "TowerQuestRecord": {"HighestFloor": 100 if maxed else 0, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0},
-                "AchievementList": [],
-                "TrialList": [],
+                "AchievementList": achievements_full if maxed else [],
+                "TrialList": trials_full if maxed else [],
                 "MissionProgressList": missions_full if maxed else [],
                 "limited_mission_progress_list": limited_missions_full if maxed else [],
                 "LoginDay": 365 if maxed else 1,

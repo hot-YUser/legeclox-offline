@@ -721,3 +721,146 @@ func TestEconomyModeDecoupledFromSaveMode(t *testing.T) {
 		t.Fatalf("fresh slot in sandbox economy must NOT receive full_max MissionProgressList backfill (len=%d)", len(mp))
 	}
 }
+
+func TestSubQuestStarsTrialsAndSecretBoxesAcrossPresetsAndBattleWin(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	countRewards := func(res map[string]any) (subAch, subTri, subBox, mainBox int) {
+		if arr, ok := res["AchievementList"].([]any); ok {
+			for _, it := range arr {
+				if m, ok2 := it.(map[string]any); ok2 && toInt(m["quest_type"], 0) == 2 {
+					subAch++
+				}
+			}
+		}
+		if arr, ok := res["TrialList"].([]any); ok {
+			for _, it := range arr {
+				if m, ok2 := it.(map[string]any); ok2 && toInt(m["quest_type"], 0) == 2 {
+					subTri++
+				}
+			}
+		}
+		if arr, ok := res["userQuestTreasureBox"].([]any); ok {
+			for _, it := range arr {
+				if m, ok2 := it.(map[string]any); ok2 {
+					switch toInt(m["quest_type"], 0) {
+					case 1:
+						mainBox++
+					case 2:
+						subBox++
+					}
+				}
+			}
+		}
+		return
+	}
+
+	// 1. Default full_max slot must have 100% SubQuest stars (504 -> unlocks all 12 Hard + 7/14/21 chests),
+	//    trials (336 -> 2/2 per battle), secret boxes (120 -> 5/5 per group), and Main secret boxes (109).
+	gs.mu.RLock()
+	sa, st, sb, mb := countRewards(gs.resultMapLocked())
+	gs.mu.RUnlock()
+	if sa != 504 || st != 336 || sb != 120 || mb != 109 {
+		t.Fatalf("full_max rewards mismatch: subAch=%d subTri=%d subBox=%d mainBox=%d (want 504/336/120/109)", sa, st, sb, mb)
+	}
+
+	// 2. Legacy full_max save with empty AchievementList/TrialList/userQuestTreasureBox auto-heals losslessly
+	gs.mu.Lock()
+	legacyFull := deepCloneAny(gs.UserData).(map[string]any)
+	lRes := legacyFull["result"].(map[string]any)
+	lRes["AchievementList"] = []any{}
+	lRes["TrialList"] = []any{}
+	lRes["userQuestTreasureBox"] = []any{}
+	healedFull := gs.normalizeImportedSaveForModeLocked(legacyFull, "full_max")
+	gs.mu.Unlock()
+	sa, st, sb, mb = countRewards(healedFull["result"].(map[string]any))
+	if sa != 504 || st != 336 || sb != 120 || mb != 109 {
+		t.Fatalf("legacy full_max auto-heal failed: subAch=%d subTri=%d subBox=%d mainBox=%d", sa, st, sb, mb)
+	}
+
+	// 3. part1_clear (R100) preset: Sub Ch 1-6 (half) have 252 stars (21 per Normal/Hard -> Hard 1-6 unlocked),
+	//    168 trials (2/2), 60 secret boxes (5/5), Ch 7-12 stay 0, and Main Part 1 has all 109 secret boxes.
+	cr := doJSONReq(t, h, "POST", "/console/api/slots/create", map[string]any{
+		"mode": "part1_clear", "name": "R100SubCheck", "switch": true,
+	})
+	slotID := cr["active_slot_id"].(string)
+	gs.mu.RLock()
+	p1Res := gs.resultMapLocked()
+	sa, st, sb, mb = countRewards(p1Res)
+	// Verify Ch 7-12 have zero stars/trials/boxes in part1_clear
+	for _, key := range []struct{ f, q string }{{"AchievementList", "MasterQuestId"}, {"TrialList", "MasterQuestId"}, {"userQuestTreasureBox", "master_quest_id"}} {
+		for _, it := range p1Res[key.f].([]any) {
+			qid := strField(it.(map[string]any), key.q)
+			if strings.HasPrefix(qid, "Sub_07_") || strings.HasPrefix(qid, "Sub_12_") {
+				gs.mu.RUnlock()
+				t.Fatalf("part1_clear must not pre-claim Ch 7-12 %s: %s", key.f, qid)
+			}
+		}
+	}
+	// Verify legacy part1_clear auto-heal also restores exact 252/168/60/109
+	legacyP1 := deepCloneAny(gs.UserData).(map[string]any)
+	gs.mu.RUnlock()
+	if sa != 252 || st != 168 || sb != 60 || mb != 109 {
+		t.Fatalf("part1_clear rewards mismatch: subAch=%d subTri=%d subBox=%d mainBox=%d (want 252/168/60/109)", sa, st, sb, mb)
+	}
+	lpRes := legacyP1["result"].(map[string]any)
+	lpRes["AchievementList"] = []any{}
+	lpRes["TrialList"] = []any{}
+	lpRes["userQuestTreasureBox"] = []any{}
+	gs.mu.Lock()
+	healedP1 := gs.normalizeImportedSaveForModeLocked(legacyP1, "part1_clear")
+	gs.mu.Unlock()
+	sa, st, sb, mb = countRewards(healedP1["result"].(map[string]any))
+	if sa != 252 || st != 168 || sb != 60 || mb != 109 {
+		t.Fatalf("legacy part1_clear auto-heal failed: subAch=%d subTri=%d subBox=%d mainBox=%d", sa, st, sb, mb)
+	}
+
+	// 4. Save Editor set_content_clears sub_quests="all" -> 504/336/120, sub_quests="none" -> 0/0/0
+	doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
+		"slot_id": slotID, "op": "set_content_clears", "params": map[string]any{"sub_quests": "all"},
+	})
+	gs.mu.RLock()
+	sa, st, sb, _ = countRewards(gs.resultMapLocked())
+	gs.mu.RUnlock()
+	if sa != 504 || st != 336 || sb != 120 {
+		t.Fatalf("editor sub_quests=all mismatch: %d/%d/%d (want 504/336/120)", sa, st, sb)
+	}
+	doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
+		"slot_id": slotID, "op": "set_content_clears", "params": map[string]any{"sub_quests": "none"},
+	})
+	gs.mu.RLock()
+	sa, st, sb, _ = countRewards(gs.resultMapLocked())
+	gs.mu.RUnlock()
+	if sa != 0 || st != 0 || sb != 0 {
+		t.Fatalf("editor sub_quests=none mismatch: %d/%d/%d (want 0/0/0)", sa, st, sb)
+	}
+
+	// 5. Real /v1/battle/win: two trials sharing index=0 (Sub_01_01_Normal_b_01 & _02) MUST BOTH persist,
+	//    and simulationTreasureEventIdList MUST persist & echo back in userQuestTreasureBox.
+	bw := doJSONReq(t, h, "POST", "/v1/battle/win", map[string]any{
+		"questId":                       "Sub_01_01_Normal_b",
+		"battleId":                      "Sub_01_01_Normal_b",
+		"mainCharacterIdList":           []string{"Ch000100101"},
+		"simulationTreasureEventIdList": []string{"Sub_01_01_Normal_b_Box_01"},
+		"achievementList": []any{
+			map[string]any{"battleConditionId": "BattleCondition_Def_Sub_Achievement_01", "index": 0},
+			map[string]any{"battleConditionId": "BattleCondition_Def_Sub_Achievement_01", "index": 1},
+			map[string]any{"battleConditionId": "BattleCondition_Def_Sub_Achievement_01", "index": 2},
+		},
+		"trialList": []any{
+			map[string]any{"battleConditionId": "Sub_01_01_Normal_b_01", "index": 0, "rewardId": "Reward_Trial_Sub_01_01_Normal_b_01"},
+			map[string]any{"battleConditionId": "Sub_01_01_Normal_b_02", "index": 0, "rewardId": "Reward_Trial_Sub_01_01_Normal_b_02"},
+		},
+	})["result"].(map[string]any)
+	respBoxes, _ := bw["userQuestTreasureBox"].([]any)
+	if len(respBoxes) != 1 || strField(respBoxes[0].(map[string]any), "master_secret_treasure_id") != "Sub_01_01_Normal_b_Box_01" {
+		t.Fatalf("battle/win must return acquired userQuestTreasureBox, got %v", respBoxes)
+	}
+	gs.mu.RLock()
+	sa, st, sb, _ = countRewards(gs.resultMapLocked())
+	gs.mu.RUnlock()
+	if sa != 3 || st != 2 || sb != 1 {
+		t.Fatalf("battle/win persistence mismatch: subAch=%d subTri=%d subBox=%d (want 3/2/1)", sa, st, sb)
+	}
+}

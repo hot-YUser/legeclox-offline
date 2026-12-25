@@ -895,10 +895,14 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 		eventRewardInfo = gs.recordEventPointsLocked(qEventID, pts)
 	}
 
-	// Persist 3-star achievements, trials, newly unlocked contents & last battle formation
+	// Persist 3-star achievements, trials, secret treasure boxes, newly unlocked contents & last battle formation
 	newAchs, newTris, trialRews := gs.recordAchievementsAndTrialsLocked(qid, bid, qtype, body)
+	newTreasureBoxes, boxRews := gs.recordSecretTreasureBoxesLocked(qid, qtype, body)
 	if len(trialRews) > 0 {
 		firstDropList = append(firstDropList, trialRews...)
+	}
+	if len(boxRews) > 0 {
+		firstDropList = append(firstDropList, boxRews...)
 	}
 	newUnlocks := gs.evaluateUnlockContentsLocked()
 	gs.LastBattleWinQID = qid
@@ -1046,7 +1050,7 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 		"supportCharacterList":                updatedSupps,
 		"userData":                            ud,
 		"player_all_asset":                    pa,
-		"userQuestTreasureBox":                []any{},
+		"userQuestTreasureBox":                newTreasureBoxes,
 		"TowerQuestRecord":                    towerRec,
 		"InvasionQuestSlot":                   []any{},
 		"MissionProgressList":                 missionProgOut,

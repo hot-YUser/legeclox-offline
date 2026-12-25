@@ -3878,6 +3878,9 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 	setDef("engaged_character_id_list", []any{})
 	setDef("UserCharacterStoryList", []any{})
 	setDef("UserQuestList", []any{})
+	setDef("AchievementList", []any{})
+	setDef("TrialList", []any{})
+	setDef("userQuestTreasureBox", []any{})
 	setDef("SetSkillList", []any{})
 
 	// Backfill all_character_max_status_list / all_equipment_max_status_list from 5.1.0 seed if missing
@@ -3947,11 +3950,43 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 	if normalizeSlotMode(slotMode) == "full_max" {
 		needSeedBackfill := false
 		needLimitedRefresh := false
+		needQuestRewardBackfill := false
 		for _, k := range []string{"MissionProgressList", "limited_mission_progress_list", "mission_total_reward_list", "shop_service_available_list"} {
 			if arr, ok := res[k].([]any); !ok || len(arr) == 0 {
 				needSeedBackfill = true
 				break
 			}
+		}
+		// Detect legacy full_max saves missing SubQuest/MainQuest stars, trials, or secret treasure boxes
+		subAchCnt, subTriCnt, subBoxCnt, mainBoxCnt := 0, 0, 0, 0
+		if arr, ok := res["AchievementList"].([]any); ok {
+			for _, it := range arr {
+				if m, ok2 := it.(map[string]any); ok2 && toInt(m["quest_type"], 0) == 2 {
+					subAchCnt++
+				}
+			}
+		}
+		if arr, ok := res["TrialList"].([]any); ok {
+			for _, it := range arr {
+				if m, ok2 := it.(map[string]any); ok2 && toInt(m["quest_type"], 0) == 2 {
+					subTriCnt++
+				}
+			}
+		}
+		if arr, ok := res["userQuestTreasureBox"].([]any); ok {
+			for _, it := range arr {
+				if m, ok2 := it.(map[string]any); ok2 {
+					switch toInt(m["quest_type"], 0) {
+					case 1:
+						mainBoxCnt++
+					case 2:
+						subBoxCnt++
+					}
+				}
+			}
+		}
+		if subAchCnt < 504 || subTriCnt < 336 || subBoxCnt < 120 || mainBoxCnt < 109 {
+			needQuestRewardBackfill = true
 		}
 		// Detect legacy limited_mission_progress_list with string group_id or numeric start_at
 		if lmArr, ok := res["limited_mission_progress_list"].([]any); ok && len(lmArr) > 0 {
@@ -3964,7 +3999,7 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 				}
 			}
 		}
-		if needSeedBackfill || needLimitedRefresh {
+		if needSeedBackfill || needLimitedRefresh || needQuestRewardBackfill {
 			if b, err := gs.CoreFS.ReadFile("seed", "full_max_user_data.json"); err == nil {
 				var seed map[string]any
 				if json.Unmarshal(b, &seed) == nil {
@@ -3974,6 +4009,13 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 							if (!ok || len(arr) == 0) || (k == "limited_mission_progress_list" && needLimitedRefresh) {
 								if sv, ok2 := sr[k]; ok2 && sv != nil {
 									res[k] = sv
+								}
+							}
+						}
+						if needQuestRewardBackfill {
+							for _, k := range []string{"AchievementList", "TrialList", "userQuestTreasureBox"} {
+								if sv, ok2 := sr[k].([]any); ok2 && len(sv) > 0 {
+									res[k] = deepCloneAny(sv)
 								}
 							}
 						}
@@ -4042,6 +4084,38 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 						if toInt(eq["MaxExp"], 0) < 50000 {
 							eq["MaxExp"] = 50000
 							eq["CurrentExp"] = 50000
+						}
+					}
+				}
+			}
+		}
+	} else if normalizeSlotMode(slotMode) == "part1_clear" {
+		// Losslessly backfill stars/trials/secret boxes for legacy part1_clear saves that cleared Sub Ch 1-6 without rewards
+		hasClearedSub1 := false
+		if uqs, ok := res["UserQuestList"].([]any); ok {
+			for _, it := range uqs {
+				if m, ok2 := it.(map[string]any); ok2 && strField(m, "MasterQuestId") == "Sub_01_01_Normal_b" && toInt(m["TotalClearCount"], 0) > 0 {
+					hasClearedSub1 = true
+					break
+				}
+			}
+		}
+		hasSubAch := false
+		if arr, ok := res["AchievementList"].([]any); ok {
+			for _, it := range arr {
+				if m, ok2 := it.(map[string]any); ok2 && toInt(m["quest_type"], 0) == 2 {
+					hasSubAch = true
+					break
+				}
+			}
+		}
+		if hasClearedSub1 && !hasSubAch {
+			if b, err := gs.CoreFS.ReadFile("seed", "full_max_user_data.json"); err == nil {
+				var seed map[string]any
+				if json.Unmarshal(b, &seed) == nil {
+					if sr, ok := seed["result"].(map[string]any); ok {
+						if sv, ok2 := sr["AchievementList"].([]any); ok2 && len(sv) > 0 {
+							syncQuestRewardsForClearedQuests(res, sr, map[int]bool{1: true, questTypeSub: true})
 						}
 					}
 				}
