@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,191 @@ const (
 	offlineUserLvMax       = 100
 	offlineUserRankGoldMul = 100 // GroundRule.csv: UserRank_To_Gold_Rate = 100
 )
+
+var offlineJST = time.FixedZone("JST", 9*3600)
+
+// trainingBoardStarterMaterials lists all 8 JP 5.1.0 beginner training board materials
+// shared across SoldierType 1..8 (TrainingBoard/NodeLevelUpRequestTag.csv + Item/ItemList.csv).
+var trainingBoardStarterMaterials = []string{
+	"Item_Material_Board_N_01",
+	"Item_Material_Board_N_02",
+	"Item_Material_Board_N_03",
+	"Item_Material_Board_N_04",
+	"Item_Material_Board_N_05",
+	"Item_Material_Board_N_06",
+	"Item_Material_Board_N_07",
+	"Item_Material_Board_N_08",
+}
+
+// contentTutorialUnlockTypes lists UnlockContent enum values that have a Content_* tutorial
+// in JP 5.1.0 Tutorial/TutorialCondition.csv (Flag=True, IsMyPage=False; excludes MyPage_MasterRank=700).
+// QuestMapPageBehaviour reads only _unlockModelList[0] when multiple features unlock in the same battle.
+var contentTutorialUnlockTypes = map[int]bool{
+	100: true, // Content_Mypage (No=3)
+	200: true, // Content_SpQuest (No=6)
+	203: true, // Content_Invasion (No=13)
+	205: true, // Content_TowerQuest (No=19)
+	206: true, // Content_SubQuest (No=4)
+	301: true, // Content_SupportChara_TB_World (No=7)
+	302: true, // Content_MemoryBook (No=17)
+	303: true, // Content_Enchant_World (No=14)
+}
+
+func formatLastLoginJST(t time.Time) string {
+	return t.In(offlineJST).Format("2006-01-02 15:04:05")
+}
+
+// buildInvasionQuestSlotsLocked builds always-available offline TemporaryInvasion slots
+// matching JP 5.1.0 Assembly-CSharp__13.cpp TemporaryInvasion schema:
+// {InvasionQuestType: int32, SubGroupNumber: int32, VisibleStartTime: int64, VisibleEndTime: int64}.
+// VisibleStartTime/VisibleEndTime are Unix seconds (TimeUtility.ConvertDateTimeFromUnixTime).
+// Types 2..6 correspond to Gold, CharaExp, Equipment, EquipExp, and MemoryBook in Quest/InvasionQuest.csv.
+func (gs *GameState) buildInvasionQuestSlotsLocked() []any {
+	now := time.Now().Unix()
+	startSec := now - 86400
+	endSec := now + 10*365*86400
+	types := []int{2, 3, 4, 5, 6}
+	out := make([]any, 0, len(types))
+	for _, qt := range types {
+		out = append(out, map[string]any{
+			"InvasionQuestType": qt,
+			"SubGroupNumber":    1,
+			"VisibleStartTime":  startSec,
+			"VisibleEndTime":    endSec,
+		})
+	}
+	return out
+}
+
+// ensureTrainingBoardStarterMaterialsLocked ensures every beginner training board material
+// (Item_Material_Board_N_01..08) has at least minCount (10) without reducing higher stacks.
+func (gs *GameState) ensureTrainingBoardStarterMaterialsLocked() {
+	const minStarterCount = 10
+	for _, iid := range trainingBoardStarterMaterials {
+		if gs.itemAmountLocked(iid) < minStarterCount {
+			gs.setItemAmountLocked(iid, minStarterCount)
+		}
+	}
+}
+
+// rolloverPeriodicCountersLocked resets daily/weekly/monthly offline counters on JST (UTC+9) boundaries.
+// On first sight of missing offline_last_reset_* keys, it initializes them without clearing existing progress.
+// Returns true if any state key or counter changed.
+func (gs *GameState) rolloverPeriodicCountersLocked(now time.Time) bool {
+	res := gs.resultMapLocked()
+	jst := now.In(offlineJST)
+	curDay := jst.Format("2006-01-02")
+	isoYr, isoWk := jst.ISOWeek()
+	curWeek := fmt.Sprintf("%04d-W%02d", isoYr, isoWk)
+	curMonth := jst.Format("2006-01")
+
+	lastDay := strField(res, "offline_last_reset_day")
+	lastWeek := strField(res, "offline_last_reset_week")
+	lastMonth := strField(res, "offline_last_reset_month")
+
+	changed := false
+	dayChanged := false
+	weekChanged := false
+	monthChanged := false
+
+	if lastDay == "" {
+		res["offline_last_reset_day"] = curDay
+		changed = true
+	} else if lastDay != curDay {
+		res["offline_last_reset_day"] = curDay
+		dayChanged = true
+		changed = true
+	}
+	if lastWeek == "" {
+		res["offline_last_reset_week"] = curWeek
+		changed = true
+	} else if lastWeek != curWeek {
+		res["offline_last_reset_week"] = curWeek
+		weekChanged = true
+		changed = true
+	}
+	if lastMonth == "" {
+		res["offline_last_reset_month"] = curMonth
+		changed = true
+	} else if lastMonth != curMonth {
+		res["offline_last_reset_month"] = curMonth
+		monthChanged = true
+		changed = true
+	}
+
+	if dayChanged {
+		if uqs, ok := res["UserQuestList"].([]any); ok {
+			for _, it := range uqs {
+				if m, ok2 := it.(map[string]any); ok2 {
+					m["DailyClearCount"] = 0
+					m["DailySkipCount"] = 0
+				}
+			}
+		}
+		if groups, ok := res["UserAssetGachaGroupList"].([]any); ok {
+			for _, gi := range groups {
+				gm, ok2 := gi.(map[string]any)
+				if !ok2 {
+					continue
+				}
+				if gList, ok3 := gm["gachaList"].([]any); ok3 {
+					for _, ge := range gList {
+						gem, ok4 := ge.(map[string]any)
+						if !ok4 {
+							continue
+						}
+						if bList, ok5 := gem["buttonList"].([]any); ok5 {
+							for _, be := range bList {
+								if bm, ok6 := be.(map[string]any); ok6 {
+									bm["dailyCount"] = 0
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if frags, ok := res["TodayReceivedFragmentList"].([]any); ok {
+			for _, it := range frags {
+				if m, ok2 := it.(map[string]any); ok2 {
+					m["DailyReceiveCount"] = 0
+				}
+			}
+		}
+		if bgs, ok := res["board_game_state"].(map[string]any); ok && bgs != nil {
+			bgs["daily_rolled_count"] = 0
+			bgs["daily_dice_num"] = 0
+		}
+	}
+
+	if dayChanged || weekChanged || monthChanged {
+		sgMap, _ := gs.Catalog["shop_goods"].(map[string]any)
+		if si, ok := res["shop_stock_info"].(map[string]any); ok && si != nil && len(sgMap) > 0 {
+			for _, bucket := range []string{"normal_goods", "event_goods"} {
+				arr, _ := si[bucket].([]any)
+				for _, it := range arr {
+					m, ok2 := it.(map[string]any)
+					if !ok2 {
+						continue
+					}
+					gid := strField(m, "goods_id")
+					gm, ok3 := sgMap[gid].(map[string]any)
+					if !ok3 {
+						continue
+					}
+					if daily := toInt(gm["daily"], 0); daily > 0 && dayChanged {
+						m["stock"] = daily
+					} else if weekly := toInt(gm["weekly"], 0); weekly > 0 && weekChanged {
+						m["stock"] = weekly
+					} else if monthly := toInt(gm["monthly"], 0); monthly > 0 && monthChanged {
+						m["stock"] = monthly
+					}
+				}
+			}
+		}
+	}
+	return changed
+}
 
 func (gs *GameState) activeSlotModeLocked() string {
 	if gs.Slots != nil {
@@ -108,7 +294,10 @@ func (gs *GameState) ensureInitialSkillsLocked(cid string) {
 
 // itemAmountLocked returns the current owned stack count for master_item_id.
 func (gs *GameState) itemAmountLocked(itemID string) int {
-	res := gs.resultMapLocked()
+	res := gs.resultMapReadLocked()
+	if res == nil {
+		return 0
+	}
 	il, _ := res["ItemList"].(map[string]any)
 	if il == nil {
 		return 0
@@ -232,11 +421,11 @@ func (gs *GameState) addAmuletInstanceLocked(masterID string, count int) {
 			}
 		}
 	}
-	st1 := map[string]any{"type": 1, "Hp": 200, "PhysicalAttack": 20, "PhysicalDefence": 15, "MagicalAttack": 20, "MagicalDefence": 15, "Technique": 10}
-	st2 := map[string]any{"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0}
-	st3 := map[string]any{"type": 3, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0}
 	now := time.Now().Unix()
 	for i := 0; i < count; i++ {
+		st1 := map[string]any{"type": 1, "Hp": 200, "PhysicalAttack": 20, "PhysicalDefence": 15, "MagicalAttack": 20, "MagicalDefence": 15, "Technique": 10}
+		st2 := map[string]any{"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0}
+		st3 := map[string]any{"type": 3, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0}
 		arr = append(arr, map[string]any{
 			"id":                       maxID,
 			"master_amulet_id":         masterID,
@@ -983,13 +1172,15 @@ func (gs *GameState) evaluateUnlockContentsLocked() []int {
 	}
 
 	// Retain only valid unread SettingNumber (No) entries already pending in unlock_content_list.
+	// Exclude unlock=700 (MyPage_MasterRank, No=29): JP 5.1.0 MyPageTopBehaviour.IsOpenMasterRank()
+	// handles Master Rank unlocking on MyPage instead of battle settlement.
 	alreadyNo := map[int]bool{}
 	cleanPending := []any{}
 	if arr, ok := res["unlock_content_list"].([]any); ok {
 		for _, v := range arr {
 			no := toInt(v, 0)
 			uc, validNo := noToUnlock[no]
-			if !validNo || readUnlock[uc] || alreadyNo[no] {
+			if !validNo || uc == 700 || readUnlock[uc] || alreadyNo[no] {
 				continue
 			}
 			alreadyNo[no] = true
@@ -998,6 +1189,7 @@ func (gs *GameState) evaluateUnlockContentsLocked() []int {
 	}
 
 	newly := []int{}
+	needStarterBoardMats := false
 	for _, it := range rules {
 		rm, ok := it.(map[string]any)
 		if !ok {
@@ -1005,7 +1197,7 @@ func (gs *GameState) evaluateUnlockContentsLocked() []int {
 		}
 		no := toInt(rm["no"], 0)
 		uc := toInt(rm["unlock"], 0)
-		if no <= 0 || uc <= 0 || readUnlock[uc] || alreadyNo[no] {
+		if no <= 0 || uc <= 0 || uc == 700 || readUnlock[uc] || alreadyNo[no] {
 			continue
 		}
 		rp := toInt(rm["part"], 0)
@@ -1028,7 +1220,28 @@ func (gs *GameState) evaluateUnlockContentsLocked() []int {
 			alreadyNo[no] = true
 			newly = append(newly, no)
 			cleanPending = append(cleanPending, no)
+			// ReleaseContentsSetting.csv: Ch 7-1 unlocks 206 (SubQuest) & 300 (Main TrainingBoard); Ch 12-1 unlocks 301 (Support TrainingBoard).
+			if uc == 201 || uc == 206 || uc == 300 || uc == 301 {
+				needStarterBoardMats = true
+			}
 		}
+	}
+	if needStarterBoardMats {
+		gs.ensureTrainingBoardStarterMaterialsLocked()
+	}
+	if len(cleanPending) > 1 {
+		sort.SliceStable(cleanPending, func(i, j int) bool {
+			ui := noToUnlock[toInt(cleanPending[i], 0)]
+			uj := noToUnlock[toInt(cleanPending[j], 0)]
+			return contentTutorialUnlockTypes[ui] && !contentTutorialUnlockTypes[uj]
+		})
+	}
+	if len(newly) > 1 {
+		sort.SliceStable(newly, func(i, j int) bool {
+			ui := noToUnlock[newly[i]]
+			uj := noToUnlock[newly[j]]
+			return contentTutorialUnlockTypes[ui] && !contentTutorialUnlockTypes[uj]
+		})
 	}
 	res["unlock_content_list"] = cleanPending
 	return newly

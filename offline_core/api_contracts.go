@@ -1,6 +1,7 @@
 package offlinecore
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -166,6 +167,211 @@ func defaultEmptyAmuletObj() map[string]any {
 	}
 }
 
+// enhanceMaterialExpGold returns (expPerItem, goldPerItem) from JP 5.1.0 Item/MaterialList.csv.
+func enhanceMaterialExpGold(itemID string) (int, int) {
+	switch itemID {
+	case "Item_Material_Equipment_Exp_SSR", "Item_Material_Equipment_Exp_Abyss_SSR":
+		return 2000, 40000
+	case "Item_Material_Equipment_Exp_SR", "Item_Material_Equipment_Exp_Abyss_SR":
+		return 480, 9600
+	case "Item_Material_Equipment_Exp_R", "Item_Material_Equipment_Exp_Abyss_R":
+		return 120, 2400
+	case "Item_Material_Equipment_Exp_N", "Item_Material_Equipment_Exp_Abyss_N":
+		return 30, 600
+	case "Item_Material_Amulet_Exp_SSR":
+		return 2000, 40000
+	case "Item_Material_Amulet_Exp_SR":
+		return 480, 9600
+	case "Item_Material_Amulet_Exp_R":
+		return 120, 2400
+	case "Item_Material_Amulet_Exp_N":
+		return 30, 600
+	default:
+		if strings.Contains(itemID, "_SSR") {
+			return 2000, 0
+		}
+		if strings.Contains(itemID, "_SR") {
+			return 480, 0
+		}
+		if strings.Contains(itemID, "_R") {
+			return 120, 0
+		}
+		return 30, 0
+	}
+}
+
+type enhanceMatEntry struct {
+	ItemID string
+	Count  int
+}
+
+func parseEnhanceItemSettingList(raw any) []enhanceMatEntry {
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]enhanceMatEntry, 0, len(arr))
+	for _, it := range arr {
+		m, ok2 := it.(map[string]any)
+		if !ok2 {
+			continue
+		}
+		iid := strField(m, "item_master_id", "itemMasterId", "master_id", "itemId")
+		cnt := intField(m, 0, "item_count", "itemCount", "amount", "count")
+		if iid != "" && cnt > 0 {
+			out = append(out, enhanceMatEntry{ItemID: iid, Count: cnt})
+		}
+	}
+	return out
+}
+
+func (gs *GameState) levelFromTotalExpLocked(curveKey string, totalExp, maxLv int) int {
+	if maxLv < 1 {
+		maxLv = 1
+	}
+	curveMap, _ := gs.Catalog[curveKey].(map[string]any)
+	if curveMap == nil {
+		return 1
+	}
+	var bestCurve []any
+	for _, k := range []string{"4", "3", "2", "1"} {
+		if arr, ok := curveMap[k].([]any); ok && len(arr) > 0 {
+			bestCurve = arr
+			break
+		}
+	}
+	if len(bestCurve) == 0 {
+		return 1
+	}
+	lv := 1
+	for i := 0; i < len(bestCurve) && i+1 <= maxLv; i++ {
+		if totalExp >= toInt(bestCurve[i], 0) {
+			lv = i + 1
+		} else {
+			break
+		}
+	}
+	if lv > maxLv {
+		lv = maxLv
+	}
+	return lv
+}
+
+// applyEnhanceMaterialsLocked consumes enhancement materials in normal economy mode and updates EXP/level.
+// In infinite mode it preserves the legacy level bump without consuming items.
+// Returns (ok, errMsg).
+func (gs *GameState) applyEnhanceMaterialsLocked(target map[string]any, body map[string]any, isAmulet bool, infiniteLevelDelta int) (bool, string) {
+	lvKey, maxLvKey, expKey, maxExpKey, curveKey := "CurrentLevel", "MaxLevel", "CurrentExp", "MaxExp", "equip_lv_exp"
+	if isAmulet {
+		lvKey, maxLvKey, expKey, maxExpKey, curveKey = "current_level", "max_level", "current_exp", "max_exp", "amulet_lv_exp"
+	}
+	maxLv := toInt(target[maxLvKey], 50)
+	if maxLv < 1 {
+		maxLv = 50
+	}
+	mats := parseEnhanceItemSettingList(body["enhanceItemSettingList"])
+	if len(mats) == 0 {
+		mats = parseEnhanceItemSettingList(body["enhance_item_setting_list"])
+	}
+	if len(mats) == 0 {
+		mats = parseEnhanceItemSettingList(body["enhance_item_list"])
+	}
+
+	if !gs.isFreshModeLocked() {
+		if maxLv < 50 {
+			maxLv = 50
+		}
+		cur := toInt(target[lvKey], 1) + infiniteLevelDelta
+		if cur > maxLv {
+			cur = maxLv
+		}
+		target[lvKey] = cur
+		return true, ""
+	}
+
+	if len(mats) == 0 {
+		return true, ""
+	}
+	// Validate balances first so partial deductions never happen.
+	needItems := map[string]int{}
+	totalExp := 0
+	totalGold := 0
+	for _, e := range mats {
+		needItems[e.ItemID] += e.Count
+		expUnit, goldUnit := enhanceMaterialExpGold(e.ItemID)
+		totalExp += expUnit * e.Count
+		totalGold += goldUnit * e.Count
+	}
+	for iid, cnt := range needItems {
+		if gs.itemAmountLocked(iid) < cnt {
+			return false, "insufficient material: " + iid
+		}
+	}
+	if totalGold > 0 && gs.itemAmountLocked("Item_Currency_Gold") < totalGold {
+		return false, "insufficient currency: Item_Currency_Gold"
+	}
+	for iid, cnt := range needItems {
+		gs.consumeItemLocked(iid, cnt)
+	}
+	if totalGold > 0 {
+		gs.consumeItemLocked("Item_Currency_Gold", totalGold)
+	}
+	newExp := toInt(target[expKey], 0) + totalExp
+	if maxExp := toInt(target[maxExpKey], 0); maxExp > 0 && newExp > maxExp {
+		newExp = maxExp
+	}
+	target[expKey] = newExp
+	newLv := gs.levelFromTotalExpLocked(curveKey, newExp, maxLv)
+	if newLv > toInt(target[lvKey], 1) {
+		target[lvKey] = newLv
+	}
+	return true, ""
+}
+
+// memoryBookNodeIDsForRequest resolves official JP 5.1.0 MemoryBookNode.csv node IDs
+// for memory_book/release_memories requests so missing nodes can be created cleanly.
+func memoryBookNodeIDsForRequest(body map[string]any) []string {
+	if explicit := strSliceFromAny(body["master_node_id_list"]); len(explicit) > 0 {
+		return explicit
+	}
+	bookPages := func(bookID string, pages []int) []string {
+		out := make([]string, 0, len(pages)*6)
+		for _, pt := range pages {
+			for n := 1; n <= 6; n++ {
+				out = append(out, fmt.Sprintf("%s_PageType%d_Node%d", bookID, pt, n))
+			}
+		}
+		return out
+	}
+	if bookID := strField(body, "master_book_id", "book_id"); bookID != "" {
+		pt := intField(body, 0, "master_page_type", "page_type")
+		if pt > 0 {
+			if bookID == "Memory_Book_Class_Attribute_1" && pt >= 5 && pt <= 8 {
+				pt -= 4
+			}
+			return bookPages(bookID, []int{pt})
+		}
+		switch {
+		case strings.HasPrefix(bookID, "Memory_Book_Class_"):
+			return bookPages(bookID, []int{1, 2, 3, 4})
+		case strings.HasPrefix(bookID, "Memory_Book_Symbol_"), strings.HasPrefix(bookID, "Memory_Book_Supporttype_"):
+			return bookPages(bookID, []int{1, 2, 3})
+		}
+		return nil
+	}
+	switch intField(body, 0, "master_book_type", "book_type") {
+	case 1:
+		return append(bookPages("Memory_Book_Class_1", []int{1, 2, 3, 4}), bookPages("Memory_Book_Class_2", []int{1, 2, 3, 4})...)
+	case 2:
+		return append(bookPages("Memory_Book_Symbol_1", []int{1, 2, 3}), bookPages("Memory_Book_Symbol_2", []int{1, 2, 3})...)
+	case 3:
+		return append(bookPages("Memory_Book_Supporttype_1", []int{1, 2, 3}), bookPages("Memory_Book_Supporttype_2", []int{1, 2, 3})...)
+	case 4:
+		return bookPages("Memory_Book_Class_Attribute_1", []int{1, 2, 3, 4})
+	}
+	return nil
+}
+
 // handleBaggageV2 implements all 16 baggage/* endpoints with exact JP 5.1.0 IL2CPP contracts.
 func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p string) {
 	body := readJSONBody(r)
@@ -178,15 +384,12 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		em, _ := gs.findEquipmentLocked(eqID)
 		var targetEq any = defaultEmptyEquipmentObj()
 		if em != nil {
-			maxLv := toInt(em["MaxLevel"], 50)
-			if maxLv < 50 {
-				maxLv = 50
+			if ok, errMsg := gs.applyEnhanceMaterialsLocked(em, body, false, 5); !ok {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 400, errMsg)
+				gs.addLog(r.Method, "/v1/"+p, 200)
+				return
 			}
-			cur := toInt(em["CurrentLevel"], 1) + 5
-			if cur > maxLv {
-				cur = maxLv
-			}
-			em["CurrentLevel"] = cur
 			targetEq = em
 		}
 		mainOut := gs.ownerMainOfEquipLocked(em)
@@ -209,6 +412,14 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		em, _ := gs.findEquipmentLocked(eqID)
 		blConsumed := int64SliceFromAny(body["breaklimit_equipment_user_id_list"])
 		altMats := strSliceFromAny(body["breaklimit_alternative_material_id_list"])
+		if em != nil {
+			if ok, errMsg := gs.applyEnhanceMaterialsLocked(em, body, false, 10); !ok {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 400, errMsg)
+				gs.addLog(r.Method, "/v1/"+p, 200)
+				return
+			}
+		}
 		rmSet := map[int64]bool{}
 		for _, rid := range blConsumed {
 			if rid > 0 && rid != eqID {
@@ -226,12 +437,6 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 				em["break_limit"] = bl
 				em["MaxLevel"] = 50
 			}
-			maxLv := toInt(em["MaxLevel"], 50)
-			cur := toInt(em["CurrentLevel"], 1) + 10
-			if cur > maxLv {
-				cur = maxLv
-			}
-			em["CurrentLevel"] = cur
 			targetEq = em
 		}
 		mainOut := gs.ownerMainOfEquipLocked(em)
@@ -377,15 +582,12 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		am, _ := gs.findAmuletLocked(amID)
 		var targetAm any = defaultEmptyAmuletObj()
 		if am != nil {
-			maxLv := toInt(am["max_level"], 50)
-			if maxLv < 50 {
-				maxLv = 50
+			if ok, errMsg := gs.applyEnhanceMaterialsLocked(am, body, true, 5); !ok {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 400, errMsg)
+				gs.addLog(r.Method, "/v1/"+p, 200)
+				return
 			}
-			cur := toInt(am["current_level"], 1) + 5
-			if cur > maxLv {
-				cur = maxLv
-			}
-			am["current_level"] = cur
 			targetAm = am
 		}
 		mainOut, suppOut := gs.ownersOfAmuletLocked(am)
@@ -408,6 +610,12 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		altMats := strSliceFromAny(body["breaklimit_alternative_material_id_list"])
 		var targetAm any = defaultEmptyAmuletObj()
 		if am != nil {
+			if ok, errMsg := gs.applyEnhanceMaterialsLocked(am, body, true, 10); !ok {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 400, errMsg)
+				gs.addLog(r.Method, "/v1/"+p, 200)
+				return
+			}
 			if len(altMats) > 0 {
 				bl := toInt(am["break_limit"], 0) + len(altMats)
 				if bl > 5 {
@@ -416,12 +624,6 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 				am["break_limit"] = bl
 				am["max_level"] = 50
 			}
-			maxLv := toInt(am["max_level"], 50)
-			cur := toInt(am["current_level"], 1) + 10
-			if cur > maxLv {
-				cur = maxLv
-			}
-			am["current_level"] = cur
 			targetAm = am
 		}
 		mainOut, suppOut := gs.ownersOfAmuletLocked(am)
@@ -880,13 +1082,33 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			mb = map[string]any{"memory_book_page_list": []any{}, "memory_book_node_list": []any{}}
 			res["memory_book"] = mb
 		}
-		if arr, ok := mb["memory_book_node_list"].([]any); ok {
-			for _, it := range arr {
-				if m, ok := it.(map[string]any); ok && toInt(m["level"], 0) < 10 {
+		arr, _ := mb["memory_book_node_list"].([]any)
+		byID := map[string]map[string]any{}
+		for _, it := range arr {
+			if m, ok := it.(map[string]any); ok {
+				if id := strField(m, "master_node_id"); id != "" {
+					byID[id] = m
+				}
+				if toInt(m["level"], 0) < 10 {
 					m["level"] = 10
 				}
 			}
 		}
+		for _, nid := range memoryBookNodeIDsForRequest(body) {
+			if nid == "" {
+				continue
+			}
+			if m, exists := byID[nid]; exists {
+				if toInt(m["level"], 0) < 10 {
+					m["level"] = 10
+				}
+			} else {
+				node := map[string]any{"master_node_id": nid, "level": 10}
+				byID[nid] = node
+				arr = append(arr, node)
+			}
+		}
+		mb["memory_book_node_list"] = arr
 		_ = gs.saveUserDataLocked()
 		itemsObj := gs.buildTemporaryItemLocked()
 		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
@@ -1214,8 +1436,10 @@ func (gs *GameState) grantItemFormatLocked(sheetType int, masterID string, amoun
 		} else if gs.findMainCharLocked(masterID) == nil {
 			gs.addMainCharLocked(masterID)
 		}
-	case sheetType == 3 || strings.HasPrefix(masterID, "Equip_") || strings.HasPrefix(masterID, "Equipment_"):
+	case sheetType == 3 || strings.HasPrefix(masterID, "Item_Equipment_") || strings.HasPrefix(masterID, "Equip_") || strings.HasPrefix(masterID, "Equipment_"):
 		gs.addEquipmentInstanceLocked(masterID, amount)
+	case strings.HasPrefix(masterID, "Item_Amulet_"):
+		gs.addAmuletInstanceLocked(masterID, amount)
 	default:
 		gs.addOrIncrementItemLocked(masterID, amount)
 	}
@@ -1224,24 +1448,38 @@ func (gs *GameState) grantItemFormatLocked(sheetType int, masterID string, amoun
 func (gs *GameState) handleSelectTicketUse(w http.ResponseWriter, r *http.Request) {
 	body := readJSONBody(r)
 	gs.mu.Lock()
-	fmtList := []any{}
-	if target, ok := body["target_item"].(map[string]any); ok && target != nil {
-		st := intField(target, 1, "sheet_type", "SheetType")
-		mid := strField(target, "master_id", "ItemId", "item_id")
-		amt := intField(target, 1, "amount", "Value", "value")
-		if mid != "" {
-			gs.grantItemFormatLocked(st, mid, amt)
-			fmtList = append(fmtList, map[string]any{
-				"sheet_type": st,
-				"master_id":  mid,
-				"amount":     amt,
-				"activate":   "",
-			})
+	var ticketMap map[string]any
+	if tm, ok := body["select_ticket"].(map[string]any); ok && tm != nil {
+		ticketMap = tm
+	} else if tm, ok := body["selectTicket"].(map[string]any); ok && tm != nil {
+		ticketMap = tm
+	}
+	var targetMap map[string]any
+	if tm, ok := body["target_item"].(map[string]any); ok && tm != nil {
+		targetMap = tm
+	} else if tm, ok := body["targetItem"].(map[string]any); ok && tm != nil {
+		targetMap = tm
+	}
+	// In normal economy mode, deduct the consumed select ticket before granting target_item.
+	if gs.isFreshModeLocked() && ticketMap != nil {
+		tID := strField(ticketMap, "master_id", "ItemId", "item_id")
+		tAmt := intField(ticketMap, 1, "amount", "Value", "value")
+		if tID != "" && tAmt > 0 && !gs.consumeItemLocked(tID, tAmt) {
+			gs.mu.Unlock()
+			writeGameAPIError(w, 400, "insufficient ticket: "+tID)
+			gs.addLog(r.Method, "/v1/select_ticket/use", 200)
+			return
 		}
-	} else if ticket, ok := body["select_ticket"].(map[string]any); ok && ticket != nil {
-		st := intField(ticket, 1, "sheet_type", "SheetType")
-		mid := strField(ticket, "master_id", "ItemId", "item_id")
-		amt := intField(ticket, 1, "amount", "Value", "value")
+	}
+	fmtList := []any{}
+	grantSrc := targetMap
+	if grantSrc == nil {
+		grantSrc = ticketMap
+	}
+	if grantSrc != nil {
+		st := intField(grantSrc, 1, "sheet_type", "SheetType")
+		mid := strField(grantSrc, "master_id", "ItemId", "item_id")
+		amt := intField(grantSrc, 1, "amount", "Value", "value")
 		if mid != "" {
 			gs.grantItemFormatLocked(st, mid, amt)
 			fmtList = append(fmtList, map[string]any{
@@ -1347,11 +1585,19 @@ func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request
 				}
 			}
 			alreadyRec := entry != nil && entry["is_received"] == true
-			if entry != nil {
+			if entry == nil {
+				entry = map[string]any{
+					"mission_id":  mid,
+					"progress":    1,
+					"is_achieved": true,
+					"is_received": true,
+				}
+				arr = append(arr, entry)
+			} else {
 				entry["is_achieved"] = true
 				entry["is_received"] = true
-				updatedLimited = append(updatedLimited, entry)
 			}
+			updatedLimited = append(updatedLimited, entry)
 			if !alreadyRec && mcat != nil {
 				if mc, ok := mcat[mid].(map[string]any); ok {
 					if rid := strField(mc, "reward_id"); rid != "" {

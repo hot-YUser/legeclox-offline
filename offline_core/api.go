@@ -293,6 +293,11 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case p == "user/authenticate_player_account":
+		gs.mu.Lock()
+		if gs.rolloverPeriodicCountersLocked(time.Now()) {
+			_ = gs.saveUserDataLocked()
+		}
+		gs.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
 			"idToken":     "offline-id-token-v600",
 			"accessToken": "offline-access-token-v600",
@@ -400,7 +405,7 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		}
 		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"userData":          ud,
-			"InvasionQuestSlot": []any{},
+			"InvasionQuestSlot": gs.buildInvasionQuestSlotsLocked(),
 		}})
 		gs.mu.Unlock()
 		writeRawJSON(w, 200, raw)
@@ -547,7 +552,11 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case p == "quest/get_invasion":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{"InvasionQuestSlot": []any{}}})
+		gs.mu.RLock()
+		slots := gs.buildInvasionQuestSlotsLocked()
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{"InvasionQuestSlot": slots}})
+		gs.mu.RUnlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -652,12 +661,14 @@ func (gs *GameState) handleLoadMasterData(w http.ResponseWriter, r *http.Request
 func (gs *GameState) handleLoadUserData(w http.ResponseWriter, r *http.Request) {
 	gs.mu.Lock()
 	res := gs.resultMapLocked()
-	now := time.Now().Unix()
+	nowTime := time.Now()
+	now := nowTime.Unix()
+	gs.rolloverPeriodicCountersLocked(nowTime)
 	gs.syncDefaultPlayerNameLocked()
 	if ud, ok := res["UserData"].(map[string]any); ok {
 		ud["loginTime"] = now
 		ud["lastStaminaRecoverUnixTime"] = now
-		ud["lastLoginTime"] = time.Now().Format("2006-01-02 15:04:05")
+		ud["lastLoginTime"] = formatLastLoginJST(nowTime)
 	}
 	gs.enforceInfiniteCapsLocked()
 	// Preserve MissionProgressList, limited_mission_progress_list, and mission_total_reward_list
@@ -1208,7 +1219,7 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 		"player_all_asset":                    pa,
 		"userQuestTreasureBox":                newTreasureBoxes,
 		"TowerQuestRecord":                    towerRec,
-		"InvasionQuestSlot":                   []any{},
+		"InvasionQuestSlot":                   gs.buildInvasionQuestSlotsLocked(),
 		"MissionProgressList":                 missionProgOut,
 		"items":                               itemsObj,
 		"battle_formation_list":               battleFormationsOut,
@@ -1562,7 +1573,7 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 			"TowerQuestRecord":              towerRec,
 			"guild_internal_data":           gid,
 			"limited_mission_progress_list": []any{},
-			"InvasionQuestSlot":             []any{},
+			"InvasionQuestSlot":             gs.buildInvasionQuestSlotsLocked(),
 			"WeeklySkipQuest":               weeklyObj,
 			"WeeklySkipQuestList":           []any{},
 			"auto_sell_item_list":           []any{},
@@ -1761,7 +1772,7 @@ func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Requ
 			"quest":                         lastQ,
 			"UserData":                      ud,
 			"userData":                      ud,
-			"InvasionQuestSlot":             []any{},
+			"InvasionQuestSlot":             gs.buildInvasionQuestSlotsLocked(),
 			"achievementList":               pendingAch,
 			"trialList":                     pendingTri,
 			"unlock_content_list":           pendingUnlocks,

@@ -1559,6 +1559,29 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Safety net for Other_Tutorial1: ensure both BonusGrantPopup buckets (Item_Stone_Free and Item_rune_master_01)
+	// are always present even if an unusual save already owned all rolled characters, so MyPage_Gacha [17]/[19] never deadlock.
+	if isTutorialGacha {
+		hasFreeStone, hasRuneMaster := false, false
+		for _, bi := range bonusItems {
+			switch strField(bi, "master_id") {
+			case "Item_Stone_Free":
+				hasFreeStone = true
+			case "Item_rune_master_01":
+				hasRuneMaster = true
+			}
+		}
+		if !hasFreeStone {
+			freeGemPerNew := toInt(gs.Catalog["new_char_bonus_free_gem"], 50)
+			if freeGemPerNew <= 0 {
+				freeGemPerNew = 50
+			}
+			bonusItems = append(bonusItems, gs.grantSingleAssetLocked(1, "Item_Stone_Free", freeGemPerNew)...)
+		}
+		if !hasRuneMaster {
+			bonusItems = append(bonusItems, gs.grantSingleAssetLocked(1, "Item_rune_master_01", 5)...)
+		}
+	}
 	bonusListOut := mergeItemFormats(bonusItems)
 
 	// Record UserAssetGachaGroupList roll counts
@@ -3988,10 +4011,11 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 	}
 
 	if ud, ok := res["UserData"].(map[string]any); ok {
-		now := time.Now().Unix()
+		nowTime := time.Now()
+		now := nowTime.Unix()
 		ud["loginTime"] = now
 		ud["lastStaminaRecoverUnixTime"] = now
-		ud["lastLoginTime"] = time.Now().Format("2006-01-02 15:04:05")
+		ud["lastLoginTime"] = formatLastLoginJST(nowTime)
 		if ud["isDeleted"] == true {
 			ud["isDeleted"] = false
 		}
