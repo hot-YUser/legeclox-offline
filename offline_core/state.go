@@ -11,6 +11,11 @@ import (
 	"time"
 )
 
+const (
+	// DefaultCommunityTransURL points to the public rolling community zh-TW translation pack release.
+	DefaultCommunityTransURL = "https://github.com/hot-YUser/legeclox-translations/releases/download/community-latest/community_zh_tw.lctrans.gz"
+)
+
 type Config struct {
 	Language            string   `json:"language"`                        // "ja", "zh-TW", "en"
 	ConsoleLang         string   `json:"console_lang"`                    // "auto", "zh-TW", "ja", "en", "zh-CN"
@@ -44,6 +49,10 @@ func DefaultConfig(sysLang, sysConsoleLang string) Config {
 	if norm := normalizeConsoleLang(sysConsoleLang); norm != "" && sysConsoleLang != "" {
 		cl = "auto"
 	}
+	commURL := ""
+	if gl == "zh-TW" {
+		commURL = DefaultCommunityTransURL
+	}
 	return Config{
 		Language:            gl,
 		ConsoleLang:         cl,
@@ -55,6 +64,7 @@ func DefaultConfig(sysLang, sysConsoleLang string) Config {
 		SkipOpeningMovie:    false,
 		ShowConsoleShortcut: false,
 		AutoDownload:        true,
+		CommunityTransURL:   commURL,
 	}
 }
 
@@ -270,6 +280,15 @@ func NewGameState(opts Options) (*GameState, error) {
 	if b, err := os.ReadFile(cfgPath); err == nil {
 		_ = json.Unmarshal(b, &gs.Cfg)
 		gs.Cfg.Language = gs.langKey(gs.Cfg.Language)
+		var rawCfg map[string]any
+		_ = json.Unmarshal(b, &rawCfg)
+		if _, hasExplicitCommURL := rawCfg["community_trans_url"]; !hasExplicitCommURL {
+			if gs.Cfg.Language == "zh-TW" {
+				gs.Cfg.CommunityTransURL = DefaultCommunityTransURL
+			} else {
+				gs.Cfg.CommunityTransURL = ""
+			}
+		}
 		if gs.Cfg.SaveMode != "fresh" && gs.Cfg.SaveMode != "part1_clear" {
 			gs.Cfg.SaveMode = "full_max"
 		}

@@ -994,7 +994,7 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 	gs, _, saveDir := makeMinimalOverlayWorkspace(t, "zh-TW")
 	h := gs.NewHandler()
 
-	// 1. GET /console/api/status embeds translation_mode & translations
+	// 1. GET /console/api/status embeds translation_mode, translations & default zh-TW community URL
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/console/api/status", nil))
 	if rec.Code != http.StatusOK {
@@ -1005,11 +1005,27 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 	if cStatus["translation_mode"] != "official" {
 		t.Fatalf("expected translation_mode=official, got %v", cStatus["translation_mode"])
 	}
-	if _, ok := cStatus["translations"].(map[string]any); !ok {
+	transObj, ok := cStatus["translations"].(map[string]any)
+	if !ok {
 		t.Fatalf("missing translations object in /console/api/status")
 	}
+	if transObj["community_url"] != DefaultCommunityTransURL {
+		t.Fatalf("expected default zh-TW community_url=%q, got %v", DefaultCommunityTransURL, transObj["community_url"])
+	}
+	if got := DefaultConfig("zh-TW", "zh-TW").CommunityTransURL; got != DefaultCommunityTransURL {
+		t.Fatalf("DefaultConfig(zh-TW) CommunityTransURL=%q, want %q", got, DefaultCommunityTransURL)
+	}
+	if got := DefaultConfig("ja", "ja").CommunityTransURL; got != "" {
+		t.Fatalf("DefaultConfig(ja) CommunityTransURL=%q, want empty", got)
+	}
+	if got := DefaultConfig("en", "en").CommunityTransURL; got != "" {
+		t.Fatalf("DefaultConfig(en) CommunityTransURL=%q, want empty", got)
+	}
 
-	// 2. POST /console/api/translations/sync without URL -> 400 COMMUNITY_URL_NOT_CONFIGURED
+	// 2. POST /console/api/translations/sync with explicitly cleared URL -> 400 COMMUNITY_URL_NOT_CONFIGURED
+	gs.mu.Lock()
+	gs.Cfg.CommunityTransURL = ""
+	gs.mu.Unlock()
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/sync", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "COMMUNITY_URL_NOT_CONFIGURED") {
@@ -1167,6 +1183,9 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 	}
 	if savedCfg.TranslationMode != "community" {
 		t.Fatalf("config.json did not persist translation_mode: %+v", savedCfg)
+	}
+	if savedCfg.CommunityTransURL != srv.URL+"/comm.gz" {
+		t.Fatalf("config.json did not preserve overridden community_trans_url: %+v", savedCfg)
 	}
 }
 

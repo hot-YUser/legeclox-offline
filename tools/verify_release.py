@@ -276,6 +276,7 @@ def verify_live_http_api():
         assert len(set(expected_guids.values())) == 3, f"duplicate language GUIDs: {expected_guids}"
         _, _, st_raw = http_req(f"{base}/console/api/status")
         cfg = json.loads(st_raw)["config"]
+        cfg["translation_mode"] = "official"
         for lang, exp_guid in expected_guids.items():
             cfg["language"] = lang
             st, _, _ = http_req(f"{base}/console/api/config", "POST", cfg)
@@ -285,6 +286,24 @@ def verify_live_http_api():
             assert guid == exp_guid, f"{lang}: expected {exp_guid}, got {guid}"
             st, _, zbytes = http_req(f"{base}/{guid}.zip")
             assert st == 200 and zbytes[:4] == b"PK\x03\x04", f"Bad zip for {lang}"
+        if (REPO / "generated" / "translations" / "ai_zh_tw.lctrans.gz").is_file():
+            cfg["language"] = "zh-TW"
+            cfg["translation_mode"] = ""
+            st, _, _ = http_req(f"{base}/console/api/config", "POST", cfg)
+            assert st == 200
+            st, _, tr_raw = http_req(f"{base}/console/api/translations/status")
+            assert st == 200
+            tr_st = json.loads(tr_raw)
+            assert tr_st["mode"] == "ai" and tr_st["ai_pack"]["installed"] is True, f"Bundled AI pack not auto-active: {tr_st}"
+            st, _, raw = http_req(f"{base}/v1/master_data/get_version")
+            ai_guid = json.loads(raw)["result"]["MasterDataVersionGuid"]
+            assert ai_guid != expected_guids["zh-TW"], f"Expected overlay GUID != official GUID, got {ai_guid}"
+            st, _, zbytes = http_req(f"{base}/{ai_guid}.zip")
+            assert st == 200 and zbytes[:4] == b"PK\x03\x04", "Bad overlay master zip for zh-TW ai"
+            cfg["language"] = "en"
+            cfg["translation_mode"] = ""
+            st, _, _ = http_req(f"{base}/console/api/config", "POST", cfg)
+            assert st == 200
 
         # 3. JP 5.1.0 Title Screen & BGM + master/load_master_data (official JP 4.5-4.23 NPick gachas, zero invented AllStars)
         st, _, t_raw = http_req(f"{base}/v1/title/get_title_info")

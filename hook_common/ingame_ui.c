@@ -4145,8 +4145,8 @@ static void* create_adv_ai_badge_go(void* uiview, void* win_go) {
     invoke_2(g_mi_tr_set_parent, badge_rt, win_tr, &world_pos);
     if (p_tr_set_lpos) { Vec3 p0 = { 0.0f, 0.0f, 0.0f }; p_tr_set_lpos(badge_rt, &p0, NULL); }
     if (p_tr_set_scale) { Vec3 s1 = { 1.0f, 1.0f, 1.0f }; p_tr_set_scale(badge_rt, &s1, NULL); }
-    // Top-right inner corner of AdvWindow (710x200), tucked cleanly beneath QuickButton (y=+74 -> -26 from top)
-    set_rect(badge_rt, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -12.0f, -28.0f, 92.0f, 26.0f);
+    // Bottom-right inner footer of AdvWindow (710x200), level with bottom progress bar and clear of next arrow & all dialogue lines
+    set_rect(badge_rt, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.5f, -64.0f, 26.0f, 86.0f, 22.0f);
 
     if (g_cls_image) {
         void* img_type = p_type_get_object(p_class_get_type(g_cls_image));
@@ -4194,10 +4194,10 @@ static void* create_adv_ai_badge_go(void* uiview, void* win_go) {
                 if (g_mi_tmp_set_color) { Color4 fg = { 0.86f, 0.93f, 1.00f, 0.98f }; invoke_1(g_mi_tmp_set_color, tmp, &fg); }
                 if (g_mi_tmp_set_wrap)  { uint8_t b = 0; invoke_1(g_mi_tmp_set_wrap, tmp, &b); }
                 if (g_mi_tmp_set_rich)  { uint8_t b = 0; invoke_1(g_mi_tmp_set_rich, tmp, &b); }
-                if (g_mi_tmp_set_fsize) { float fs = 14.0f; invoke_1(g_mi_tmp_set_fsize, tmp, &fs); }
+                if (g_mi_tmp_set_fsize) { float fs = 13.0f; invoke_1(g_mi_tmp_set_fsize, tmp, &fs); }
                 if (g_mi_tmp_set_auto)  { uint8_t b = 1; invoke_1(g_mi_tmp_set_auto, tmp, &b); }
                 if (g_mi_tmp_set_fmin)  { float f = 10.0f; invoke_1(g_mi_tmp_set_fmin, tmp, &f); }
-                if (g_mi_tmp_set_fmax)  { float f = 15.0f; invoke_1(g_mi_tmp_set_fmax, tmp, &f); }
+                if (g_mi_tmp_set_fmax)  { float f = 14.0f; invoke_1(g_mi_tmp_set_fmax, tmp, &f); }
                 if (g_mi_tmp_set_ovf)   { int32_t m = 0; invoke_1(g_mi_tmp_set_ovf, tmp, &m); }
                 if (g_mi_tmp_set_align) { int32_t al = 514; invoke_1(g_mi_tmp_set_align, tmp, &al); } // TextAlignmentOptions.Center
                 if (g_mi_tmp_set_text)  { invoke_1(g_mi_tmp_set_text, tmp, p_string_new("AI \xE6\xA9\x9F\xE7\xBF\xBB")); }
