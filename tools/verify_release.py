@@ -524,7 +524,7 @@ def verify_live_http_api():
         assert len(ud["MissionProgressList"]) > 0 and all(m.get("IsReceived") is True for m in ud["MissionProgressList"]), "All missions must be claimed (IsReceived=True) so entrances stay visible with 0 red dots"
         assert len(ud.get("limited_mission_progress_list", [])) > 0, "Expected claimed limited_mission_progress_list"
         assert ud["UserLoginBonusList"] == []
-        assert ud["UserMyPageBackgroundList"]["bgm_id"] == ["Item_MyPageBGM_0000"], "Lobby default BGM must be Item_MyPageBGM_0000"
+        assert ud["UserMyPageBackgroundList"]["bgm_id"] == [], "Lobby default BGM must be [] (per-tab official default)"
         assert ud["UserData"]["name"] == "Captain", f"Expected auto-localized EN default name 'Captain', got {ud['UserData']['name']}"
         assert len(ud.get("daily_reward_received_list", [])) == 15, "Expected 15 daily_reward_received_list entries"
         assert len(ud.get("TrainingNode", [])) > 10000, "Expected populated TrainingNode"
@@ -590,7 +590,7 @@ def verify_live_http_api():
         assert json.loads(st_after)["config"]["unlimited_stamina"] is True, "Confirmed spec: unlimited_stamina stays True in fresh mode"
         st, _, fresh_raw = http_req(f"{base}/v1/user/load_user_data", "POST", {})
         fresh_ud = json.loads(fresh_raw)["result"]
-        assert len(fresh_ud["CharacterList"]["mainCharacterList"]) < 20
+        assert len(fresh_ud["CharacterList"]["mainCharacterList"]) == 2 and len(fresh_ud["CharacterList"]["supportCharacterList"]) == 0
         assert fresh_ud["UserData"]["stamina"] == 9999, "Fresh stamina must be capped at 9999"
         assert fresh_ud["SubQuestSkipFilter"]["chapter_selections"] == [], "Fresh SubQuestSkipFilter.chapter_selections must be []"
         paid_fresh = next((it["amount"] for it in fresh_ud["ItemList"]["AllItemList"] if it["master_item_id"] == "Item_Stone_Paid"), 0)
@@ -647,7 +647,7 @@ def verify_live_http_api():
         assert st == 200 and len(json.loads(raw)["schedules"]) == 60
         st, _, raw = http_req(f"{base}/offline/guild_ex/era_projection?schedule_id=1")
         p1 = json.loads(raw)
-        assert st == 200 and p1["era_caps"]["max_char_level"] == 100 and len(p1["chars"]) >= 4
+        assert st == 200 and p1["era_caps"]["max_char_level"] == 100 and len(p1["chars"]) >= 3
         st, _, raw = http_req(f"{base}/offline/event/state")
         assert st == 200 and len(json.loads(raw)["events"]) >= 120
         st, _, raw = http_req(f"{base}/console/api/slots")

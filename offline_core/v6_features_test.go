@@ -255,8 +255,8 @@ func TestMultiSlotSavesAndLosslessMigration(t *testing.T) {
 		t.Fatalf("expected localized default name 隊長, got %v", ud["UserData"].(map[string]any)["name"])
 	}
 	gotBgms := ud["UserMyPageBackgroundList"].(map[string]any)["bgm_id"].([]any)
-	if len(gotBgms) != 1 || gotBgms[0] != "Item_MyPageBGM_0000" {
-		t.Fatalf("expected repaired default BGM, got %#v", gotBgms)
+	if len(gotBgms) != 0 {
+		t.Fatalf("expected repaired default BGM [], got %#v", gotBgms)
 	}
 	diceItem := ud["ItemList"].(map[string]any)["AllItemList"].([]any)[0].(map[string]any)
 	if toInt(diceItem["amount"], 0) != 9999 {
@@ -845,5 +845,276 @@ func TestAllGachaProvidingRatiosNeverFreeze(t *testing.T) {
 	}
 	if gotIDs := strSliceFromAny(updRes["user_select_character_list"]); len(gotIDs) != 1 {
 		t.Fatalf("select_character_update expected 1 char, got %#v", updRes)
+	}
+}
+
+func TestMyPageBgmMigrationAndChangeContract(t *testing.T) {
+	// 1. Legacy save with hardcoded ["Item_MyPageBGM_0000"] migrates once to [] and sets flag.
+	saveDir := t.TempDir()
+	legacy := map[string]any{
+		"result": map[string]any{
+			"UserData": map[string]any{"id": 100001, "name": "隊長", "level": 100},
+			"UserMyPageBackgroundList": map[string]any{
+				"background_id": []string{"Item_MyPageBackground_0000"},
+				"still_id":      []string{},
+				"story_id":      []string{},
+				"bgm_id":        []string{"Item_MyPageBGM_0000"},
+			},
+		},
+	}
+	raw, _ := json.Marshal(legacy)
+	_ = os.WriteFile(filepath.Join(saveDir, "save_state.json"), raw, 0o644)
+
+	gs := newTestGameState(t, saveDir)
+	h := gs.NewHandler()
+	ud := doJSONReq(t, h, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
+	bg := ud["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bg["bgm_id"]); len(got) != 0 {
+		t.Fatalf("expected one-time migration to reset legacy Item_MyPageBGM_0000 to [], got %#v", got)
+	}
+
+	// 2. Setting bgm_id must NOT wipe background_id, and survives reload (including choosing Item_MyPageBGM_0000 explicitly).
+	doJSONReq(t, h, "POST", "/v1/user/change_mypage_background", map[string]any{
+		"background_id": []any{},
+		"still_id":      []any{},
+		"story_id":      []any{},
+		"bgm_id":        []any{"Item_MyPageBGM_0005"},
+	})
+	gs2 := newTestGameState(t, saveDir)
+	h2 := gs2.NewHandler()
+	ud2 := doJSONReq(t, h2, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
+	bg2 := ud2["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bg2["bgm_id"]); len(got) != 1 || got[0] != "Item_MyPageBGM_0005" {
+		t.Fatalf("expected chosen BGM Item_MyPageBGM_0005 to persist across reload, got %#v", got)
+	}
+	if got := strSliceFromAny(bg2["background_id"]); len(got) != 1 || got[0] != "Item_MyPageBackground_0000" {
+		t.Fatalf("expected background_id preserved when changing BGM, got %#v", got)
+	}
+
+	// 3. Changing background with empty bgm_id must NOT wipe chosen BGM.
+	doJSONReq(t, h2, "POST", "/v1/user/change_mypage_background", map[string]any{
+		"background_id": []any{"Item_MyPageBackground_0002"},
+		"still_id":      []any{},
+		"story_id":      []any{},
+		"bgm_id":        []any{},
+	})
+	ud3 := doJSONReq(t, h2, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
+	bg3 := ud3["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bg3["background_id"]); len(got) != 1 || got[0] != "Item_MyPageBackground_0002" {
+		t.Fatalf("expected updated background_id Item_MyPageBackground_0002, got %#v", got)
+	}
+	if got := strSliceFromAny(bg3["bgm_id"]); len(got) != 1 || got[0] != "Item_MyPageBGM_0005" {
+		t.Fatalf("expected bgm_id preserved when changing background, got %#v", got)
+	}
+
+	// 4. Sending bgm_id:["none"] converts to [] without wiping background_id.
+	doJSONReq(t, h2, "POST", "/v1/user/change_mypage_background", map[string]any{
+		"background_id": []any{},
+		"still_id":      []any{},
+		"story_id":      []any{},
+		"bgm_id":        []any{"none"},
+	})
+	ud4 := doJSONReq(t, h2, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
+	bg4 := ud4["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bg4["bgm_id"]); len(got) != 0 {
+		t.Fatalf("expected bgm_id:['none'] to normalize to [], got %#v", got)
+	}
+	if got := strSliceFromAny(bg4["background_id"]); len(got) != 1 || got[0] != "Item_MyPageBackground_0002" {
+		t.Fatalf("expected background_id preserved when clearing BGM with ['none'], got %#v", got)
+	}
+
+	// 5. Explicitly choosing Item_MyPageBGM_0000 after migration must NOT be wiped back to [].
+	doJSONReq(t, h2, "POST", "/v1/user/change_mypage_background", map[string]any{
+		"bgm_id": []any{"Item_MyPageBGM_0000"},
+	})
+	gs3 := newTestGameState(t, saveDir)
+	h3 := gs3.NewHandler()
+	ud5 := doJSONReq(t, h3, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
+	bg5 := ud5["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bg5["bgm_id"]); len(got) != 1 || got[0] != "Item_MyPageBGM_0000" {
+		t.Fatalf("expected explicit user choice Item_MyPageBGM_0000 to survive reload, got %#v", got)
+	}
+
+	// 5b. Still <-> Story mutual exclusion: switching sends [] for the opposite field (not ["none"]).
+	doJSONReq(t, h3, "POST", "/v1/user/change_mypage_background", map[string]any{
+		"background_id": []any{},
+		"still_id":      []any{},
+		"story_id":      []any{"ClimaxStory_0001"},
+		"bgm_id":        []any{},
+	})
+	udStory := doJSONReq(t, h3, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
+	bgStory := udStory["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bgStory["story_id"]); len(got) != 1 || got[0] != "ClimaxStory_0001" {
+		t.Fatalf("expected story_id ClimaxStory_0001, got %#v", got)
+	}
+	if got := strSliceFromAny(bgStory["still_id"]); len(got) != 0 {
+		t.Fatalf("expected still_id cleared when setting story_id, got %#v", got)
+	}
+	if got := strSliceFromAny(bgStory["background_id"]); len(got) != 1 || got[0] != "Item_MyPageBackground_0002" {
+		t.Fatalf("expected background_id preserved when setting story_id, got %#v", got)
+	}
+	if got := strSliceFromAny(bgStory["bgm_id"]); len(got) != 1 || got[0] != "Item_MyPageBGM_0000" {
+		t.Fatalf("expected bgm_id preserved when setting story_id, got %#v", got)
+	}
+
+	doJSONReq(t, h3, "POST", "/v1/user/change_mypage_background", map[string]any{
+		"background_id": []any{},
+		"still_id":      []any{"Item_Still_0001"},
+		"story_id":      []any{},
+		"bgm_id":        []any{},
+	})
+	udStill := doJSONReq(t, h3, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
+	bgStill := udStill["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bgStill["still_id"]); len(got) != 1 || got[0] != "Item_Still_0001" {
+		t.Fatalf("expected still_id Item_Still_0001, got %#v", got)
+	}
+	if got := strSliceFromAny(bgStill["story_id"]); len(got) != 0 {
+		t.Fatalf("expected story_id cleared when switching to still_id, got %#v", got)
+	}
+	if got := strSliceFromAny(bgStill["background_id"]); len(got) != 1 || got[0] != "Item_MyPageBackground_0002" {
+		t.Fatalf("expected background_id preserved when setting still_id, got %#v", got)
+	}
+	if got := strSliceFromAny(bgStill["bgm_id"]); len(got) != 1 || got[0] != "Item_MyPageBGM_0000" {
+		t.Fatalf("expected bgm_id preserved when setting still_id, got %#v", got)
+	}
+
+	doJSONReq(t, h3, "POST", "/v1/user/change_mypage_background", map[string]any{
+		"background_id": []any{},
+		"still_id":      []any{},
+		"story_id":      []any{"ClimaxStory_0002"},
+		"bgm_id":        []any{},
+	})
+	udStory2 := doJSONReq(t, h3, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
+	bgStory2 := udStory2["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bgStory2["story_id"]); len(got) != 1 || got[0] != "ClimaxStory_0002" {
+		t.Fatalf("expected story_id ClimaxStory_0002, got %#v", got)
+	}
+	if got := strSliceFromAny(bgStory2["still_id"]); len(got) != 0 {
+		t.Fatalf("expected still_id cleared when switching back to story_id, got %#v", got)
+	}
+	if got := strSliceFromAny(bgStory2["background_id"]); len(got) != 1 || got[0] != "Item_MyPageBackground_0002" {
+		t.Fatalf("expected background_id preserved when switching back to story_id, got %#v", got)
+	}
+	if got := strSliceFromAny(bgStory2["bgm_id"]); len(got) != 1 || got[0] != "Item_MyPageBGM_0000" {
+		t.Fatalf("expected bgm_id preserved when switching back to story_id, got %#v", got)
+	}
+
+	// 6. Corrupted slot_3 scenario: background_id=[], still_id=[], story_id=[], bgm_id=["none"] auto-heals.
+	saveDirSlot3 := t.TempDir()
+	corrupt := map[string]any{
+		"result": map[string]any{
+			"UserData": map[string]any{"id": 100001, "name": "隊長", "level": 1},
+			"UserMyPageBackgroundList": map[string]any{
+				"background_id": []string{},
+				"still_id":      []string{},
+				"story_id":      []string{},
+				"bgm_id":        []string{"none"},
+			},
+		},
+	}
+	rawCorrupt, _ := json.Marshal(corrupt)
+	_ = os.WriteFile(filepath.Join(saveDirSlot3, "save_state.json"), rawCorrupt, 0o644)
+	gsCorrupt := newTestGameState(t, saveDirSlot3)
+	hCorrupt := gsCorrupt.NewHandler()
+	udCorrupt := doJSONReq(t, hCorrupt, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
+	bgCorrupt := udCorrupt["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bgCorrupt["bgm_id"]); len(got) != 0 {
+		t.Fatalf("expected corrupted ['none'] bgm_id to heal to [], got %#v", got)
+	}
+	if got := strSliceFromAny(bgCorrupt["background_id"]); len(got) != 1 || got[0] != "Item_MyPageBackground_0000" {
+		t.Fatalf("expected empty background_id to heal to Item_MyPageBackground_0000, got %#v", got)
+	}
+}
+
+func TestFreshStartOfficialStarterPair(t *testing.T) {
+	saveDir := t.TempDir()
+	gs := newTestGameState(t, saveDir)
+	b, err := gs.CoreFS.ReadFile("seed", "fresh_start_user_data.json")
+	if err != nil {
+		t.Fatalf("read fresh_start_user_data.json: %v", err)
+	}
+	var seed map[string]any
+	if err := json.Unmarshal(b, &seed); err != nil {
+		t.Fatalf("unmarshal fresh_start_user_data.json: %v", err)
+	}
+	res := seed["result"].(map[string]any)
+	cl := res["CharacterList"].(map[string]any)
+	mains := cl["mainCharacterList"].([]any)
+	supps := cl["supportCharacterList"].([]any)
+	if len(mains) != 2 || len(supps) != 0 {
+		t.Fatalf("expected 2 main + 0 support starters, got %d main + %d support", len(mains), len(supps))
+	}
+	gotMains := []string{
+		mains[0].(map[string]any)["master_character_id"].(string),
+		mains[1].(map[string]any)["master_character_id"].(string),
+	}
+	if gotMains[0] != "Ch000100101" || gotMains[1] != "Ch000200102" {
+		t.Fatalf("expected starters [Ch000100101 Ch000200102], got %v", gotMains)
+	}
+	form := res["UserData"].(map[string]any)["last_battle_formation"].(map[string]any)
+	bf := strSliceFromAny(form["battle_formation"])
+	fid := strSliceFromAny(form["formation_id"])
+	prio := form["action_priority"].([]any)
+	if len(bf) != 2 || len(fid) != 2 || len(prio) != 2 || bf[0] != "Ch000100101" || bf[1] != "Ch000200102" {
+		t.Fatalf("unexpected fresh_formation: %#v", form)
+	}
+	bg := res["UserMyPageBackgroundList"].(map[string]any)
+	if got := strSliceFromAny(bg["bgm_id"]); len(got) != 0 {
+		t.Fatalf("expected fresh seed bgm_id=[], got %#v", got)
+	}
+}
+
+func TestTutorialAndMutationRTTNarrowing(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	excluded := []string{
+		"abyssal_maze/update",
+		"character/favorite",
+		"character/update_profile",
+		"baggage/lock",
+		"baggage/lock_item",
+		"baggage/set_auto_sell_item",
+		"training_board/get_info",
+		"memory_book/list",
+		"master_rank/info",
+		"legend_mastery/info",
+	}
+	for _, ep := range excluded {
+		if gs.isMinRTTMutationEndpoint(ep) {
+			t.Fatalf("non-mutation endpoint %q must be excluded from MinMutationRTT", ep)
+		}
+	}
+	included := []string{
+		"gacha/roll",
+		"gacha/select_character",
+		"gacha/select_character_update",
+		"battle/win",
+		"battle/fail",
+		"quest/end",
+		"quest/end_adv",
+		"quest/skip",
+		"tutorial/progress",
+		"tutorial/skip",
+		"board_game/roll",
+		"slot/play",
+		"shop/exchange",
+		"mission/receive_limited_reward",
+		"present/receive_all",
+		"select_ticket/use",
+		"abyssal_maze/reset",
+		"abyssal_maze/select_door",
+		"abyssal_maze/select_effect",
+		"abyssal_maze/select_preset",
+		"character/enhance",
+		"baggage/enhanceEquipmentByItem",
+		"training_board/upgrade_board",
+		"master_rank/release_jewel",
+		"memory_book/release_memory",
+		"legend_mastery/enhance_legend",
+		"user/change_mypage_background",
+	}
+	for _, ep := range included {
+		if !gs.isMinRTTMutationEndpoint(ep) {
+			t.Fatalf("mutation endpoint %q must remain in MinMutationRTT", ep)
+		}
 	}
 }

@@ -1536,6 +1536,93 @@ def parse_semver_tuple(v: str):
     return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
 
 
+def prune_master_reward_for_client(mr):
+    """Prune redundant client-side Reward_Drop/Reward_Dailydrop type=2 rows and orphan random_reward_table rows,
+    plus exact-duplicate rows across all 4 subtables.
+    Does NOT mutate `mr` or server-side JP CSV drop tables (`rew_rnd_map`).
+    Conservative: keeps Reward_Drop/Reward_Dailydrop reward_ids that only have reward_type == 2 (no type=3 display).
+    """
+    def is_drop_prefix(s):
+        return s.startswith("Reward_Drop") or s.startswith("Reward_Dailydrop")
+
+    def dedup_exact(rows):
+        seen = set()
+        out = []
+        for r in rows:
+            k = json.dumps(r, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if k not in seen:
+                seen.add(k)
+                out.append(r)
+        return out
+
+    rl_orig = mr.get("reward_list", [])
+    dec_orig = mr.get("decision_reward_table", [])
+    rnd_orig = mr.get("random_reward_table", [])
+    disp_orig = mr.get("display_reward_table", [])
+
+    types_by_rid = {}
+    for x in rl_orig:
+        rid = (x.get("reward_id") or "").strip()
+        types_by_rid.setdefault(rid, set()).add(safe_int(x.get("reward_type"), 0))
+
+    drop_with_3 = {rid for rid, ts in types_by_rid.items() if is_drop_prefix(rid) and 3 in ts}
+    rl_kept = [
+        x for x in rl_orig
+        if not (
+            (x.get("reward_id") or "").strip() in drop_with_3
+            and safe_int(x.get("reward_type"), 0) == 2
+        )
+    ]
+    kept_rtids_type2 = {
+        (x.get("reward_table_id") or "").strip()
+        for x in rl_kept
+        if safe_int(x.get("reward_type"), 0) == 2
+    }
+    rnd_kept = [
+        x for x in rnd_orig
+        if not (
+            is_drop_prefix((x.get("reward_id") or "").strip())
+            and (x.get("reward_id") or "").strip() not in kept_rtids_type2
+        )
+    ]
+
+    rl_out = dedup_exact(rl_kept)
+    dec_out = dedup_exact(dec_orig)
+    rnd_out = dedup_exact(rnd_kept)
+    disp_out = dedup_exact(disp_orig)
+
+    # Safety assertions: non-drop reward families must remain completely intact.
+    for prefix in ("Reward_Event_Story_115_", "Reward_BoardGame_027_Totalpoint_"):
+        b_cnt = sum(1 for x in rl_orig if (x.get("reward_id") or "").startswith(prefix))
+        a_cnt = sum(1 for x in rl_out if (x.get("reward_id") or "").startswith(prefix))
+        assert b_cnt > 0 and a_cnt == b_cnt, f"[Reward Prune] {prefix} count changed: {b_cnt} -> {a_cnt}"
+    ol_b = sum(1 for x in rnd_orig if "OracleLiberatorExplore" in (x.get("reward_id") or ""))
+    ol_a = sum(1 for x in rnd_out if "OracleLiberatorExplore" in (x.get("reward_id") or ""))
+    assert ol_a == ol_b, f"[Reward Prune] OracleLiberatorExplore random_reward_table count changed: {ol_b} -> {ol_a}"
+
+    pruned_mr = dict(mr)
+    pruned_mr["reward_list"] = rl_out
+    pruned_mr["decision_reward_table"] = dec_out
+    pruned_mr["random_reward_table"] = rnd_out
+    pruned_mr["display_reward_table"] = disp_out
+    stats = {
+        "before": {
+            "reward_list": len(rl_orig),
+            "decision_reward_table": len(dec_orig),
+            "random_reward_table": len(rnd_orig),
+            "display_reward_table": len(disp_orig),
+        },
+        "after": {
+            "reward_list": len(rl_out),
+            "decision_reward_table": len(dec_out),
+            "random_reward_table": len(rnd_out),
+            "display_reward_table": len(disp_out),
+        },
+        "drop_with_3_ids": len(drop_with_3),
+    }
+    return pruned_mr, stats
+
+
 def build_master_load_for_lang(
     src_path,
     lang,
@@ -2741,11 +2828,9 @@ def main():
     full_mains = [make_main_char(10000 + i, cid, status_tables, engaged_set, maxed=True, rarity=safe_int(char_by_id[cid].get("Rarity"), 4)) for i, cid in enumerate(all_main_ids)]
     full_supps = [make_support_char(20000 + i, cid, status_tables, maxed=True, rarity=safe_int(char_by_id[cid].get("Rarity"), 4)) for i, cid in enumerate(all_supp_ids)]
 
-    # Starter characters for Fresh Start mode (Allen, Jeanne, Arthur/first 4 mains + 2 supports)
-    starter_mains_ids = [cid for cid in ["Ch000100101", "Ch000200102", "Ch000300101", "Ch000400101"] if cid in main_init]
-    if len(starter_mains_ids) < 4:
-        starter_mains_ids = all_main_ids[:4]
-    starter_supps_ids = all_supp_ids[:2]
+    # Starter characters for Fresh Start mode: official tutorial pair (Allen + Jeanne; Michael is granted by SAVEPOINT_4 / tutorial/skip)
+    starter_mains_ids = [cid for cid in ["Ch000100101", "Ch000200102"] if cid in main_init]
+    starter_supps_ids = []
     fresh_mains = [make_main_char(10000 + i, cid, status_tables, engaged_set, maxed=False, rarity=safe_int(char_by_id[cid].get("Rarity"), 4)) for i, cid in enumerate(starter_mains_ids)]
     fresh_supps = [make_support_char(20000 + i, cid, status_tables, maxed=False, rarity=safe_int(char_by_id[cid].get("Rarity"), 4)) for i, cid in enumerate(starter_supps_ids)]
 
@@ -3376,9 +3461,9 @@ def main():
         "formation_id": ["A02", "A03", "A04", "A05"],
     }
     fresh_formation = {
-        "battle_formation": starter_mains_ids[:4],
-        "action_priority": [1, 2, 3, 4],
-        "formation_id": ["A02", "A03", "A04", "A05"],
+        "battle_formation": starter_mains_ids,
+        "action_priority": [1, 2][:len(starter_mains_ids)],
+        "formation_id": ["A02", "A03"][:len(starter_mains_ids)],
     }
 
     def make_user_payload(maxed=True):
@@ -3483,12 +3568,13 @@ def main():
                 "UserAssetBoxGachaGroupList": [],
                 "UserAssetSelectPickCharacterList": [],
                 "UserMyPageBackgroundList": {
-                    # Keep ONLY default BG & default MyPage BGM (bgm_page_0002) active in playlist;
-                    # UserProfileUseCase.GetMyPageBgmQueName plays bgm_id.Last(), while ownership lives in AllItemList.
+                    # Empty bgm_id is the official default: each tab plays its own BGM.
+                    # Setting ["Item_MyPageBGM_0000"] locks all 12 GetMyPageBgmQueName callers to bgm_page_0002.
+                    # Keep Item_MyPageBGM_0000 in AllItemList so players still own it and can select it manually.
                     "background_id": ["Item_MyPageBackground_0000"],
                     "still_id": [],
                     "story_id": [],
-                    "bgm_id": ["Item_MyPageBGM_0000"],
+                    "bgm_id": [],
                 },
                 "TodayReceivedFragmentList": [],
                 "xgHttpStatus": 200,
@@ -4360,7 +4446,18 @@ def main():
             first_table_to_group=first_table_to_group,
         )
         ml_by_lang[lang] = ml
-        dump_json(f"master_load_{lang.lower().replace('-', '_')}.json", ml)
+        ml_pruned = dict(ml)
+        ml_pruned["result"] = dict(ml["result"])
+        ml_pruned["result"]["master_reward"], pr_stats = prune_master_reward_for_client(ml["result"]["master_reward"])
+        print(
+            f"  [master_reward prune {lang}] "
+            f"rl {pr_stats['before']['reward_list']}->{pr_stats['after']['reward_list']}, "
+            f"dec {pr_stats['before']['decision_reward_table']}->{pr_stats['after']['decision_reward_table']}, "
+            f"rnd {pr_stats['before']['random_reward_table']}->{pr_stats['after']['random_reward_table']}, "
+            f"disp {pr_stats['before']['display_reward_table']}->{pr_stats['after']['display_reward_table']} "
+            f"(drop_with_3={pr_stats['drop_with_3_ids']})"
+        )
+        dump_json(f"master_load_{lang.lower().replace('-', '_')}.json", ml_pruned)
 
     # Build authoritative runtime catalogs for Go offline_core (rewards, gacha pricing/bonuses, fragments, curves, unlocks, shop, packs, missions)
     mg_built = ml_by_lang["zh-TW"]["result"]["master_gacha"]

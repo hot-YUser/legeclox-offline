@@ -1404,7 +1404,7 @@ func (gs *GameState) handleGachaRollV2(w http.ResponseWriter, r *http.Request) {
 		var cid string
 		var isPu bool
 		if isTutorialGacha && count >= 10 && i == count-1 {
-			// Official Other_Tutorial1 10th slot guarantees featured SSR Jeanne d'Arc (Ch002700103),
+			// Official Other_Tutorial1 10th slot guarantees featured SR Galahad (Ch002700103),
 			// which is also in JoinedReword.csv (Item_rune_master_01 x 5).
 			cid, isPu = "Ch002700103", true
 		} else {
@@ -3935,7 +3935,7 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 		"background_id": []any{"Item_MyPageBackground_0000"},
 		"still_id":      []any{},
 		"story_id":      []any{},
-		"bgm_id":        []any{"Item_MyPageBGM_0000"},
+		"bgm_id":        []any{},
 	})
 	setDef("daily_reward_received_list", []any{})
 	setDef("TrainingNode", []any{})
@@ -3999,13 +3999,29 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 		}
 	}
 
-	// Auto-repair legacy full_max saves that stuffed all 153 BGMs / 107 BGs into UserMyPageBackgroundList
-	// (which caused UserProfileUseCase.GetMyPageBgmQueName's .Last() to play a battle track instead of default MyPage BGM).
+	// Auto-repair legacy UserMyPageBackgroundList saves:
+	// - Empty bgm_id is the official default (per-tab BGM); ["Item_MyPageBGM_0000"] locks all tabs to bgm_page_0002.
+	// - Strip "none" sent by older clients / SaveMyPageBgmItemIdList.
+	// - Run one-time migration for legacy hardcoded ["Item_MyPageBGM_0000"] unless the user explicitly chose a BGM.
+	// - Backfill default background if background_id/still_id/story_id are all empty (e.g. wiped by older change_mypage_background).
 	if bgMap, ok := res["UserMyPageBackgroundList"].(map[string]any); ok {
-		if bgms, ok := bgMap["bgm_id"].([]any); ok && len(bgms) > 10 {
-			bgMap["bgm_id"] = []any{"Item_MyPageBGM_0000"}
+		if bgms, ok := bgMap["bgm_id"].([]any); ok {
+			if len(bgms) > 10 {
+				bgMap["bgm_id"] = []any{}
+			} else if cleaned, provided := sanitizeMyPageIDList(bgms); provided {
+				bgMap["bgm_id"] = cleaned
+			}
+		}
+		if res["offline_bgm_default_migrated"] != true && res["offline_user_chose_bgm"] != true {
+			if bgms, ok := bgMap["bgm_id"].([]any); ok && len(bgms) == 1 && bgms[0] == "Item_MyPageBGM_0000" {
+				bgMap["bgm_id"] = []any{}
+			}
+			res["offline_bgm_default_migrated"] = true
 		}
 		if bgs, ok := bgMap["background_id"].([]any); ok && len(bgs) > 10 {
+			bgMap["background_id"] = []any{"Item_MyPageBackground_0000"}
+		}
+		if !hasNonEmptyMyPageID(bgMap["background_id"]) && !hasNonEmptyMyPageID(bgMap["still_id"]) && !hasNonEmptyMyPageID(bgMap["story_id"]) {
 			bgMap["background_id"] = []any{"Item_MyPageBackground_0000"}
 		}
 	}

@@ -134,39 +134,71 @@ func waitMinRTT(r *http.Request, start time.Time, target time.Duration) bool {
 }
 
 func (gs *GameState) isMinRTTMutationEndpoint(p string) bool {
-	switch {
-	case p == "gacha/roll",
-		strings.HasPrefix(p, "gacha/select_character"),
-		p == "battle/win",
-		p == "battle/fail",
-		p == "quest/end",
-		p == "quest/end_adv",
-		strings.HasPrefix(p, "quest/skip"),
-		strings.HasPrefix(p, "character/"),
-		strings.HasPrefix(p, "class_up/"),
-		strings.HasPrefix(p, "baggage/"),
-		strings.HasPrefix(p, "shop/exchange"),
-		strings.HasPrefix(p, "mission/receive"),
-		strings.HasPrefix(p, "present/receive"),
-		p == "select_ticket/use",
-		strings.HasPrefix(p, "training_board/"),
-		strings.HasPrefix(p, "master_rank/"),
-		strings.HasPrefix(p, "memory_book/"),
-		strings.HasPrefix(p, "legend_mastery/"),
-		strings.HasPrefix(p, "tutorial/"),
-		p == "board_game/roll",
-		p == "slot/play",
-		strings.HasPrefix(p, "abyssal_maze/"),
-		p == "story/read",
-		p == "contents_release/read",
-		p == "contents_release_tutorial/read",
-		strings.HasPrefix(p, "user/change_"),
-		p == "user/recover_stamina",
-		p == "user/update_user_data":
+	switch p {
+	case "gacha/roll",
+		"battle/win",
+		"battle/fail",
+		"quest/end",
+		"quest/end_adv",
+		"character/link",
+		"character/link_support",
+		"character/equip",
+		"character/equip_equipment",
+		"character/equip_amulet",
+		"character/class_up",
+		"class_up/level_up",
+		"class_up/level_down",
+		"character/engage",
+		"character/enhance",
+		"character/favorability",
+		"character/enhance_bulk",
+		"character/break_limit",
+		"character/break_limit_bulk",
+		"character/change_skill",
+		"character/exchange_class_fragment",
+		"character/receive_fragment",
+		"baggage/enhanceEquipmentByItem",
+		"baggage/enhance_equipment_bulk",
+		"baggage/breakLimitEquipment",
+		"baggage/enchantEquipmentStart",
+		"baggage/enchantEquipmentFix",
+		"baggage/enchant_equipment_start_bulk",
+		"baggage/enhance_amulet_by_item",
+		"baggage/enhance_amulet_bulk",
+		"baggage/break_limit_amulet",
+		"baggage/synthesis_amulet",
+		"baggage/sell_equipment",
+		"baggage/sell_amulet",
+		"baggage/sell_item",
+		"select_ticket/use",
+		"training_board/upgrade_board",
+		"master_rank/release_jewel",
+		"memory_book/release_memory",
+		"memory_book/release_memories",
+		"legend_mastery/enhance_master",
+		"legend_mastery/enhance_tenmei",
+		"legend_mastery/enhance_legend",
+		"tutorial/progress",
+		"tutorial/skip",
+		"board_game/roll",
+		"slot/play",
+		"abyssal_maze/reset",
+		"abyssal_maze/select_door",
+		"abyssal_maze/select_effect",
+		"abyssal_maze/select_preset",
+		"story/read",
+		"contents_release/read",
+		"contents_release_tutorial/read",
+		"user/recover_stamina",
+		"user/update_user_data":
 		return true
-	default:
-		return false
 	}
+	return strings.HasPrefix(p, "gacha/select_character") ||
+		strings.HasPrefix(p, "quest/skip") ||
+		strings.HasPrefix(p, "shop/exchange") ||
+		strings.HasPrefix(p, "mission/receive") ||
+		strings.HasPrefix(p, "present/receive") ||
+		strings.HasPrefix(p, "user/change_")
 }
 
 func readJSONBody(r *http.Request) map[string]any {
@@ -1658,6 +1690,60 @@ func (gs *GameState) handleStoryRead(w http.ResponseWriter, r *http.Request) {
 	gs.addLog(r.Method, "/v1/story/read", 200)
 }
 
+// sanitizeMyPageIDList normalizes a UserMyPageBackgroundList field update.
+// Returns (cleaned, provided): provided is false when input is missing, empty string, or empty array
+// (Unity sends [] for fields that were not changed). Entries equal to "none" or "" are filtered out.
+func sanitizeMyPageIDList(v any) ([]any, bool) {
+	switch tv := v.(type) {
+	case []any:
+		if len(tv) == 0 {
+			return nil, false
+		}
+		out := make([]any, 0, len(tv))
+		for _, it := range tv {
+			s, ok := it.(string)
+			if !ok {
+				continue
+			}
+			s = strings.TrimSpace(s)
+			if s == "" || s == "none" {
+				continue
+			}
+			out = append(out, s)
+		}
+		return out, true
+	case []string:
+		if len(tv) == 0 {
+			return nil, false
+		}
+		out := make([]any, 0, len(tv))
+		for _, s := range tv {
+			s = strings.TrimSpace(s)
+			if s == "" || s == "none" {
+				continue
+			}
+			out = append(out, s)
+		}
+		return out, true
+	case string:
+		s := strings.TrimSpace(tv)
+		if s == "" {
+			return nil, false
+		}
+		if s == "none" {
+			return []any{}, true
+		}
+		return []any{s}, true
+	default:
+		return nil, false
+	}
+}
+
+func hasNonEmptyMyPageID(v any) bool {
+	cleaned, provided := sanitizeMyPageIDList(v)
+	return provided && len(cleaned) > 0
+}
+
 func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Request, p string) {
 	body := readJSONBody(r)
 	gs.mu.Lock()
@@ -1690,18 +1776,45 @@ func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Requ
 				ud["profileFrameMasterId"] = f
 			}
 		case "user/change_mypage_background":
-			// Exact ChangeMyPageBackgroundApi+TemporaryParameter contract: {background_id, still_id, story_id, bgm_id} arrays
+			// Exact ChangeMyPageBackgroundApi+TemporaryParameter contract: {background_id, still_id, story_id, bgm_id} arrays.
+			// Unity sends [] for unchanged fields and ["none"] to clear a field, so empty inputs must preserve existing values.
 			bgMap, _ := res["UserMyPageBackgroundList"].(map[string]any)
 			if bgMap == nil {
-				bgMap = map[string]any{"background_id": []any{}, "still_id": []any{}, "story_id": []any{}, "bgm_id": []any{}}
+				bgMap = map[string]any{
+					"background_id": []any{"Item_MyPageBackground_0000"},
+					"still_id":      []any{},
+					"story_id":      []any{},
+					"bgm_id":        []any{},
+				}
 				res["UserMyPageBackgroundList"] = bgMap
 			}
+			setStill := false
+			setStory := false
 			for _, k := range []string{"background_id", "still_id", "story_id", "bgm_id"} {
-				if arr, ok := body[k].([]any); ok {
-					bgMap[k] = arr
-				} else if s, ok := body[k].(string); ok && s != "" {
-					bgMap[k] = []any{s}
+				cleaned, provided := sanitizeMyPageIDList(body[k])
+				if !provided {
+					continue
 				}
+				bgMap[k] = cleaned
+				if k == "still_id" && len(cleaned) > 0 {
+					setStill = true
+				} else if k == "story_id" && len(cleaned) > 0 {
+					setStory = true
+				} else if k == "bgm_id" {
+					res["offline_user_chose_bgm"] = true
+					res["offline_bgm_default_migrated"] = true
+				}
+			}
+			// SaveMyPageMemoryItemId and SaveMyPageClimaxStoryIdList clear the opposite list locally
+			// and send [] (not ["none"]) on the wire; enforce mutual exclusion so stale Story never
+			// shadows a newly selected Still on reload (MissionBehaviour checks climaxList first).
+			if setStill && !setStory {
+				bgMap["story_id"] = []any{}
+			} else if setStory && !setStill {
+				bgMap["still_id"] = []any{}
+			}
+			if !hasNonEmptyMyPageID(bgMap["background_id"]) && !hasNonEmptyMyPageID(bgMap["still_id"]) && !hasNonEmptyMyPageID(bgMap["story_id"]) {
+				bgMap["background_id"] = []any{"Item_MyPageBackground_0000"}
 			}
 		case "user/recover_stamina":
 			ud["stamina"] = 9999
