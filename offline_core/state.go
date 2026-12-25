@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -209,9 +210,11 @@ type GameState struct {
 	PendingTrials       []any
 	PendingUnlocks      []int
 	LogBuf              []RequestLogEntry
-	MasterCache map[string][]byte // cacheKey -> raw master_load_{lang}.json bytes
-	Packs       *PackManager
-	I18n        *TranslationOverlayManager
+	MasterCache         map[string][]byte // cacheKey -> raw master_load_{lang}.json bytes
+	Packs               *PackManager
+	I18n                *TranslationOverlayManager
+	MinMutationRTT      time.Duration // selective minimum RTT for client state-transition mutations (0 during go test)
+	TutorialGachaRTT    time.Duration // minimum RTT for Other_Tutorial1 gacha roll (0 during go test)
 }
 
 func NewGameState(opts Options) (*GameState, error) {
@@ -257,6 +260,12 @@ func NewGameState(opts Options) (*GameState, error) {
 	if sysCL == "" {
 		sysCL = "zh-TW"
 	}
+	minMutRTT := 240 * time.Millisecond
+	tutGachaRTT := 400 * time.Millisecond
+	if testing.Testing() {
+		minMutRTT = 0
+		tutGachaRTT = 0
+	}
 	gs := &GameState{
 		Platform:          plat,
 		CoreFS:            coreFS,
@@ -280,6 +289,8 @@ func NewGameState(opts Options) (*GameState, error) {
 		ActiveBtl:         map[string]string{},
 		LogBuf:            make([]RequestLogEntry, 0, 200),
 		MasterCache:       map[string][]byte{},
+		MinMutationRTT:    minMutRTT,
+		TutorialGachaRTT:  tutGachaRTT,
 	}
 
 	// Load master_meta.json
@@ -1216,6 +1227,27 @@ func (gs *GameState) resultMapLocked() map[string]any {
 	return res
 }
 
+// resultMapReadLocked returns the save "result" map without mutating gs.UserData.
+// Safe to call while holding gs.mu.RLock().
+func (gs *GameState) resultMapReadLocked() map[string]any {
+	if gs.UserData == nil {
+		return nil
+	}
+	res, _ := gs.UserData["result"].(map[string]any)
+	return res
+}
+
+// resetTransientBattleStateLocked clears in-memory battle/quest transient fields
+// whenever the active save slot is switched, created, reset, imported, or reloaded.
+func (gs *GameState) resetTransientBattleStateLocked() {
+	gs.ActiveBtl = map[string]string{}
+	gs.LastBattleWinQID = ""
+	gs.LastClearedQuest = nil
+	gs.PendingAchievements = nil
+	gs.PendingTrials = nil
+	gs.PendingUnlocks = nil
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1
@@ -1286,12 +1318,32 @@ func (gs *GameState) getMasterLoadBytes(lang string) ([]byte, error) {
 }
 
 func writeAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := func() { _ = os.Remove(tmp) }
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }

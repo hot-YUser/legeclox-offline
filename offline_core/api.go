@@ -22,25 +22,151 @@ func writeCommonHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 }
 
-func writeJSON(w http.ResponseWriter, status int, payload any) {
+func marshalJSONLocked(payload any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(payload)
-	b := buf.Bytes()
-	writeCommonHeaders(w)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
-	w.WriteHeader(status)
-	_, _ = w.Write(b)
+	if err := enc.Encode(payload); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	b, _ := marshalJSONLocked(payload)
+	writeRawJSON(w, status, b)
 }
 
 func writeRawJSON(w http.ResponseWriter, status int, raw []byte) {
+	if dw, ok := w.(*delayedResponseWriter); ok {
+		writeCommonHeaders(dw)
+		dw.header.Set("Content-Type", "application/json; charset=utf-8")
+		dw.header.Set("Content-Length", strconv.Itoa(len(raw)))
+		dw.status = status
+		dw.raw = raw
+		dw.wroteHeader = true
+		return
+	}
 	writeCommonHeaders(w)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.WriteHeader(status)
 	_, _ = w.Write(raw)
+}
+
+// delayedResponseWriter buffers a single HTTP response so selective minimum RTT
+// waiting executes strictly AFTER gs.mu is unlocked and BEFORE any header/body bytes
+// hit the wire.
+type delayedResponseWriter struct {
+	w           http.ResponseWriter
+	header      http.Header
+	status      int
+	raw         []byte
+	buf         bytes.Buffer
+	wroteHeader bool
+	minRTT      time.Duration
+}
+
+func newDelayedResponseWriter(w http.ResponseWriter, minRTT time.Duration) *delayedResponseWriter {
+	return &delayedResponseWriter{
+		w:      w,
+		header: make(http.Header),
+		status: http.StatusOK,
+		minRTT: minRTT,
+	}
+}
+
+func (dw *delayedResponseWriter) Header() http.Header { return dw.header }
+
+func (dw *delayedResponseWriter) WriteHeader(code int) {
+	if dw.wroteHeader {
+		return
+	}
+	dw.status = code
+	dw.wroteHeader = true
+}
+
+func (dw *delayedResponseWriter) Write(p []byte) (int, error) {
+	if !dw.wroteHeader {
+		dw.wroteHeader = true
+	}
+	return dw.buf.Write(p)
+}
+
+func (dw *delayedResponseWriter) flush(r *http.Request, start time.Time) {
+	if !waitMinRTT(r, start, dw.minRTT) {
+		return
+	}
+	dst := dw.w.Header()
+	for k, vals := range dw.header {
+		dst[k] = vals
+	}
+	dw.w.WriteHeader(dw.status)
+	if len(dw.raw) > 0 {
+		_, _ = dw.w.Write(dw.raw)
+	} else if dw.buf.Len() > 0 {
+		_, _ = dw.w.Write(dw.buf.Bytes())
+	}
+}
+
+func setResponseMinRTT(w http.ResponseWriter, d time.Duration) {
+	if dw, ok := w.(*delayedResponseWriter); ok && d > dw.minRTT {
+		dw.minRTT = d
+	}
+}
+
+func waitMinRTT(r *http.Request, start time.Time, target time.Duration) bool {
+	if target <= 0 {
+		return true
+	}
+	rem := target - time.Since(start)
+	if rem <= 0 {
+		return true
+	}
+	t := time.NewTimer(rem)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-r.Context().Done():
+		return false
+	}
+}
+
+func (gs *GameState) isMinRTTMutationEndpoint(p string) bool {
+	switch {
+	case p == "gacha/roll",
+		strings.HasPrefix(p, "gacha/select_character"),
+		p == "battle/win",
+		p == "battle/fail",
+		p == "quest/end",
+		p == "quest/end_adv",
+		strings.HasPrefix(p, "quest/skip"),
+		strings.HasPrefix(p, "character/"),
+		strings.HasPrefix(p, "class_up/"),
+		strings.HasPrefix(p, "baggage/"),
+		strings.HasPrefix(p, "shop/exchange"),
+		strings.HasPrefix(p, "mission/receive"),
+		strings.HasPrefix(p, "present/receive"),
+		p == "select_ticket/use",
+		strings.HasPrefix(p, "training_board/"),
+		strings.HasPrefix(p, "master_rank/"),
+		strings.HasPrefix(p, "memory_book/"),
+		strings.HasPrefix(p, "legend_mastery/"),
+		strings.HasPrefix(p, "tutorial/"),
+		p == "board_game/roll",
+		p == "slot/play",
+		strings.HasPrefix(p, "abyssal_maze/"),
+		p == "story/read",
+		p == "contents_release/read",
+		p == "contents_release_tutorial/read",
+		strings.HasPrefix(p, "user/change_"),
+		p == "user/recover_stamina",
+		p == "user/update_user_data":
+		return true
+	default:
+		return false
+	}
 }
 
 func readJSONBody(r *http.Request) map[string]any {
@@ -109,6 +235,19 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 	if remoteURL := gs.remoteServerURL(); remoteURL != "" && p != "tell-me-domain" {
 		if gs.tryForwardRemote(w, r, remoteURL, p) {
 			return
+		}
+	}
+
+	// Selective minimum RTT protection for client state-transition mutation POST endpoints.
+	// Buffers serialized bytes and sleeps strictly AFTER gs.mu is unlocked and BEFORE headers/body are sent.
+	if r.Method == http.MethodPost && gs.isMinRTTMutationEndpoint(p) {
+		minMut := gs.MinMutationRTT
+		tutRTT := gs.TutorialGachaRTT
+		if minMut > 0 || (p == "gacha/roll" && tutRTT > 0) {
+			start := time.Now()
+			dw := newDelayedResponseWriter(w, minMut)
+			w = dw
+			defer dw.flush(r, start)
 		}
 	}
 
@@ -207,9 +346,9 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 
 	case p == "gacha/emission_history":
 		gs.mu.RLock()
-		hist := gs.GachaHist
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{"gacha_emission_history": gs.GachaHist}})
 		gs.mu.RUnlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{"gacha_emission_history": hist}})
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -249,13 +388,22 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case p == "battle/fail":
-		gs.mu.RLock()
-		ud := gs.resultMapLocked()["UserData"]
-		gs.mu.RUnlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		body := readJSONBody(r)
+		bid := strField(body, "battleId", "battle_id")
+		gs.mu.Lock()
+		if bid != "" {
+			delete(gs.ActiveBtl, bid)
+		}
+		var ud any
+		if res := gs.resultMapReadLocked(); res != nil {
+			ud = res["UserData"]
+		}
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"userData":          ud,
 			"InvasionQuestSlot": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -323,10 +471,11 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = gs.saveUserDataLocked()
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"contents_release_tutorial": arr,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -431,8 +580,7 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(p, "oracle_liberator/"):
 		gs.mu.RLock()
 		pa := gs.buildPlayerAllAssetLocked()
-		gs.mu.RUnlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"oracle_liberator_into_list":             []any{},
 			"oracle_liberator_stage_expedition_list": []any{},
 			"oracle_liberator_stamina_expedition": map[string]any{
@@ -457,6 +605,8 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 			"item_format_list":             []any{},
 			"present_item_format_list":     []any{},
 		}})
+		gs.mu.RUnlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -528,16 +678,14 @@ func (gs *GameState) handleLoadUserData(w http.ResponseWriter, r *http.Request) 
 }
 
 func (gs *GameState) handleLoadMypageData(w http.ResponseWriter, r *http.Request) {
-	gs.mu.Lock()
+	gs.mu.RLock()
 	hideDots := gs.Cfg.HideRedDots
 	guildInternal := gs.buildGuildInternalDataLocked()
-	gs.mu.Unlock()
-
 	presentCount := 0
 	if !hideDots {
 		presentCount = 0
 	}
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"friend_notify_status": map[string]any{
 			"has_friend_request":         false,
 			"has_receivable_friend_coin": false,
@@ -557,6 +705,8 @@ func (gs *GameState) handleLoadMypageData(w http.ResponseWriter, r *http.Request
 		"WeeklySkipQuestList":           []any{},
 		"having_service_expire_list":    []any{},
 	}})
+	gs.mu.RUnlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/user/load_mypage_data", 200)
 }
 
@@ -580,22 +730,26 @@ func (gs *GameState) handleAnnouncements(w http.ResponseWriter, r *http.Request)
 
 func (gs *GameState) handleGachaList(w http.ResponseWriter, r *http.Request) {
 	gs.mu.RLock()
-	res := gs.resultMapLocked()
-	selList, _ := res["UserAssetSelectPickCharacterList"].([]any)
+	res := gs.resultMapReadLocked()
+	var selList, uaGacha []any
+	if res != nil {
+		selList, _ = res["UserAssetSelectPickCharacterList"].([]any)
+		uaGacha, _ = res["UserAssetGachaGroupList"].([]any)
+	}
 	if selList == nil {
 		selList = []any{}
 	}
-	uaGacha, _ := res["UserAssetGachaGroupList"].([]any)
 	if uaGacha == nil {
 		uaGacha = []any{}
 	}
-	gs.mu.RUnlock()
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"UserAssetGachaGroupList":          uaGacha,
 		"UserAssetBoxGachaGroupList":       []any{},
 		"UserAssetSelectPickCharacterList": selList,
 		"isGachaPeriod":                    true,
 	}})
+	gs.mu.RUnlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/gacha/list", 200)
 }
 
@@ -652,6 +806,9 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 	gs.mu.Lock()
 	if qid == "" && bid != "" {
 		qid = gs.ActiveBtl[bid]
+	}
+	if bid != "" {
+		delete(gs.ActiveBtl, bid)
 	}
 	qtype := gs.resolveQuestTypeLocked(qid, body)
 	res := gs.resultMapLocked()
@@ -1006,7 +1163,6 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 	if towerRec == nil {
 		towerRec = map[string]any{"HighestFloor": 0, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0}
 	}
-	gs.mu.Unlock()
 
 	qResTemp := map[string]any{
 		"before_user_rank":                      beforeLv,
@@ -1069,7 +1225,9 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 	if abyssObjOut != nil {
 		outRes["abyssal_maze"] = abyssObjOut
 	}
-	writeJSON(w, 200, map[string]any{"result": outRes})
+	raw, _ := marshalJSONLocked(map[string]any{"result": outRes})
+	gs.mu.Unlock()
+	writeRawJSON(w, 200, raw)
 	if eraWarn != "" {
 		gs.addLog(r.Method, "/v1/battle/win [era-guard: "+eraWarn+"]", 200)
 	}
@@ -1140,15 +1298,16 @@ func (gs *GameState) handleQuestEnd(w http.ResponseWriter, r *http.Request) {
 	newUnlocks := gs.evaluateUnlockContentsLocked()
 	if len(newUnlocks) == 0 && wasBattleWin && len(gs.PendingUnlocks) > 0 {
 		newUnlocks = append([]int(nil), gs.PendingUnlocks...)
+		gs.PendingUnlocks = nil
+	} else if len(newUnlocks) > 0 {
+		gs.PendingUnlocks = nil
 	}
 	gs.enforceInfiniteCapsLocked()
 	if (qid != "" && isClear) || tutStage > 0 {
 		_ = gs.saveUserDataLocked()
 	}
 	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.Unlock()
-
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"quests":                        quests,
 		"unlock_content_list":           newUnlocks,
 		"MissionProgressList":           missionProg,
@@ -1159,6 +1318,9 @@ func (gs *GameState) handleQuestEnd(w http.ResponseWriter, r *http.Request) {
 		"first_drop_list":               firstDropList,
 		"event_reward_info":             eventRewardInfo,
 	}})
+	gs.mu.Unlock()
+
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/quest/end", 200)
 }
 
@@ -1302,7 +1464,6 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 	if towerRec == nil {
 		towerRec = map[string]any{"HighestFloor": 0, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0}
 	}
-	gs.mu.Unlock()
 
 	qResTemp := map[string]any{
 		"before_user_rank":                      beforeLv,
@@ -1357,9 +1518,10 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 		"WeeklySkipCount":       0,
 	}
 
+	var payload map[string]any
 	switch p {
 	case "quest/skip_daily":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"quest_result_temp":             qResTemp,
 			"daily_reward_received_list":    []any{},
 			"user_quest_list":               userQuestList,
@@ -1372,9 +1534,9 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 			"limited_mission_progress_list": []any{},
 			"WeeklySkipQuestList":           []any{},
 			"auto_sell_item_list":           []any{},
-		}})
+		}}
 	case "quest/skip_tower_quest":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"quest_result_temp":             qResTemp,
 			"items":                         itemsObj,
 			"userData":                      ud,
@@ -1382,10 +1544,10 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 			"TowerQuestRecord":              towerRec,
 			"MissionProgressList":           missionProg,
 			"limited_mission_progress_list": []any{},
-		}})
+		}}
 	default:
 		// quest/skip and quest/skip_sub_quest_bulk
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"quest_result_temp":             qResTemp,
 			"daily_reward_received":         dailyRecObj,
 			"player_all_asset":              pa,
@@ -1404,21 +1566,28 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 			"WeeklySkipQuest":               weeklyObj,
 			"WeeklySkipQuestList":           []any{},
 			"auto_sell_item_list":           []any{},
-		}})
+		}}
 	}
+	raw, _ := marshalJSONLocked(payload)
+	gs.mu.Unlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, r.URL.Path, 200)
 }
 
 func (gs *GameState) handleStoryConfirm(w http.ResponseWriter, r *http.Request) {
 	gs.mu.RLock()
-	stories := gs.resultMapLocked()["UserCharacterStoryList"]
-	gs.mu.RUnlock()
+	var stories any
+	if res := gs.resultMapReadLocked(); res != nil {
+		stories = res["UserCharacterStoryList"]
+	}
 	if stories == nil {
 		stories = []any{}
 	}
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"UserCharacterStoryList": stories,
 	}})
+	gs.mu.RUnlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/story/confirm", 200)
 }
 
@@ -1427,16 +1596,28 @@ func (gs *GameState) handleStoryRead(w http.ResponseWriter, r *http.Request) {
 	storyID := strField(body, "story_id", "storyId", "StoryId")
 	cid := strField(body, "master_character_id", "characterId", "MasterCharacterId")
 	gs.mu.Lock()
+	res := gs.resultMapLocked()
+	arr, _ := res["UserCharacterStoryList"].([]any)
+	nextID := 850001
+	if cand := 850000 + len(arr) + 1; cand > nextID {
+		nextID = cand
+	}
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok {
+			if id := toInt(m["Id"], 0); id >= nextID {
+				nextID = id + 1
+			}
+		}
+	}
 	entry := map[string]any{
-		"Id":                800001,
+		"Id":                nextID,
 		"PlayerAccountId":   100001,
 		"MasterCharacterId": cid,
 		"StoryId":           storyID,
 		"IsRead":            true,
 		"IsConfirmed":       true,
 	}
-	res := gs.resultMapLocked()
-	if arr, ok := res["UserCharacterStoryList"].([]any); ok {
+	if arr != nil {
 		found := false
 		for _, it := range arr {
 			if m, ok := it.(map[string]any); ok && m["StoryId"] == storyID {
@@ -1450,16 +1631,19 @@ func (gs *GameState) handleStoryRead(w http.ResponseWriter, r *http.Request) {
 		if !found && storyID != "" {
 			res["UserCharacterStoryList"] = append(arr, entry)
 		}
+	} else if storyID != "" {
+		res["UserCharacterStoryList"] = []any{entry}
 	}
 	_ = gs.saveUserDataLocked()
 	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.Unlock()
-
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"CharacterStory":                entry,
 		"player_all_asset":              pa,
 		"limited_mission_progress_list": []any{},
 	}})
+	gs.mu.Unlock()
+
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/story/read", 200)
 }
 
@@ -1534,33 +1718,33 @@ func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Requ
 		gs.PendingUnlocks = nil
 	}
 	_ = gs.saveUserDataLocked()
-	gs.mu.Unlock()
 
+	var payload map[string]any
 	switch p {
 	case "user/change_player_name", "user/change_name":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"alterName": newName,
 			"userData":  ud,
-		}})
+		}}
 	case "user/change_player_message":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"player_message": newMsg,
 			"userData":       ud,
-		}})
+		}}
 	case "user/change_profile_character_frame":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"userData":                      ud,
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
-		}})
+		}}
 	case "user/recover_stamina":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"userData":       ud,
 			"PayGemAmount":   0,
 			"NoPayGemAmount": 0,
 			"ItemMasterId":   strField(body, "RecoveryItemType"),
 			"ItemAmount":     0,
-		}})
+		}}
 	default:
 		// user/update_user_data & user/change_mypage_background
 		if lastQ == nil {
@@ -1573,7 +1757,7 @@ func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Requ
 				"DailyItemUseCount": 0,
 			}
 		}
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"quest":                         lastQ,
 			"UserData":                      ud,
 			"userData":                      ud,
@@ -1584,8 +1768,11 @@ func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Requ
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 			"fragmentReceiveCountIncrease":  map[string]any{"increased_count": 0},
-		}})
+		}}
 	}
+	raw, _ := marshalJSONLocked(payload)
+	gs.mu.Unlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
@@ -1683,8 +1870,11 @@ func emptyPlayerAllAsset() map[string]any {
 }
 
 func (gs *GameState) buildPlayerAllAssetLocked() map[string]any {
-	res := gs.resultMapLocked()
+	res := gs.resultMapReadLocked()
 	out := emptyPlayerAllAsset()
+	if res == nil {
+		return out
+	}
 	if cl, ok := res["CharacterList"].(map[string]any); ok {
 		if v, ok := cl["mainCharacterList"]; ok {
 			out["MainCharacter"] = v

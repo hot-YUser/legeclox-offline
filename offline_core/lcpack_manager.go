@@ -22,6 +22,8 @@ const (
 	minRangeSize            = 4 << 20 // 4 MiB
 )
 
+var errRangeNotSupported = errors.New("server ignored Range header and returned 200 OK")
+
 // LcpackMeta describes one .lcpack artifact in lcpack_manifest.json.
 type LcpackMeta struct {
 	ID        string   `json:"id"`
@@ -188,20 +190,25 @@ func (pm *PackManager) saveInstalledStateLocked() {
 	_ = writeAtomic(pm.stateFilePath(), b)
 }
 
-func (pm *PackManager) effectiveReleaseBaseURL() string {
-	pm.gs.mu.RLock()
-	cfgURL := strings.TrimRight(strings.TrimSpace(pm.gs.Cfg.AssetsBaseURL), "/")
-	pm.gs.mu.RUnlock()
-	if cfgURL != "" {
-		return cfgURL
+func (pm *PackManager) effectiveReleaseBaseURLLocked(cfgURL string) string {
+	if u := strings.TrimRight(strings.TrimSpace(cfgURL), "/"); u != "" {
+		return u
 	}
-	pm.mu.RLock()
-	manURL := strings.TrimRight(strings.TrimSpace(pm.manifest.ReleaseURL), "/")
-	pm.mu.RUnlock()
-	if manURL != "" {
-		return manURL
+	if u := strings.TrimRight(strings.TrimSpace(pm.manifest.ReleaseURL), "/"); u != "" {
+		return u
 	}
 	return defaultAssetsReleaseURL
+}
+
+func (pm *PackManager) effectiveReleaseBaseURL() string {
+	pm.gs.mu.RLock()
+	cfgURL := pm.gs.Cfg.AssetsBaseURL
+	pm.gs.mu.RUnlock()
+
+	pm.mu.RLock()
+	res := pm.effectiveReleaseBaseURLLocked(cfgURL)
+	pm.mu.RUnlock()
+	return res
 }
 
 func (pm *PackManager) isPackInstalledLocked(p LcpackMeta, legacyReady bool) bool {
@@ -230,6 +237,9 @@ func (pm *PackManager) isPackInstalledLocked(p LcpackMeta, legacyReady bool) boo
 func (pm *PackManager) Status() PackDownloadSnapshot {
 	legacy := pm.gs.hasLegacyBaseAssets()
 	baseReady := pm.gs.IsBaseAssetsReady()
+	pm.gs.mu.RLock()
+	cfgURL := pm.gs.Cfg.AssetsBaseURL
+	pm.gs.mu.RUnlock()
 
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
@@ -259,7 +269,7 @@ func (pm *PackManager) Status() PackDownloadSnapshot {
 		BaseReady:       baseReady,
 		LegacyAssets:    legacy,
 		NeedsPrompt:     needsPrompt,
-		ReleaseBaseURL:  pm.effectiveReleaseBaseURL(),
+		ReleaseBaseURL:  pm.effectiveReleaseBaseURLLocked(cfgURL),
 		ActivePack:      pm.activePack,
 		CompletedPacks:  pm.donePacks,
 		QueuedPacks:     pm.queuedPacks,
@@ -375,6 +385,17 @@ func (pm *PackManager) CancelDownload() {
 	}
 }
 
+func (pm *PackManager) acquirePackLock(packID string) *sync.Mutex {
+	pm.ondemandMu.Lock()
+	lk := pm.inFlight[packID]
+	if lk == nil {
+		lk = &sync.Mutex{}
+		pm.inFlight[packID] = lk
+	}
+	pm.ondemandMu.Unlock()
+	return lk
+}
+
 func (pm *PackManager) runDownloadQueue(ctx context.Context, queue []LcpackMeta) {
 	baseURL := pm.effectiveReleaseBaseURL()
 	tmpDir := filepath.Join(pm.gs.AssetsRoot, ".lcpack_tmp")
@@ -415,7 +436,24 @@ func (pm *PackManager) runDownloadQueue(ctx context.Context, queue []LcpackMeta)
 		pm.activePack = p.ID
 		pm.mu.Unlock()
 
-		if err := pm.fetchAndInstallPack(ctx, baseURL, tmpDir, p, true); err != nil {
+		// Share per-pack singleflight lock with EnsurePackForAsset to avoid racing on .part files.
+		lk := pm.acquirePackLock(p.ID)
+		lk.Lock()
+		if ctx.Err() != nil {
+			lk.Unlock()
+			pm.finishWith("cancelled", "")
+			return
+		}
+		pm.mu.RLock()
+		already := pm.isPackInstalledLocked(p, false)
+		pm.mu.RUnlock()
+		var err error
+		if !already {
+			err = pm.fetchAndInstallPack(ctx, baseURL, tmpDir, p, true)
+		}
+		lk.Unlock()
+
+		if err != nil {
 			if ctx.Err() != nil {
 				pm.finishWith("cancelled", "")
 				return
@@ -466,15 +504,8 @@ func (pm *PackManager) EnsurePackForAsset(relSlash string) bool {
 		return false
 	}
 
-	// Singleflight per packID so concurrent asset requests wait on one download
-	pm.ondemandMu.Lock()
-	lk := pm.inFlight[packID]
-	if lk == nil {
-		lk = &sync.Mutex{}
-		pm.inFlight[packID] = lk
-	}
-	pm.ondemandMu.Unlock()
-
+	// Singleflight per packID so concurrent asset requests and queue downloads serialize cleanly.
+	lk := pm.acquirePackLock(packID)
 	lk.Lock()
 	defer lk.Unlock()
 
@@ -553,7 +584,12 @@ func (pm *PackManager) downloadFileHighSpeed(ctx context.Context, url, dstPath s
 	}
 
 	if supportsRange && contentLen >= minRangeSize {
-		return pm.downloadParallelRange(ctx, client, url, dstPath, contentLen, trackGlobal)
+		err := pm.downloadParallelRange(ctx, client, url, dstPath, contentLen, trackGlobal)
+		if errors.Is(err, errRangeNotSupported) {
+			_ = os.Remove(dstPath)
+			return pm.downloadSingleStream(ctx, client, url, dstPath, trackGlobal)
+		}
+		return err
 	}
 	return pm.downloadSingleStream(ctx, client, url, dstPath, trackGlobal)
 }
@@ -616,7 +652,12 @@ func (pm *PackManager) downloadParallelRange(ctx context.Context, client *http.C
 					time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
 					continue
 				}
-				if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+				if resp.StatusCode == http.StatusOK {
+					_ = resp.Body.Close()
+					setErr(errRangeNotSupported)
+					return
+				}
+				if resp.StatusCode != http.StatusPartialContent {
 					_ = resp.Body.Close()
 					lastErr = fmt.Errorf("HTTP %d on range %d-%d", resp.StatusCode, cur, e)
 					time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)

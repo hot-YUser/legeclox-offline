@@ -282,6 +282,7 @@ func (gs *GameState) initSlotsLocked() error {
 }
 
 func (gs *GameState) loadActiveSlotFromDiskLocked() error {
+	gs.resetTransientBattleStateLocked()
 	sm := gs.findSlotMetaLocked(gs.Slots.ActiveSlotID)
 	if sm == nil {
 		return fmt.Errorf("active slot %q not found", gs.Slots.ActiveSlotID)
@@ -442,6 +443,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			gs.Slots.ActiveSlotID = newID
 			gs.UserData = seedObj
 			gs.GachaHist = []any{}
+			gs.resetTransientBattleStateLocked()
 			gs.Cfg.SaveMode = mode
 			gs.Cfg.UnlimitedStamina = true
 			gs.enforceInfiniteCapsLocked()
@@ -454,8 +456,9 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 		_ = gs.saveSlotsIndexLocked()
 		list := gs.listSlotsLocked()
 		active := gs.Slots.ActiveSlotID
+		raw, _ := marshalJSONLocked(map[string]any{"ok": true, "slot": meta, "active_slot_id": active, "slots": list})
 		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"ok": true, "slot": meta, "active_slot_id": active, "slots": list})
+		writeRawJSON(w, 200, raw)
 
 	case "/console/api/slots/duplicate":
 		if r.Method != http.MethodPost {
@@ -531,8 +534,9 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 		_ = gs.saveSlotsIndexLocked()
 		list := gs.listSlotsLocked()
 		active := gs.Slots.ActiveSlotID
+		raw, _ := marshalJSONLocked(map[string]any{"ok": true, "slot": meta, "active_slot_id": active, "slots": list})
 		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"ok": true, "slot": meta, "active_slot_id": active, "slots": list})
+		writeRawJSON(w, 200, raw)
 
 	case "/console/api/slots/economy":
 		if r.Method != http.MethodPost {
@@ -666,6 +670,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 		if targetID == gs.Slots.ActiveSlotID {
 			gs.UserData = seedObj
 			gs.GachaHist = []any{}
+			gs.resetTransientBattleStateLocked()
 			gs.Cfg.SaveMode = mode
 			gs.Cfg.UnlimitedStamina = true
 			gs.enforceInfiniteCapsLocked()
@@ -781,6 +786,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 		gs.refreshSlotMetaSummaryLocked(sm, norm)
 		if targetID == gs.Slots.ActiveSlotID {
 			gs.UserData = norm
+			gs.resetTransientBattleStateLocked()
 		}
 		_ = gs.saveSlotsIndexLocked()
 		list := gs.listSlotsLocked()

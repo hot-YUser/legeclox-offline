@@ -192,14 +192,15 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		mainOut := gs.ownerMainOfEquipLocked(em)
 		_ = gs.saveUserDataLocked()
 		itemsObj := gs.buildTemporaryItemLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"main_character":                mainOut,
 			"items":                         itemsObj,
 			"targetEquipment":               targetEq,
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -237,8 +238,7 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		_ = gs.saveUserDataLocked()
 		itemsObj := gs.buildTemporaryItemLocked()
 		presets := sanitizePresetList(res["preset_list"])
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"main_character":                 mainOut,
 			"target_equipment":               targetEq,
 			"items":                          itemsObj,
@@ -247,6 +247,8 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			"preset_list":                    presets,
 			"limited_mission_progress_list":  []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -274,8 +276,7 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		_ = gs.saveUserDataLocked()
 		itemsObj := gs.buildTemporaryItemLocked()
 		presets := sanitizePresetList(res["preset_list"])
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"main_character":                mainOut,
 			"items":                         itemsObj,
 			"targetEquipment":               targetEq,
@@ -284,6 +285,8 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			"preset_list":                   presets,
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -304,13 +307,14 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		}
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"player_all_asset":              pa,
 			"targetEquipment":               targetEq,
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -327,13 +331,14 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		}
 		mainOut := gs.ownerMainOfEquipLocked(em)
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"main_character":                mainOut,
 			"targetEquipment":               targetEq,
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -354,8 +359,7 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		}
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"cost_items":                    []any{},
 			"player_all_asset":              pa,
 			"targetEquipment":               targetEq,
@@ -363,6 +367,8 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			"as_requested":                  true,
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -385,13 +391,14 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		mainOut, suppOut := gs.ownersOfAmuletLocked(am)
 		_ = gs.saveUserDataLocked()
 		itemsObj := gs.buildTemporaryItemLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"main_character":    mainOut,
 			"support_character": suppOut,
 			"target_amulet":     targetAm,
 			"items":             itemsObj,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -421,8 +428,7 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		_ = gs.saveUserDataLocked()
 		itemsObj := gs.buildTemporaryItemLocked()
 		presets := sanitizePresetList(res["preset_list"])
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"main_character":                mainOut,
 			"support_character":             suppOut,
 			"target_amulet":                 targetAm,
@@ -431,6 +437,8 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			"preset_list":                   presets,
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -458,8 +466,7 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		_ = gs.saveUserDataLocked()
 		itemsObj := gs.buildTemporaryItemLocked()
 		presets := sanitizePresetList(res["preset_list"])
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"support_character":             suppOut,
 			"target_amulet":                 targetAm,
 			"removed_amulet_user_id":        removedID,
@@ -468,6 +475,8 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			"mission_progress_list":         []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -489,8 +498,7 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
 		presets := sanitizePresetList(res["preset_list"])
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"main_character":         mainOut,
 			"support_character":      suppOut,
 			"target_amulet":          targetAm,
@@ -498,6 +506,8 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			"player_all_asset":       pa,
 			"preset_list":            presets,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -536,11 +546,12 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			}
 		}
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"equipmentList": updatedEqs,
 			"amulet_list":   updatedAms,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -565,10 +576,11 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			}
 		}
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"item_list": updatedItems,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -593,8 +605,7 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
 		presets := sanitizePresetList(res["preset_list"])
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"item_format_list":              fmtList,
 			"player_all_asset":              pa,
 			"preset_list":                   presets,
@@ -603,6 +614,8 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			"limited_mission_progress_list": []any{},
 			"auto_sell_item_list":           []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -627,8 +640,7 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
 		presets := sanitizePresetList(res["preset_list"])
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"player_all_asset":              pa,
 			"item_format_list":              fmtList,
 			"present_item_format_list":      []any{},
@@ -637,6 +649,8 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			"limited_mission_progress_list": []any{},
 			"auto_sell_item_list":           []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -667,12 +681,13 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		}
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"player_all_asset":         pa,
 			"item_format_list":         fmtList,
 			"present_item_format_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -694,21 +709,23 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		}
 		res["auto_sell_item_id_list"] = outAny
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"auto_sell_item_id_list": outIDs,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	default:
 		pa := gs.buildPlayerAllAssetLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"player_all_asset":              pa,
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 	}
 }
@@ -794,8 +811,7 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 		}
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"MainCharacter":                 mainOut,
 			"SupportCharacter":              suppOut,
 			"SkillList":                     skillList,
@@ -804,6 +820,8 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -839,8 +857,7 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 		}
 		_ = gs.saveUserDataLocked()
 		itemsObj := gs.buildTemporaryItemLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"main_character_list":    []any{},
 			"support_character_list": []any{},
 			"memory_book": map[string]any{
@@ -851,6 +868,8 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -870,8 +889,7 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 		}
 		_ = gs.saveUserDataLocked()
 		itemsObj := gs.buildTemporaryItemLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"main_character_list":           []any{},
 			"support_character_list":        []any{},
 			"memory_book":                   mb,
@@ -879,6 +897,8 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -1015,8 +1035,7 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 		ud := res["UserData"]
 		itemsObj := gs.buildTemporaryItemLocked()
 		charsObj := gs.buildTemporaryCharacterLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"user_data":                     ud,
 			"target_cost_id_list":           costIDs,
 			"before_master_rank":            beforeMR,
@@ -1027,6 +1046,8 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			"limited_mission_progress_list": []any{},
 			"userCharacterList":             charsObj,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -1051,12 +1072,13 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			_ = gs.saveUserDataLocked()
 			pa := gs.buildPlayerAllAssetLocked()
 			charsObj := gs.buildTemporaryCharacterLocked()
-			gs.mu.Unlock()
-			writeJSON(w, 200, map[string]any{"result": map[string]any{
+			raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 				"update_character_info": charsObj,
 				"master_enhance_info":   mInfo,
 				"player_all_asset":      pa,
 			}})
+			gs.mu.Unlock()
+			writeRawJSON(w, 200, raw)
 			gs.addLog(r.Method, "/v1/"+p, 200)
 			return
 
@@ -1083,12 +1105,13 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			_ = gs.saveUserDataLocked()
 			pa := gs.buildPlayerAllAssetLocked()
 			charsObj := gs.buildTemporaryCharacterLocked()
-			gs.mu.Unlock()
-			writeJSON(w, 200, map[string]any{"result": map[string]any{
+			raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 				"update_character_info": charsObj,
 				"tenmei_enhance_info":   tInfo,
 				"player_all_asset":      pa,
 			}})
+			gs.mu.Unlock()
+			writeRawJSON(w, 200, raw)
 			gs.addLog(r.Method, "/v1/"+p, 200)
 			return
 
@@ -1134,12 +1157,13 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			_ = gs.saveUserDataLocked()
 			pa := gs.buildPlayerAllAssetLocked()
 			charsObj := gs.buildTemporaryCharacterLocked()
-			gs.mu.Unlock()
-			writeJSON(w, 200, map[string]any{"result": map[string]any{
+			raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 				"update_character_info":    charsObj,
 				"legend_enhance_info_list": changed,
 				"player_all_asset":         pa,
 			}})
+			gs.mu.Unlock()
+			writeRawJSON(w, 200, raw)
 			gs.addLog(r.Method, "/v1/"+p, 200)
 			return
 		}
@@ -1171,7 +1195,7 @@ func stoneBalancesFromResult(res map[string]any) (int64, int64) {
 }
 
 func (gs *GameState) stoneBalancesLocked() (int64, int64) {
-	return stoneBalancesFromResult(gs.resultMapLocked())
+	return stoneBalancesFromResult(gs.resultMapReadLocked())
 }
 
 func (gs *GameState) grantItemFormatLocked(sheetType int, masterID string, amount int) {
@@ -1230,20 +1254,20 @@ func (gs *GameState) handleSelectTicketUse(w http.ResponseWriter, r *http.Reques
 	}
 	_ = gs.saveUserDataLocked()
 	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"player_all_asset":         pa,
 		"item_format_list":         fmtList,
 		"present_item_format_list": []any{},
 	}})
+	gs.mu.Unlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/select_ticket/use", 200)
 }
 
 func (gs *GameState) handlePresentReceive(w http.ResponseWriter, r *http.Request, p string) {
 	gs.mu.RLock()
 	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.RUnlock()
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"successfulPresentList":              []any{},
 		"failedPresentListByReceiptDeadline": []any{},
 		"failedPresentListByExpiration":      []any{},
@@ -1252,6 +1276,8 @@ func (gs *GameState) handlePresentReceive(w http.ResponseWriter, r *http.Request
 		"item_format_list":                   []any{},
 		"present_count":                      0,
 	}})
+	gs.mu.RUnlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
@@ -1393,7 +1419,6 @@ func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request
 	_ = gs.saveUserDataLocked()
 	pa := gs.buildPlayerAllAssetLocked()
 	ud := res["UserData"]
-	gs.mu.Unlock()
 	out := map[string]any{
 		"item_format_list":              mergeItemFormats(grantedItems),
 		"present_item_format_list":      []any{},
@@ -1405,22 +1430,27 @@ func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request
 	if p == "mission/receive_total_reward" {
 		out["mission_total_reward_list"] = updatedTotals
 	}
-	writeJSON(w, 200, map[string]any{"result": out})
+	raw, _ := marshalJSONLocked(map[string]any{"result": out})
+	gs.mu.Unlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
 func (gs *GameState) handleLoginBonusReceive(w http.ResponseWriter, r *http.Request, p string) {
 	gs.mu.RLock()
-	res := gs.resultMapLocked()
+	var bonusDay int64 = 1
+	if res := gs.resultMapReadLocked(); res != nil {
+		bonusDay = toInt64(res["LoginDay"], 1)
+	}
 	pa := gs.buildPlayerAllAssetLocked()
-	bonusDay := toInt64(res["LoginDay"], 1)
-	gs.mu.RUnlock()
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"BonusDay":         bonusDay,
 		"BonusList":        []any{},
 		"player_all_asset": pa,
 		"present_count":    0,
 	}})
+	gs.mu.RUnlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
@@ -1477,10 +1507,11 @@ func (gs *GameState) handleSubQuestSkipFilter(w http.ResponseWriter, r *http.Req
 	delete(cur, "item_tool_stamina_sr_enabled")
 	res["SubQuestSkipFilter"] = cur
 	_ = gs.saveUserDataLocked()
-	gs.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"SubQuestSkipFilter": cur,
 	}})
+	gs.mu.Unlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/quest/sub_quest_skip_filter", 200)
 }
 
@@ -1497,10 +1528,11 @@ func (gs *GameState) handleContentsReleaseRead(w http.ResponseWriter, r *http.Re
 	gs.mu.Lock()
 	out := gs.markContentsReleaseReadLocked(reqIDs...)
 	_ = gs.saveUserDataLocked()
-	gs.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"contents_release_read_list": out,
 	}})
+	gs.mu.Unlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/contents_release/read", 200)
 }
 
@@ -1515,8 +1547,10 @@ func (gs *GameState) handleSerialCode(w http.ResponseWriter, r *http.Request) {
 func (gs *GameState) handleAuxiliaryDefensive(w http.ResponseWriter, r *http.Request, p string) {
 	body := readJSONBody(r)
 	gs.mu.RLock()
-	res := gs.resultMapLocked()
-	ud, _ := res["UserData"].(map[string]any)
+	var ud map[string]any
+	if res := gs.resultMapReadLocked(); res != nil {
+		ud, _ = res["UserData"].(map[string]any)
+	}
 	paidBal, freeBal := gs.stoneBalancesLocked()
 	pa := gs.buildPlayerAllAssetLocked()
 	itemsObj := gs.buildTemporaryItemLocked()
@@ -1535,7 +1569,6 @@ func (gs *GameState) handleAuxiliaryDefensive(w http.ResponseWriter, r *http.Req
 	if pFrame == "" {
 		pFrame = "Item_PlayerIconFrame_0000"
 	}
-	gs.mu.RUnlock()
 
 	payParam := func() map[string]any {
 		return map[string]any{
@@ -1551,15 +1584,16 @@ func (gs *GameState) handleAuxiliaryDefensive(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	var payload map[string]any
 	switch {
 	case p == "user/load_simple_user_data":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"UserData":         ud,
 			"paidStoneBalance": paidBal,
-		}})
+		}}
 
 	case p == "user/expired_medal_exchanged":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"player_all_asset": pa,
 			"expired_medal_exchanged": map[string]any{
 				"sheet_type": 0,
@@ -1567,44 +1601,44 @@ func (gs *GameState) handleAuxiliaryDefensive(w http.ResponseWriter, r *http.Req
 				"amount":     0,
 				"activate":   "",
 			},
-		}})
+		}}
 
 	case p == "user/account_logical_delete":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{}})
+		payload = map[string]any{"result": map[string]any{}}
 
 	case p == "user/receive_dmm_premium":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"player_all_asset": pa,
-		}})
+		}}
 
 	case p == "age/monthly_purchased":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"MonthlyPurchased": map[string]any{"ageType": 0, "amount": 0},
-		}})
+		}}
 
 	case p == "payment/delete_payment_info":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"xgHttpStatus": 200,
-		}})
+		}}
 
 	case p == "payment/get_payment_info":
 		out := payParam()
 		out["productList"] = []any{}
-		writeJSON(w, 200, map[string]any{"result": out})
+		payload = map[string]any{"result": out}
 
 	case p == "payment/get_product_purchase_reservation":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"unprocessedList": []any{},
-		}})
+		}}
 
 	case p == "payment/get_stone_balance_detail":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"xgHttpStatus":       200,
 			"PaymentBalanceList": []any{},
-		}})
+		}}
 
 	case p == "payment/start_purchasing" || p == "payment/update_free_currency":
-		writeJSON(w, 200, map[string]any{"result": payParam()})
+		payload = map[string]any{"result": payParam()}
 
 	case p == "payment/update_purchasing":
 		out := payParam()
@@ -1619,21 +1653,21 @@ func (gs *GameState) handleAuxiliaryDefensive(w http.ResponseWriter, r *http.Req
 		out["items"] = itemsObj
 		out["item_format_list"] = []any{}
 		out["present_item_format_list"] = []any{}
-		writeJSON(w, 200, map[string]any{"result": out})
+		payload = map[string]any{"result": out}
 
 	case p == "payment/update_use_currency":
 		out := payParam()
 		out["unprocessedList"] = []any{}
-		writeJSON(w, 200, map[string]any{"result": out})
+		payload = map[string]any{"result": out}
 
 	case p == "account_link_auth/create_code" || p == "account_link_auth/exist_id":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"account_link_code": "OFFLINE000000",
 			"expiration_date":   "9999-12-30 23:59:59",
-		}})
+		}}
 
 	case p == "account_link_auth/player_profile" || p == "account_link_un_auth/exist_code":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"find_result":                 true,
 			"is_deleted":                  false,
 			"player_account_id":           100001,
@@ -1643,27 +1677,30 @@ func (gs *GameState) handleAuxiliaryDefensive(w http.ResponseWriter, r *http.Req
 			"last_login_time":             pLastLogin,
 			"profile_character_master_id": pChar,
 			"profile_frame_resource_id":   pFrame,
-		}})
+		}}
 
 	case p == "account_link_un_auth/delete_code":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{}})
+		payload = map[string]any{"result": map[string]any{}}
 
 	case p == "account_link_un_auth/account_link" || p == "account_link_un_auth/account_link_for_make_request":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"player_account_id":         "100001",
 			"application_user_password": "offline-password-v600",
 			"reason":                    "",
 			"is_deleted":                false,
-		}})
+		}}
 
 	case p == "debug/debug_time":
 		ts := toInt64(body["timeStamp"], time.Now().Unix())
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		payload = map[string]any{"result": map[string]any{
 			"debugUserTimeStamp": ts,
-		}})
+		}}
 
 	default:
-		writeJSON(w, 200, map[string]any{"result": map[string]any{}})
+		payload = map[string]any{"result": map[string]any{}}
 	}
+	raw, _ := marshalJSONLocked(payload)
+	gs.mu.RUnlock()
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }

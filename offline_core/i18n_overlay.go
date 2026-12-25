@@ -177,8 +177,11 @@ type langPacks struct {
 }
 
 // TranslationOverlayManager owns physical-layer translation packs and caches.
-// Lock ordering rule: never acquire GameState.mu while holding TranslationOverlayManager.mu.
+// Lock ordering rule: ioMu -> GameState.mu / TranslationOverlayManager.mu.
+// Never acquire GameState.mu while holding TranslationOverlayManager.mu.
+// Never acquire ioMu while holding GameState.mu or TranslationOverlayManager.mu.
 type TranslationOverlayManager struct {
+	ioMu        sync.Mutex
 	mu          sync.RWMutex
 	saveDir     string
 	coreFS      *CoreDataFS
@@ -2570,7 +2573,13 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 		}
 
 		dstPath := filepath.Join(saveDir, "translations", "community_"+langToPackSuffix(lang)+".lctrans.gz")
+		if mgr != nil {
+			mgr.ioMu.Lock()
+		}
 		if err := writeAtomic(dstPath, raw); err != nil {
+			if mgr != nil {
+				mgr.ioMu.Unlock()
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "WRITE_FAILED", "detail": err.Error()})
 			return
 		}
@@ -2587,6 +2596,7 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 
 		if mgr != nil {
 			mgr.Reload(lang)
+			mgr.ioMu.Unlock()
 		}
 		gs.PurgeStaleCachedOverlayFiles("")
 		if lang != "ja" && tMode != "official" {
@@ -2639,10 +2649,16 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_LAYER"})
 			return
 		}
+		gs.mu.RLock()
+		mgr := gs.I18n
+		gs.mu.RUnlock()
+
+		if mgr != nil {
+			mgr.ioMu.Lock()
+		}
 		gs.mu.Lock()
 		lang := gs.langKey(gs.Cfg.Language)
 		saveDir := gs.SaveDir
-		mgr := gs.I18n
 		tMode := gs.Cfg.TranslationMode
 		suffixes := []string{langToPackSuffix(lang)}
 		if lang == "ja" {
@@ -2662,6 +2678,7 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 
 		if mgr != nil {
 			mgr.Reload(lang)
+			mgr.ioMu.Unlock()
 		}
 		gs.PurgeStaleCachedOverlayFiles("")
 		if lang != "ja" && tMode != "official" {
@@ -2725,6 +2742,18 @@ func (gs *GameState) handleTranslationImport(w http.ResponseWriter, r *http.Requ
 		prefix = "ai"
 	}
 	dstPath := filepath.Join(saveDir, "translations", prefix+"_"+langToPackSuffix(lang)+".lctrans.gz")
+
+	if mgr != nil {
+		mgr.ioMu.Lock()
+	}
+	ioLocked := mgr != nil
+	unlockIO := func() {
+		if ioLocked {
+			mgr.ioMu.Unlock()
+			ioLocked = false
+		}
+	}
+	defer unlockIO()
 
 	switch probe.Schema {
 	case "legeclo_pack_v1":
@@ -2829,6 +2858,7 @@ func (gs *GameState) handleTranslationImport(w http.ResponseWriter, r *http.Requ
 	if mgr != nil {
 		mgr.Reload(lang)
 	}
+	unlockIO()
 	gs.PurgeStaleCachedOverlayFiles("")
 	if lang != "ja" && tMode != "official" {
 		_, _, _, _ = gs.GetOrBuildOverlayMasterZip(lang)

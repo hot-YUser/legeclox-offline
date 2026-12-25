@@ -656,56 +656,58 @@ func (gs *GameState) buildGuildExEraProjectionLocked(sid int) map[string]any {
 	engages := gs.eraAllowedEngagesLocked(ver)
 	charsOut := make([]map[string]any, 0, 256)
 
-	res := gs.resultMapLocked()
-	if cl, ok := res["CharacterList"].(map[string]any); ok && gs.StatusTables != nil {
-		snap := buildUserProgSnapshot(res)
-		appendList := func(key string, isSupp bool) {
-			arr, _ := cl[key].([]any)
-			for _, it := range arr {
-				ch, ok := it.(map[string]any)
-				if !ok {
-					continue
-				}
-				cid := strField(ch, "master_character_id")
-				if cid == "" {
-					continue
-				}
-				if gs.Era != nil && ver != "" {
-					if cv, exists := gs.Era.CharacterVersions[cid]; exists && !versionLE(cv, ver) {
+	res := gs.resultMapReadLocked()
+	if res != nil {
+		if cl, ok := res["CharacterList"].(map[string]any); ok && gs.StatusTables != nil {
+			snap := buildUserProgSnapshot(res)
+			appendList := func(key string, isSupp bool) {
+				arr, _ := cl[key].([]any)
+				for _, it := range arr {
+					ch, ok := it.(map[string]any)
+					if !ok {
 						continue
 					}
+					cid := strField(ch, "master_character_id")
+					if cid == "" {
+						continue
+					}
+					if gs.Era != nil && ver != "" {
+						if cv, exists := gs.Era.CharacterVersions[cid]; exists && !versionLE(cv, ver) {
+							continue
+						}
+					}
+					r, ok2 := gs.ComputeExactCharStatus(snap, ch, isSupp, rules, ver)
+					if !ok2 {
+						continue
+					}
+					mFlag := 1
+					if isSupp {
+						mFlag = 0
+					}
+					charsOut = append(charsOut, map[string]any{
+						"id":  cid,
+						"m":   mFlag,
+						"lv":  r.Level,
+						"cl":  r.ClassLevel,
+						"sc":  r.SkillCostLimit,
+						"en":  boolToInt(r.IsEngaged),
+						"al":  boolToInt(r.AllowAdditionalLink),
+						"bp":  r.BattlePower,
+						"tot": r.Total[:],
+						"lvs": r.LevelS[:],
+						"bls": r.BreakLimitS[:],
+						"tbv": r.TBVal[:],
+						"tbp": r.TBPct[:],
+						"mbp": r.MBPct[:],
+						"fav": r.FavS[:],
+						"cls": r.ClassUpS[:],
+						"tbs": r.TotalBase[:],
+					})
 				}
-				r, ok2 := gs.ComputeExactCharStatus(snap, ch, isSupp, rules, ver)
-				if !ok2 {
-					continue
-				}
-				mFlag := 1
-				if isSupp {
-					mFlag = 0
-				}
-				charsOut = append(charsOut, map[string]any{
-					"id":  cid,
-					"m":   mFlag,
-					"lv":  r.Level,
-					"cl":  r.ClassLevel,
-					"sc":  r.SkillCostLimit,
-					"en":  boolToInt(r.IsEngaged),
-					"al":  boolToInt(r.AllowAdditionalLink),
-					"bp":  r.BattlePower,
-					"tot": r.Total[:],
-					"lvs": r.LevelS[:],
-					"bls": r.BreakLimitS[:],
-					"tbv": r.TBVal[:],
-					"tbp": r.TBPct[:],
-					"mbp": r.MBPct[:],
-					"fav": r.FavS[:],
-					"cls": r.ClassUpS[:],
-					"tbs": r.TotalBase[:],
-				})
 			}
+			appendList("mainCharacterList", false)
+			appendList("supportCharacterList", true)
 		}
-		appendList("mainCharacterList", false)
-		appendList("supportCharacterList", true)
 	}
 
 	return map[string]any{

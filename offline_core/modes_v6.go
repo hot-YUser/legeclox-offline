@@ -29,7 +29,10 @@ func isDefaultPlayerName(name string) bool {
 }
 
 func (gs *GameState) resolvedPlayerNameLocked() string {
-	res := gs.resultMapLocked()
+	res := gs.resultMapReadLocked()
+	if res == nil {
+		return defaultNameForLang(gs.Cfg.Language)
+	}
 	ud, _ := res["UserData"].(map[string]any)
 	cur := strField(ud, "name")
 	custom, _ := res["offline_custom_player_name"].(bool)
@@ -132,8 +135,20 @@ func (gs *GameState) guildExStateMapLocked() map[string]any {
 	return gx
 }
 
+func (gs *GameState) guildExStateMapReadLocked() map[string]any {
+	res := gs.resultMapReadLocked()
+	if res == nil {
+		return nil
+	}
+	gx, _ := res["offline_guild_ex_state"].(map[string]any)
+	return gx
+}
+
 func (gs *GameState) activeGuildExScheduleLocked() int {
-	gx := gs.guildExStateMapLocked()
+	gx := gs.guildExStateMapReadLocked()
+	if gx == nil {
+		return 60
+	}
 	sid := toInt(gx["schedule_id"], 60)
 	if sid < 1 || sid > 60 {
 		sid = 60
@@ -142,7 +157,10 @@ func (gs *GameState) activeGuildExScheduleLocked() int {
 }
 
 func (gs *GameState) activeGuildExForceLocked() int {
-	gx := gs.guildExStateMapLocked()
+	gx := gs.guildExStateMapReadLocked()
+	if gx == nil {
+		return 1
+	}
 	ft := toInt(gx["force_type"], 1)
 	if ft < 1 || ft > 3 {
 		ft = 1
@@ -151,7 +169,10 @@ func (gs *GameState) activeGuildExForceLocked() int {
 }
 
 func (gs *GameState) isGuildExEraLockLocked() bool {
-	gx := gs.guildExStateMapLocked()
+	gx := gs.guildExStateMapReadLocked()
+	if gx == nil {
+		return true
+	}
 	if v, ok := gx["era_lock"].(bool); ok {
 		return v
 	}
@@ -200,9 +221,12 @@ func (gs *GameState) eraAllowedListsLocked(ver string) (chars, equips, amulets [
 }
 
 func (gs *GameState) guildExScoresForScheduleLocked(sid int) map[int]int {
-	gx := gs.guildExStateMapLocked()
-	scores, _ := gx["scores"].(map[string]any)
 	out := map[int]int{1: 0, 2: 0, 3: 0}
+	gx := gs.guildExStateMapReadLocked()
+	if gx == nil {
+		return out
+	}
+	scores, _ := gx["scores"].(map[string]any)
 	if sEntry, ok := scores[strconv.Itoa(sid)].(map[string]any); ok {
 		out[1] = toInt(sEntry["1"], 0)
 		out[2] = toInt(sEntry["2"], 0)
@@ -315,7 +339,10 @@ func (gs *GameState) validateGuildExEraLocked(mainIDs, suppIDs []string) (bool, 
 }
 
 func (gs *GameState) activeEventIDLocked() string {
-	res := gs.resultMapLocked()
+	res := gs.resultMapReadLocked()
+	if res == nil {
+		return "Eve_Story_115"
+	}
 	if s, ok := res["offline_active_event_id"].(string); ok && s != "" {
 		return s
 	}
@@ -352,12 +379,13 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 				}
 			}
 		}
-		gs.mu.RUnlock()
-		writeJSON(w, 200, map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{
 			"slot_id":     slotID,
 			"prefs_epoch": epoch,
 			"mode":        mode,
 		})
+		gs.mu.RUnlock()
+		writeRawJSON(w, 200, raw)
 		return
 
 	case "/offline/guild_ex/state":
@@ -456,8 +484,7 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 		chars, equips, amulets := gs.eraAllowedListsLocked(ver)
 		engages := gs.eraAllowedEngagesLocked(ver)
 		scores := gs.guildExScoresForScheduleLocked(sid)
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{
 			"ok":              true,
 			"schedule_id":     sid,
 			"round_no":        rnd,
@@ -472,6 +499,8 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 			"allowed_amulets": amulets,
 			"allowed_engages": engages,
 		})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 
 	case "/offline/guild_ex/era_projection":
 		reqSid := 0
@@ -482,8 +511,9 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 		}
 		gs.mu.RLock()
 		proj := gs.buildGuildExEraProjectionLocked(reqSid)
+		raw, _ := marshalJSONLocked(proj)
 		gs.mu.RUnlock()
-		writeJSON(w, 200, proj)
+		writeRawJSON(w, 200, raw)
 
 	case "/offline/event/state":
 		gs.mu.RLock()
@@ -509,12 +539,13 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 				})
 			}
 		}
-		gs.mu.RUnlock()
-		writeJSON(w, 200, map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{
 			"active_event_id": active,
 			"lang":            lang,
 			"events":          evList,
 		})
+		gs.mu.RUnlock()
+		writeRawJSON(w, 200, raw)
 
 	case "/offline/event/select":
 		if r.Method != http.MethodPost {
@@ -530,8 +561,9 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 		res := gs.resultMapLocked()
 		res["offline_active_event_id"] = eid
 		_ = gs.saveUserDataLocked()
+		raw, _ := marshalJSONLocked(map[string]any{"ok": true, "active_event_id": eid})
 		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"ok": true, "active_event_id": eid})
+		writeRawJSON(w, 200, raw)
 
 	default:
 		http.NotFound(w, r)
@@ -831,10 +863,11 @@ func (gs *GameState) handleAbyssalMaze(w http.ResponseWriter, r *http.Request, p
 		}
 		_ = gs.saveUserDataLocked()
 		obj := abyssalMazeSummaryObj(am)
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"abyssal_maze": obj,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -858,12 +891,13 @@ func (gs *GameState) handleAbyssalMaze(w http.ResponseWriter, r *http.Request, p
 				}
 			}
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"abyssal_maze":                        obj,
 			"abyssal_maze_selected_door":          selDoor,
 			"abyssal_maze_selectable_effect_list": doorEffs,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -923,8 +957,7 @@ func (gs *GameState) handleAbyssalMaze(w http.ResponseWriter, r *http.Request, p
 		if chars == nil {
 			chars = []any{}
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"abyssal_maze":                          obj,
 			"abyssal_maze_selected_effect":          selEff,
 			"abyssal_maze_gained_effect":            gainedObj,
@@ -932,6 +965,8 @@ func (gs *GameState) handleAbyssalMaze(w http.ResponseWriter, r *http.Request, p
 			"before_levelup_abyssal_maze_gained_effect": nil,
 			"leveluped_abyssal_maze_gained_effect":      nil,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -948,8 +983,7 @@ func (gs *GameState) handleAbyssalMaze(w http.ResponseWriter, r *http.Request, p
 		obj := abyssalMazeSummaryObj(am)
 		doors, _ := am["doors"].([]any)
 		effs, _ := am["effects"].([]any)
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"abyssal_maze":                        obj,
 			"abyssal_maze_selected_door":          nil,
 			"abyssal_maze_selected_effect":        nil,
@@ -959,15 +993,21 @@ func (gs *GameState) handleAbyssalMaze(w http.ResponseWriter, r *http.Request, p
 			"abyssal_maze_gained_effect_list":     []any{},
 			"challenge_character_list":            []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	default:
 		// abyssal_maze/update
-		if pid := strField(body, "preset_master_id"); pid != "" {
+		changed := false
+		if pid := strField(body, "preset_master_id"); pid != "" && strField(am, "preset_master_id") != pid {
 			am["preset_master_id"] = pid
+			changed = true
 		}
-		_ = gs.saveUserDataLocked()
+		if changed {
+			_ = gs.saveUserDataLocked()
+		}
 		obj := abyssalMazeSummaryObj(am)
 		selDoor := findSelectedDoorObj(am)
 		selEff := findSelectedEffectObj(am)
@@ -1009,8 +1049,7 @@ func (gs *GameState) handleAbyssalMaze(w http.ResponseWriter, r *http.Request, p
 				}
 			}
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"abyssal_maze":                        obj,
 			"abyssal_maze_selected_door":          selDoor,
 			"abyssal_maze_selected_effect":        selEff,
@@ -1022,6 +1061,8 @@ func (gs *GameState) handleAbyssalMaze(w http.ResponseWriter, r *http.Request, p
 			"highest_position":                    toInt(am["highest_position"], 1),
 			"preset":                              presetSlots,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 	}
 }
@@ -1053,10 +1094,11 @@ func (gs *GameState) handleSlot(w http.ResponseWriter, r *http.Request, p string
 			"last_design_id":                       toInt(st["last_design_id"], 0),
 			"total_design_reward_item_format_list": st["total_design_reward_item_format_list"],
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"slot_user_data": userOut,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 	}
@@ -1141,9 +1183,7 @@ func (gs *GameState) handleSlot(w http.ResponseWriter, r *http.Request, p string
 		"total_design_reward_item_format_list": rewardItems,
 	}
 	il, _ := res["ItemList"].(map[string]any)
-	gs.mu.Unlock()
-
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"slot_user_data": userOut,
 		"slot_play_data": map[string]any{
 			"design_id": designID,
@@ -1157,6 +1197,9 @@ func (gs *GameState) handleSlot(w http.ResponseWriter, r *http.Request, p string
 			"items":                          il,
 		},
 	}})
+	gs.mu.Unlock()
+
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
@@ -1226,12 +1269,13 @@ func (gs *GameState) handleTutorialProgress(w http.ResponseWriter, r *http.Reque
 	tp := gs.advanceTutorialStageLocked(stage)
 	_ = gs.saveUserDataLocked()
 	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.Unlock()
-
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"TutorialProgress": tp,
 		"player_all_asset": pa,
 	}})
+	gs.mu.Unlock()
+
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/tutorial/progress", 200)
 }
 
@@ -1312,10 +1356,8 @@ func (gs *GameState) handleTutorialSkip(w http.ResponseWriter, r *http.Request) 
 	michael, _ := gs.findCharLocked("Ch004900204", 0)
 	_ = gs.saveUserDataLocked()
 	pa := gs.buildPlayerAllAssetLocked()
-	gs.mu.Unlock()
-
 	// Official IL2CPP SkipTutorialApi.TemporaryResult: clearedQuest is TemporaryQuest[] (JSON array)!
-	writeJSON(w, 200, map[string]any{"result": map[string]any{
+	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"userData":         ud,
 		"TutorialProgress": tp,
 		"aren":             aren,
@@ -1324,5 +1366,8 @@ func (gs *GameState) handleTutorialSkip(w http.ResponseWriter, r *http.Request) 
 		"clearedQuest":     clearedList,
 		"player_all_asset": pa,
 	}})
+	gs.mu.Unlock()
+
+	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/tutorial/skip", 200)
 }

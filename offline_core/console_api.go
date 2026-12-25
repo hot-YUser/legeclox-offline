@@ -80,10 +80,16 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		if gs.Platform == "dgs" {
 			wv2Ready = true
 		}
+		cfgSnap := gs.Cfg
+		if cfgSnap.GachaPinnedIDs != nil {
+			cfgSnap.GachaPinnedIDs = append([]string(nil), cfgSnap.GachaPinnedIDs...)
+		}
+		logsSnap := make([]RequestLogEntry, len(gs.LogBuf))
+		copy(logsSnap, gs.LogBuf)
 		out := map[string]any{
 			"platform":              gs.Platform,
 			"port":                  gs.Port,
-			"config":                gs.Cfg,
+			"config":                cfgSnap,
 			"resolved_console_lang": resolvedCL,
 			"economy_mode":          ecoMode,
 			"rank":                  rank,
@@ -108,7 +114,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			"assets_base":           gs.IsBaseAssetsReady(),
 			"overlay_tw":            gs.hasOverlayDir("zh-TW"),
 			"overlay_en":            gs.hasOverlayDir("en"),
-			"logs":                  gs.LogBuf,
+			"logs":                  logsSnap,
 		}
 		gs.mu.Unlock()
 		if gs.Packs != nil {
@@ -198,6 +204,10 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		prevTMode := gs.Cfg.TranslationMode
 		prevSkipOP := gs.Cfg.SkipOpeningMovie
 		gs.Cfg = nc
+		ncSnap := nc
+		if ncSnap.GachaPinnedIDs != nil {
+			ncSnap.GachaPinnedIDs = append([]string(nil), ncSnap.GachaPinnedIDs...)
+		}
 		if prevLang != nc.Language || prevTMode != nc.TranslationMode {
 			gs.invalidateTranslationCachesLocked()
 		}
@@ -217,7 +227,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 			gs.PurgeStaleCachedOverlayFiles("")
 		}
-		writeJSON(w, 200, map[string]any{"ok": true, "config": nc})
+		writeJSON(w, 200, map[string]any{"ok": true, "config": ncSnap})
 
 	case "/console/api/save/reset":
 		if r.Method != http.MethodPost {
@@ -246,6 +256,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		_ = gs.saveConfigLocked()
 		gs.writeHookIniLocked()
 		err := gs.loadSeedLocked(mode)
+		gs.resetTransientBattleStateLocked()
 		gs.enforceInfiniteCapsLocked()
 		_ = gs.saveUserDataLocked()
 		gs.GachaHist = []any{}
@@ -291,6 +302,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		gs.mu.Lock()
 		gs.UserData = gs.normalizeImportedSaveLocked(parsed)
+		gs.resetTransientBattleStateLocked()
 		_ = gs.saveUserDataLocked()
 		gs.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"ok": true})

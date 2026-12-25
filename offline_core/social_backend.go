@@ -263,9 +263,20 @@ func (gs *GameState) socialStateLocked() map[string]any {
 	return ss
 }
 
+func (gs *GameState) socialStateReadLocked() map[string]any {
+	res := gs.resultMapReadLocked()
+	if res == nil {
+		return nil
+	}
+	ss, _ := res["offline_social_state"].(map[string]any)
+	return ss
+}
+
 func (gs *GameState) selfGuildMemberLocked() map[string]any {
-	res := gs.resultMapLocked()
-	ud, _ := res["UserData"].(map[string]any)
+	var ud map[string]any
+	if res := gs.resultMapReadLocked(); res != nil {
+		ud, _ = res["UserData"].(map[string]any)
+	}
 	name := gs.resolvedPlayerNameLocked()
 	charID := strField(ud, "profileCharacterMasterId")
 	if charID == "" {
@@ -291,7 +302,10 @@ func (gs *GameState) selfGuildMemberLocked() map[string]any {
 // buildGuildInternalDataLocked returns the player's current guild_internal_data (with live Guild Ex scores)
 // or {"guild_id": 0} if the player is not currently in a guild.
 func (gs *GameState) buildGuildInternalDataLocked() map[string]any {
-	ss := gs.socialStateLocked()
+	ss := gs.socialStateReadLocked()
+	if ss == nil {
+		return map[string]any{"guild_id": 0}
+	}
 	g, ok := ss["guild"].(map[string]any)
 	if !ok || g == nil || toInt(g["guild_id"], 0) <= 0 {
 		return map[string]any{"guild_id": 0}
@@ -413,10 +427,11 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 				userList = append(userList, c)
 			}
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"user_list": userList,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -450,8 +465,7 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 				_ = gs.saveUserDataLocked()
 			}
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"friend_list":                   friends,
 			"friend_apply_list":             applied,
 			"friend_apply_status":           1,
@@ -460,6 +474,8 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -476,8 +492,7 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 		ss["friends"] = friends
 		ss["requests"] = kept
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"friend_list":                   friends,
 			"friend_request_list":           kept,
 			"friend_accept_status":          1,
@@ -485,6 +500,8 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 			"MissionProgressList":           []any{},
 			"limited_mission_progress_list": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -498,22 +515,24 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 		}
 		ss["requests"] = kept
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"friend_request_list":  kept,
 			"friend_notify_status": notifyStatus,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	case "friend/reject_all_friend_request":
 		ss["requests"] = []any{}
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"friend_request_list":  []any{},
 			"friend_notify_status": map[string]any{"has_friend_request": false, "has_receivable_friend_coin": false, "has_sendable_friend_coin": false},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -527,11 +546,12 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 		}
 		ss["friends"] = kept
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"friend_list":          kept,
 			"friend_notify_status": notifyStatus,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -557,13 +577,14 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 		ss["friends"] = kept
 		ss["blocked"] = blocked
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"friend_list":          kept,
 			"block_player":         blkObj,
 			"friend_notify_status": notifyStatus,
 			"target_deleted":       false,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -577,8 +598,9 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 		}
 		ss["blocked"] = kept
 		_ = gs.saveUserDataLocked()
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{}})
 		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{}})
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -590,8 +612,7 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 		}
 		ss["friends"] = friends
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"get_friend_coin":               100,
 			"daily_friend_coin":             100,
 			"daily_send_friend_coin_number": len(friends),
@@ -600,6 +621,8 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 			"limited_mission_progress_list": []any{},
 			"friend_notify_status":          notifyStatus,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -609,8 +632,7 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 		if cand == nil {
 			cand = cands[0]
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"UserProfile": map[string]any{
 				"user_id":                  cand["id"],
 				"name":                     cand["name"],
@@ -654,21 +676,23 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 			"target_deleted":                  false,
 			"engaged_character_id_list":       []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	case "friend/get_friend_list":
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"friend_list": friends,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	default:
 		// friend/load_friend and any auxiliary friend endpoint
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"friend_list":                   friends,
 			"friend_request_list":           reqs,
 			"friend_apply_list":             applied,
@@ -681,6 +705,8 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 			"limited_mission_progress_list": []any{},
 			"friend_notify_status":          notifyStatus,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 	}
 }
@@ -697,8 +723,7 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 	switch p {
 	case "guild/get_guild_profile":
 		gid := gs.buildGuildInternalDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"guild_internal_data": gid,
 			"guild_master_force_change_data": map[string]any{
 				"old_master_account_id": 0,
@@ -706,6 +731,8 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 			},
 			"join_restriction_release_date": 0,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -726,11 +753,12 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		if reqList == nil {
 			reqList = []any{}
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"request_list": reqList,
 			"recruit_list": recOut,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -749,11 +777,12 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		if found == nil {
 			found = recruits[0]
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"guild_public_data": found,
 			"guild_error_code":  0,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -798,11 +827,12 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		ss["guild_reqs"] = []any{}
 		_ = gs.saveUserDataLocked()
 		gid := gs.buildGuildInternalDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"guild_internal_data": gid,
 			"guild_error_code":    0,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -834,13 +864,14 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		ss["guild_reqs"] = []any{}
 		_ = gs.saveUserDataLocked()
 		gid := gs.buildGuildInternalDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"guild_id":            toInt(joined["guild_id"], 200001),
 			"request_list":        []any{},
 			"guild_internal_data": gid,
 			"guild_error_code":    0,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -848,12 +879,13 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		targetID := intField(body, 0, "target_guild_id", "guild_id")
 		ss["guild_reqs"] = []any{}
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"guild_id":         targetID,
 			"request_list":     []any{},
 			"guild_error_code": 0,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -877,11 +909,12 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 			_ = gs.saveUserDataLocked()
 		}
 		gid := gs.buildGuildInternalDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"guild_internal_data": gid,
 			"guild_error_code":    0,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -893,11 +926,12 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 			_ = gs.saveUserDataLocked()
 		}
 		gid := gs.buildGuildInternalDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"guild_internal_data": gid,
 			"guild_error_code":    0,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -905,22 +939,24 @@ func (lb *LocalSocialBackend) HandleGuild(w http.ResponseWriter, r *http.Request
 		ss["guild"] = nil
 		ss["guild_reqs"] = []any{}
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"guild_internal_data": map[string]any{"guild_id": 0},
 			"guild_error_code":    0,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	default:
 		// accept_join_request, reject_join_request, change_roll, change_master, exile_member, etc.
 		gid := gs.buildGuildInternalDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"guild_internal_data": gid,
 			"guild_error_code":    0,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 	}
 }
@@ -940,7 +976,22 @@ func (lb *LocalSocialBackend) HandleChat(w http.ResponseWriter, r *http.Request,
 		roomID := intField(body, 1, "roomId", "room_id")
 		msgType := intField(body, 1, "type")
 		msgBody := strField(body, "body", "message")
-		nextID := len(msgs) + 1
+		nextID := 1
+		if g, ok := ss["guild"].(map[string]any); ok && g != nil {
+			if last := toInt(g["last_chat_message_id"], 0); last+1 > nextID {
+				nextID = last + 1
+			}
+		}
+		for _, m := range msgs {
+			if mm, ok := m.(map[string]any); ok {
+				if id := toInt(mm["id"], 0); id+1 > nextID {
+					nextID = id + 1
+				}
+			}
+		}
+		if cand := len(msgs) + 1; cand > nextID {
+			nextID = cand
+		}
 		res := gs.resultMapLocked()
 		ud, _ := res["UserData"].(map[string]any)
 		entry := map[string]any{
@@ -970,25 +1021,26 @@ func (lb *LocalSocialBackend) HandleChat(w http.ResponseWriter, r *http.Request,
 			g["last_chat_message_id"] = nextID
 		}
 		_ = gs.saveUserDataLocked()
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"errorMessage": "",
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	case strings.Contains(p, "fetch_messages"):
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"messages":     msgs,
 			"errorMessage": "",
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	case p == "chat/read_state" || strings.Contains(p, "post_read_state"):
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"state": map[string]any{
 				"id":            1,
 				"accountId":     100001,
@@ -997,14 +1049,17 @@ func (lb *LocalSocialBackend) HandleChat(w http.ResponseWriter, r *http.Request,
 				"readMessageId": intField(body, len(msgs), "readMessageId"),
 			},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
 	case strings.Contains(p, "read_status"):
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"status": []any{},
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -1016,8 +1071,7 @@ func (lb *LocalSocialBackend) HandleChat(w http.ResponseWriter, r *http.Request,
 				guildOwner = gid
 			}
 		}
-		gs.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"rooms": []any{
 				map[string]any{
 					"id":                1,
@@ -1050,6 +1104,8 @@ func (lb *LocalSocialBackend) HandleChat(w http.ResponseWriter, r *http.Request,
 			"status":   []any{},
 			"messages": msgs,
 		}})
+		gs.mu.Unlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 	}
 }
@@ -1059,7 +1115,10 @@ func (lb *LocalSocialBackend) HandleRanking(w http.ResponseWriter, r *http.Reque
 	gs := lb.gs
 
 	gs.mu.RLock()
-	ud, _ := gs.resultMapLocked()["UserData"].(map[string]any)
+	var ud map[string]any
+	if res := gs.resultMapReadLocked(); res != nil {
+		ud, _ = res["UserData"].(map[string]any)
+	}
 	name := gs.resolvedPlayerNameLocked()
 	charID := strField(ud, "profileCharacterMasterId")
 	if charID == "" {
