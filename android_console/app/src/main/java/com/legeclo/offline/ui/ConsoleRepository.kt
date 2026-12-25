@@ -64,19 +64,28 @@ internal class ConsoleRepository(private val port: Int) {
             "/console/api/translations/sync",
             "{}",
         )
-        is ConsoleAction.ImportTranslation -> {
-            val bytes = resolver.openInputStream(action.uri)?.use { it.readBytes() }
-            if (bytes == null) {
-                null
-            } else {
-                CoreApiClient.postRawBytesWithStatus(
-                    port,
-                    "/console/api/translations/import?layer=community",
-                    bytes,
-                    "application/octet-stream",
-                )
-            }
-        }
+        is ConsoleAction.SaveCommunityTransUrl -> CoreApiClient.postJsonWithStatus(
+            port,
+            "/console/api/translations/config",
+            JSONObject().put("community_trans_url", action.url).toString(),
+        )
+        is ConsoleAction.ImportTranslation -> importTranslationBytes(
+            port = port,
+            resolver = resolver,
+            uri = action.uri,
+            endpoint = "/console/api/translations/import?layer=community",
+        )
+        is ConsoleAction.ImportAiTranslation -> importTranslationBytes(
+            port = port,
+            resolver = resolver,
+            uri = action.uri,
+            endpoint = "/console/api/translations/import_ai",
+        )
+        is ConsoleAction.ClearTranslations -> CoreApiClient.postJsonWithStatus(
+            port,
+            "/console/api/translations/clear",
+            JSONObject().put("layer", action.layer).toString(),
+        )
         else -> null
     }
 
@@ -184,4 +193,19 @@ internal class ConsoleRepository(private val port: Int) {
         )
         return true
     }
+}
+
+private fun importTranslationBytes(
+    port: Int,
+    resolver: ContentResolver,
+    uri: Uri,
+    endpoint: String,
+): CoreApiClient.HttpResult? {
+    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+    return CoreApiClient.postRawBytesWithStatus(
+        port,
+        endpoint,
+        bytes,
+        "application/octet-stream",
+    )
 }

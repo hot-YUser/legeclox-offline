@@ -13,11 +13,39 @@
 
 #include "../hook_common/hook_platform.h"
 
-// ---- 1. Forward all 17 system version.dll exports ----
+// ---- 1. Forward all 17 system version.dll exports (lazy, thread-safe, no LoadLibrary in DllMain) ----
+static HMODULE g_real_version = NULL;
+static INIT_ONCE g_real_ver_once = INIT_ONCE_STATIC_INIT;
+
 #define DEFINE_PROXY(name) \
-    void* orig_##name = NULL; \
+    void* volatile orig_##name = NULL; \
     __attribute__((naked)) void proxy_##name(void) { \
-        __asm__ volatile("jmp *orig_" #name "(%%rip)" ::: "memory"); \
+        __asm__ volatile( \
+            "movq orig_" #name "(%%rip), %%rax\n\t" \
+            "testq %%rax, %%rax\n\t" \
+            "jz 1f\n\t" \
+            "jmp *%%rax\n\t" \
+            "1:\n\t" \
+            "pushq %%rcx\n\t" \
+            "pushq %%rdx\n\t" \
+            "pushq %%r8\n\t" \
+            "pushq %%r9\n\t" \
+            "subq $0x28, %%rsp\n\t" \
+            "call legeclo_ensure_real_version\n\t" \
+            "addq $0x28, %%rsp\n\t" \
+            "popq %%r9\n\t" \
+            "popq %%r8\n\t" \
+            "popq %%rdx\n\t" \
+            "popq %%rcx\n\t" \
+            "movq orig_" #name "(%%rip), %%rax\n\t" \
+            "testq %%rax, %%rax\n\t" \
+            "jz 2f\n\t" \
+            "jmp *%%rax\n\t" \
+            "2:\n\t" \
+            "xorl %%eax, %%eax\n\t" \
+            "ret\n\t" \
+            ::: "memory" \
+        ); \
     }
 
 DEFINE_PROXY(GetFileVersionInfoA)
@@ -38,17 +66,16 @@ DEFINE_PROXY(VerLanguageNameW)
 DEFINE_PROXY(VerQueryValueA)
 DEFINE_PROXY(VerQueryValueW)
 
-static HMODULE g_real_version = NULL;
-
-static void load_real_version(void) {
-    if (g_real_version) return;
+static BOOL CALLBACK init_real_version_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
     wchar_t sysdir[MAX_PATH];
     UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
-    if (n == 0 || n + 16 >= MAX_PATH) return;
+    if (n == 0 || n + 16 >= MAX_PATH) return TRUE;
     wcscat(sysdir, L"\\version.dll");
-    g_real_version = LoadLibraryW(sysdir);
-    if (!g_real_version) return;
-#define LOAD_FN(name) orig_##name = (void*)GetProcAddress(g_real_version, #name)
+    HMODULE h = LoadLibraryW(sysdir);
+    if (!h) return TRUE;
+    g_real_version = h;
+#define LOAD_FN(name) InterlockedExchangePointer((PVOID*)&orig_##name, (PVOID)GetProcAddress(h, #name))
     LOAD_FN(GetFileVersionInfoA);
     LOAD_FN(GetFileVersionInfoByHandle);
     LOAD_FN(GetFileVersionInfoExA);
@@ -67,11 +94,55 @@ static void load_real_version(void) {
     LOAD_FN(VerQueryValueA);
     LOAD_FN(VerQueryValueW);
 #undef LOAD_FN
+    return TRUE;
 }
 
-// ---- 2. Logging & Platform Primitives ----
-static char g_base_dir[512] = {0};
+void __attribute__((noinline, used)) legeclo_ensure_real_version(void) {
+    InitOnceExecuteOnce(&g_real_ver_once, init_real_version_cb, NULL, NULL);
+}
+
+// ---- 2. UTF-8 <-> Wide Helpers, Logging & Platform Primitives ----
+static char g_base_dir[1024] = {0};
 static FILE* g_log = NULL;
+
+static int utf8_to_wide(const char* src, wchar_t* dst, int dst_cnt) {
+    if (!dst || dst_cnt <= 0) return 0;
+    dst[0] = L'\0';
+    if (!src || src[0] == '\0') return 0;
+    int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, dst_cnt);
+    if (n <= 0) {
+        dst[0] = L'\0';
+        return 0;
+    }
+    return n - 1;
+}
+
+static int utf8_to_wide_path(const char* src, wchar_t* dst, int dst_cnt) {
+    int n = utf8_to_wide(src, dst, dst_cnt);
+    if (n <= 0) return 0;
+    for (int i = 0; i < n; i++) {
+        if (dst[i] == L'/') dst[i] = L'\\';
+    }
+    return n;
+}
+
+static int wide_to_utf8(const wchar_t* src, char* dst, int dst_cnt) {
+    if (!dst || dst_cnt <= 0) return 0;
+    dst[0] = '\0';
+    if (!src || src[0] == L'\0') return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, dst_cnt, NULL, NULL);
+    if (n <= 0) {
+        dst[0] = '\0';
+        return 0;
+    }
+    return n - 1;
+}
+
+static FILE* fopen_utf8(const char* path, const wchar_t* mode) {
+    wchar_t wpath[1024];
+    if (!utf8_to_wide_path(path, wpath, 1024)) return NULL;
+    return _wfopen(wpath, mode);
+}
 
 void plat_log(const char* fmt, ...) {
     if (!g_log) return;
@@ -99,7 +170,110 @@ static int patch_bytes(void* addr, const void* data, size_t len) {
     return 1;
 }
 
+// Decode one x86_64 instruction length for <12B short-function safety scanning.
+// Returns: >0 = instruction byte length; -2 = function terminator (RET/RETF/INT3/UD2); 0 = unrecognized.
+static int x64_scan_insn_len(const uint8_t* p) {
+    int idx = 0;
+    int has_66 = 0;
+    int rex = 0;
+    // Consume legacy prefixes
+    for (int k = 0; k < 4; k++) {
+        uint8_t b = p[idx];
+        if (b == 0x66) { has_66 = 1; idx++; }
+        else if (b == 0x67 || b == 0xF2 || b == 0xF3 || b == 0xF0 ||
+                 b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36 || b == 0x64 || b == 0x65) {
+            idx++;
+        } else {
+            break;
+        }
+    }
+    if ((p[idx] & 0xF0) == 0x40) { rex = p[idx++]; }
+    uint8_t op = p[idx++];
+
+    // Function terminators / inter-function padding
+    if (op == 0xC3 || op == 0xC2 || op == 0xCB || op == 0xCA || op == 0xCC) {
+        return -2;
+    }
+    if (op >= 0x50 && op <= 0x5F) return idx; // push/pop r64
+    if (op == 0x90) return idx;               // nop
+    if (op >= 0xB0 && op <= 0xB7) return idx + 1;
+    if (op >= 0xB8 && op <= 0xBF) {
+        return idx + ((rex & 0x08) ? 8 : (has_66 ? 2 : 4));
+    }
+    if ((op >= 0x70 && op <= 0x7F) || op == 0xEB || op == 0x6A || op == 0xA8) return idx + 1;
+    if (op == 0xE8 || op == 0xE9 || op == 0x68 || op == 0xA9) return idx + 4;
+
+    int imm_bytes = -1;
+    int need_modrm = 0;
+    if (op == 0x0F) {
+        uint8_t op2 = p[idx++];
+        if (op2 == 0x0B) return -2; // ud2
+        if (op2 >= 0x80 && op2 <= 0x8F) return idx + 4; // jcc rel32
+        if (op2 == 0x1F || op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
+            op2 == 0x2E || op2 == 0x2F || op2 == 0x57 || op2 == 0xAF ||
+            op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF ||
+            (op2 >= 0x40 && op2 <= 0x4F) || (op2 >= 0x90 && op2 <= 0x9F)) {
+            need_modrm = 1;
+            imm_bytes = 0;
+        } else {
+            return 0;
+        }
+    } else if (op == 0x89 || op == 0x8B || op == 0x85 || op == 0x84 || op == 0x88 || op == 0x8A ||
+               op == 0x8D || op == 0x63 || op == 0x00 || op == 0x01 || op == 0x02 || op == 0x03 ||
+               op == 0x08 || op == 0x09 || op == 0x0A || op == 0x0B || op == 0x20 || op == 0x21 ||
+               op == 0x22 || op == 0x23 || op == 0x28 || op == 0x29 || op == 0x2A || op == 0x2B ||
+               op == 0x30 || op == 0x31 || op == 0x32 || op == 0x33 || op == 0x38 || op == 0x39 ||
+               op == 0x3A || op == 0x3B || op == 0xD1 || op == 0xD3 || op == 0xFE || op == 0xFF) {
+        need_modrm = 1;
+        imm_bytes = 0;
+    } else if (op == 0x80 || op == 0x83 || op == 0xC0 || op == 0xC1 || op == 0xC6 || op == 0x6B) {
+        need_modrm = 1;
+        imm_bytes = 1;
+    } else if (op == 0x81 || op == 0xC7 || op == 0x69) {
+        need_modrm = 1;
+        imm_bytes = has_66 ? 2 : 4;
+    } else if (op == 0xF6 || op == 0xF7) {
+        need_modrm = 1;
+        uint8_t reg_op = (p[idx] >> 3) & 7;
+        if (reg_op == 0 || reg_op == 1) {
+            imm_bytes = (op == 0xF6) ? 1 : (has_66 ? 2 : 4);
+        } else {
+            imm_bytes = 0;
+        }
+    }
+
+    if (!need_modrm || imm_bytes < 0) return 0;
+    uint8_t modrm = p[idx++];
+    uint8_t mod = (modrm >> 6) & 3;
+    uint8_t rm  = modrm & 7;
+    if (mod == 0 && rm == 5) {
+        idx += 4; // RIP-relative disp32 (fine for length scan)
+    } else {
+        if (mod != 3 && rm == 4) {
+            uint8_t sib = p[idx++];
+            if (mod == 0 && (sib & 7) == 5) idx += 4;
+        }
+        if (mod == 1) idx += 1;
+        else if (mod == 2) idx += 4;
+    }
+    return idx + imm_bytes;
+}
+
 int plat_patch_jmp(void* target, void* detour) {
+    if (!target || !detour) return 0;
+    // Guard against overwriting past the end of a <12-byte Win64 leaf/thunk function
+    const uint8_t* orig = (const uint8_t*)target;
+    int off = 0;
+    while (off < 12) {
+        int ilen = x64_scan_insn_len(orig + off);
+        if (ilen == -2) {
+            plat_log("[v6hook] REFUSED 12B patch at %p: function < 12B (0x%02x at +%d)",
+                     target, orig[off], off);
+            return 0;
+        }
+        if (ilen <= 0) break;
+        off += ilen;
+    }
     uint8_t stub[12];
     stub[0] = 0x48; // mov rax, imm64
     stub[1] = 0xB8;
@@ -149,6 +323,7 @@ static int x64_prologue_insn_len(const uint8_t* p) {
 static uint8_t* g_tramp_pool = NULL;
 static size_t   g_tramp_pool_sz = 0;
 static size_t   g_tramp_used = 0;
+static volatile LONG g_tramp_lock = 0;
 
 int plat_patch_hook(void* target, void* detour, void** orig_out) {
     if (!target || !detour || !orig_out) return 0;
@@ -166,9 +341,12 @@ int plat_patch_hook(void* target, void* detour, void** orig_out) {
         stolen += ilen;
     }
 
+    while (InterlockedCompareExchange(&g_tramp_lock, 1, 0) != 0) {}
+
     if (!g_tramp_pool) {
-        void* p = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        void* p = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!p) {
+            InterlockedExchange(&g_tramp_lock, 0);
             plat_log("[v6hook] VirtualAlloc trampoline pool failed");
             return 0;
         }
@@ -177,7 +355,15 @@ int plat_patch_hook(void* target, void* detour, void** orig_out) {
         g_tramp_used = 0;
     }
     if (g_tramp_used + 64 > g_tramp_pool_sz) {
+        InterlockedExchange(&g_tramp_lock, 0);
         plat_log("[v6hook] trampoline pool exhausted");
+        return 0;
+    }
+
+    DWORD old_prot = 0;
+    if (!VirtualProtect(g_tramp_pool, g_tramp_pool_sz, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        InterlockedExchange(&g_tramp_lock, 0);
+        plat_log("[v6hook] VirtualProtect RWX trampoline pool failed err=%lu", GetLastError());
         return 0;
     }
 
@@ -194,6 +380,12 @@ int plat_patch_hook(void* target, void* detour, void** orig_out) {
     memcpy(slot + stolen + 6, &resume_va, 8);
     FlushInstructionCache(GetCurrentProcess(), slot, (size_t)stolen + 14);
 
+    if (!VirtualProtect(g_tramp_pool, g_tramp_pool_sz, PAGE_EXECUTE_READ, &old_prot)) {
+        InterlockedExchange(&g_tramp_lock, 0);
+        plat_log("[v6hook] VirtualProtect RX trampoline pool failed err=%lu", GetLastError());
+        return 0;
+    }
+
     uint8_t patch[32];
     patch[0] = 0x48; // mov rax, imm64
     patch[1] = 0xB8;
@@ -203,9 +395,11 @@ int plat_patch_hook(void* target, void* detour, void** orig_out) {
     patch[11] = 0xE0;
     for (int i = 12; i < stolen; i++) patch[i] = 0x90; // nop padding
     if (!patch_bytes(target, patch, (size_t)stolen)) {
+        InterlockedExchange(&g_tramp_lock, 0);
         return 0;
     }
     g_tramp_used += 64;
+    InterlockedExchange(&g_tramp_lock, 0);
     *orig_out = (void*)slot;
     return 1;
 }
@@ -231,28 +425,70 @@ int plat_patch_ret_void(void* target) {
 }
 
 int plat_file_exists(const char* path) {
-    DWORD a = GetFileAttributesA(path);
+    wchar_t wpath[1024];
+    if (!utf8_to_wide_path(path, wpath, 1024)) return 0;
+    DWORD a = GetFileAttributesW(wpath);
     return (a != INVALID_FILE_ATTRIBUTES) && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 void plat_delete_file(const char* path) {
-    DeleteFileA(path);
+    wchar_t wpath[1024];
+    if (!utf8_to_wide_path(path, wpath, 1024)) return;
+    DeleteFileW(wpath);
 }
 
 void plat_open_console(void) {
-    char url[128];
-    snprintf(url, sizeof(url), "http://127.0.0.1:%d/", g_hcfg.port);
-    ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+    wchar_t wurl[128];
+    swprintf(wurl, 128, L"http://127.0.0.1:%d/", g_hcfg.port);
+    ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+}
+
+static volatile LONG g_wsa_state = 0;
+
+static void ensure_winsock(void) {
+    if (g_wsa_state == 2) return;
+    if (InterlockedCompareExchange(&g_wsa_state, 1, 0) == 0) {
+        WSADATA wd;
+        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) {
+            InterlockedExchange(&g_wsa_state, 2);
+        } else {
+            InterlockedExchange(&g_wsa_state, 0);
+        }
+    } else {
+        while (g_wsa_state == 1) { SwitchToThread(); }
+    }
+}
+
+static int send_all_win(SOCKET s, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        size_t chunk = len - sent;
+        if (chunk > 65536) chunk = 65536;
+        int n = send(s, (const char*)(data + sent), (int)chunk, 0);
+        if (n <= 0) return 0;
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
+static int parse_http_status_code(const char* raw, size_t hdr_len) {
+    size_t p = 0;
+    while (p < hdr_len && raw[p] != ' ' && raw[p] != '\r' && raw[p] != '\n') p++;
+    while (p < hdr_len && raw[p] == ' ') p++;
+    if (p >= hdr_len || raw[p] < '0' || raw[p] > '9') return -1;
+    int sc = 0;
+    while (p < hdr_len && raw[p] >= '0' && raw[p] <= '9') {
+        sc = sc * 10 + (int)(raw[p] - '0');
+        p++;
+    }
+    return sc;
 }
 
 int plat_http_local(const char* method, const char* path, const char* body_json, char* resp_buf, size_t resp_cap) {
-    if (!resp_buf || resp_cap == 0) return -1;
+    if (!method || !path || !resp_buf || resp_cap == 0) return -1;
     resp_buf[0] = '\0';
-    static int wsa_ok = 0;
-    if (!wsa_ok) {
-        WSADATA wd;
-        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) wsa_ok = 1;
-    }
+    ensure_winsock();
+
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return -1;
     DWORD tv = 2000;
@@ -271,10 +507,14 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     size_t blen = body_json ? strlen(body_json) : 0;
     char req[2048];
     int n = snprintf(req, sizeof(req),
-        "%s %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
+        "%s %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
         method, path, g_hcfg.port, blen);
-    if (n > 0) send(s, req, n, 0);
-    if (blen > 0) send(s, body_json, (int)blen, 0);
+    if (n <= 0 || (size_t)n >= sizeof(req) ||
+        !send_all_win(s, (const uint8_t*)req, (size_t)n) ||
+        (blen > 0 && !send_all_win(s, (const uint8_t*)body_json, blen))) {
+        closesocket(s);
+        return -1;
+    }
 
     size_t cap = resp_cap + 2048;
     char* raw = (char*)malloc(cap);
@@ -290,6 +530,11 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
 
     char* body = strstr(raw, "\r\n\r\n");
     if (!body) { free(raw); return -1; }
+    int status = parse_http_status_code(raw, (size_t)(body - raw));
+    if (status < 200 || status >= 300) {
+        free(raw);
+        return -1;
+    }
     body += 4;
     size_t out_len = strlen(body);
     if (out_len >= resp_cap) out_len = resp_cap - 1;
@@ -299,28 +544,12 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     return (int)out_len;
 }
 
-static int send_all_win(SOCKET s, const uint8_t* data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        size_t chunk = len - sent;
-        if (chunk > 65536) chunk = 65536;
-        int n = send(s, (const char*)(data + sent), (int)chunk, 0);
-        if (n <= 0) return 0;
-        sent += (size_t)n;
-    }
-    return 1;
-}
-
 int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, uint8_t** out_body, size_t* out_len) {
     if (out_body) *out_body = NULL;
     if (out_len) *out_len = 0;
     if (!path || (in_len > 0 && !in_body)) return -1;
 
-    static int wsa_bin_ok = 0;
-    if (!wsa_bin_ok) {
-        WSADATA wd;
-        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) wsa_bin_ok = 1;
-    }
+    ensure_winsock();
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return -1;
     DWORD tv = 3000;
@@ -475,8 +704,8 @@ void plat_install_os_hooks(void* app_img) {
 }
 
 // ---- 4. INI Config & Localized Core File Resolver ----
-static wchar_t g_w_data_u3d[MAX_PATH * 2] = {0};
-static wchar_t g_w_global_meta[MAX_PATH * 2] = {0};
+static wchar_t g_w_data_u3d[1024] = {0};
+static wchar_t g_w_global_meta[1024] = {0};
 static int g_logged_u3d = 0;
 static int g_logged_meta = 0;
 
@@ -488,7 +717,7 @@ static void norm_slashes(char* s) {
 
 static void resolve_pc_core_file(const char* folder, const char* filename, wchar_t* out_w, size_t out_cnt) {
     out_w[0] = L'\0';
-    char cand[1024];
+    char cand[1536];
     const char* roots[3] = { g_hcfg.assets_root, g_base_dir, g_hcfg.data_dir };
     const char* fmts[3] = {
         "%s/winr/core_lang/%s/%s",
@@ -498,13 +727,13 @@ static void resolve_pc_core_file(const char* folder, const char* filename, wchar
     for (int i = 0; i < 3; i++) {
         if (!roots[i] || roots[i][0] == '\0') continue;
         snprintf(cand, sizeof(cand), fmts[i], roots[i], folder, filename);
-        for (char* p = cand; *p; p++) if (*p == '/') *p = '\\';
-        if (plat_file_exists(cand)) {
-            int n = MultiByteToWideChar(CP_UTF8, 0, cand, -1, out_w, (int)out_cnt);
-            if (n > 0) {
+        if (utf8_to_wide_path(cand, out_w, (int)out_cnt) > 0) {
+            DWORD a = GetFileAttributesW(out_w);
+            if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
                 plat_log("[v6hook] Localized PC core %s (%s) -> %s", filename, folder, cand);
                 return;
             }
+            out_w[0] = L'\0';
         }
     }
     plat_log("[v6hook] WARN localized PC core %s not found for %s (using JP 5.1.0)", filename, folder);
@@ -517,26 +746,28 @@ static void init_config(HMODULE self) {
     g_hcfg.hide_red_dots = 1;
     g_hcfg.skip_opening_movie = 0;
 
-    char path[MAX_PATH];
-    DWORD len = GetModuleFileNameA(self, path, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        char* slash = strrchr(path, '\\');
-        if (slash) *(slash + 1) = '\0';
-        snprintf(g_base_dir, sizeof(g_base_dir), "%s", path);
+    wchar_t wpath[1024];
+    DWORD wlen = GetModuleFileNameW(self, wpath, 1024);
+    if (wlen > 0 && wlen < 1024) {
+        wchar_t* slash = wcsrchr(wpath, L'\\');
+        wchar_t* fslash = wcsrchr(wpath, L'/');
+        if (fslash && (!slash || fslash > slash)) slash = fslash;
+        if (slash) *(slash + 1) = L'\0';
+        wide_to_utf8(wpath, g_base_dir, (int)sizeof(g_base_dir));
     }
-    char log_path[640];
+    char log_path[1280];
     snprintf(log_path, sizeof(log_path), "%slegeclo_hook.log", g_base_dir);
-    g_log = fopen(log_path, "w");
+    g_log = fopen_utf8(log_path, L"w");
 
     snprintf(g_hcfg.assets_root, sizeof(g_hcfg.assets_root), "%.500sassets", g_base_dir);
     snprintf(g_hcfg.archive_dir, sizeof(g_hcfg.archive_dir), "$LEGECLO_ARCHIVE_DIR");
     snprintf(g_hcfg.data_dir, sizeof(g_hcfg.data_dir), "$LEGECLO_OFFLINE_DIR");
 
-    char ini_path[640];
+    char ini_path[1280];
     snprintf(ini_path, sizeof(ini_path), "%slegeclo_offline.ini", g_base_dir);
-    FILE* f = fopen(ini_path, "r");
+    FILE* f = fopen_utf8(ini_path, L"r");
     if (f) {
-        char line[512];
+        char line[1024];
         while (fgets(line, sizeof(line), f)) {
             char* nl = strpbrk(line, "\r\n");
             if (nl) *nl = '\0';
@@ -562,7 +793,7 @@ static void init_config(HMODULE self) {
     norm_slashes(g_hcfg.assets_root);
     norm_slashes(g_hcfg.archive_dir);
     norm_slashes(g_hcfg.data_dir);
-    snprintf(g_hcfg.local_res_dir, sizeof(g_hcfg.local_res_dir), "%slegeclox_cl_Data/resource", g_base_dir);
+    snprintf(g_hcfg.local_res_dir, sizeof(g_hcfg.local_res_dir), "%.610slegeclox_cl_Data/resource", g_base_dir);
     norm_slashes(g_hcfg.local_res_dir);
 
     plat_log("[v6hook] init dir=%s port=%d lang=%s hide_red_dots=%d skip_op=%d assets=%s archive=%s data=%s",
@@ -573,8 +804,8 @@ static void init_config(HMODULE self) {
     int is_en = (strcmp(g_hcfg.lang, "en") == 0 || strcmp(g_hcfg.lang, "EN") == 0);
     if (is_tw || is_en) {
         const char* folder = is_tw ? "zh-TW" : "en";
-        resolve_pc_core_file(folder, "data.unity3d", g_w_data_u3d, MAX_PATH * 2);
-        resolve_pc_core_file(folder, "global-metadata.dat", g_w_global_meta, MAX_PATH * 2);
+        resolve_pc_core_file(folder, "data.unity3d", g_w_data_u3d, 1024);
+        resolve_pc_core_file(folder, "global-metadata.dat", g_w_global_meta, 1024);
     }
 }
 
@@ -727,19 +958,20 @@ static int install_module_iat_hooks(HMODULE target_mod, int hook_gpa, int hook_f
 }
 
 static int is_game_process(void) {
-    char exe[MAX_PATH];
-    DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return 0;
-    const char* base = strrchr(exe, '\\');
-    base = base ? (base + 1) : exe;
-    return (_stricmp(base, "legeclox_cl.exe") == 0);
+    wchar_t wexe[1024];
+    DWORD n = GetModuleFileNameW(NULL, wexe, 1024);
+    if (n == 0 || n >= 1024) return 0;
+    const wchar_t* base = wcsrchr(wexe, L'\\');
+    const wchar_t* fbase = wcsrchr(wexe, L'/');
+    if (fbase && (!base || fbase > base)) base = fbase;
+    base = base ? (base + 1) : wexe;
+    return (_wcsicmp(base, L"legeclox_cl.exe") == 0);
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
-        load_real_version();
         if (is_game_process()) {
             init_config(hinst);
             HMODULE up = GetModuleHandleW(L"UnityPlayer.dll");

@@ -9,7 +9,18 @@ import (
 	"time"
 )
 
+func writeStaticCORSHeaders(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+}
+
 func (gs *GameState) serveMasterZip(w http.ResponseWriter, r *http.Request) {
+	writeStaticCORSHeaders(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	name := filepath.Base(r.URL.Path)
 	gs.mu.RLock()
 	lang := gs.langKey(gs.Cfg.Language)
@@ -107,26 +118,23 @@ func (gs *GameState) resolveAssetOnDisk(platform, lang, relSlash string) string 
 					return cand
 				}
 			}
-			// 1c. Dev / legacy overlays (transplanted generated/{winr,dgs}_overlay ALWAYS precedes raw archive!)
-			if platKey == "winr" {
-				if dir := gs.CoreFS.DirRoot(); dir != "" {
-					cand := filepath.Join(dir, "generated", "winr_overlay", sub, relFS)
-					if isFile(cand) {
-						return cand
-					}
+			// 1c. Dev / legacy overlays (assets_root -> data_dir/generated/{winr,dgs}_overlay -> archive_dir)
+			ovDir := "winr_overlay"
+			if platKey == "dgs" {
+				ovDir = "dgs_overlay"
+			}
+			if dir := gs.validDataDir(); dir != "" {
+				cand := filepath.Join(dir, "generated", ovDir, sub, relFS)
+				if isFile(cand) {
+					return cand
 				}
-			} else {
-				if dir := gs.CoreFS.DirRoot(); dir != "" {
-					cand := filepath.Join(dir, "generated", "dgs_overlay", sub, relFS)
-					if isFile(cand) {
-						return cand
-					}
+			}
+			if gs.ArchiveDir != "" {
+				cand := filepath.Join(gs.ArchiveDir, sub, relFS)
+				if isFile(cand) {
+					return cand
 				}
-				if gs.ArchiveDir != "" {
-					cand := filepath.Join(gs.ArchiveDir, sub, relFS)
-					if isFile(cand) {
-						return cand
-					}
+				if platKey == "dgs" {
 					ext := strings.ToLower(filepath.Ext(relSlash))
 					if ext != ".spriteatlas" && ext != ".mat" && ext != ".prefab" {
 						if lang == "en" {
@@ -177,27 +185,46 @@ func (gs *GameState) resolveAssetOnDisk(platform, lang, relSlash string) string 
 		}
 	}
 
-	// 4. Fallback for TW/EN-exclusive gacha banners when running in ja
+	// 4. Fallback for TW/EN-exclusive gacha banners when running in ja (or en missing a TW-only banner)
+	// Order: assets_root -> data_dir/generated/{winr,dgs}_overlay -> archive_dir
 	if strings.HasPrefix(relSlash, "ui/gacha/banner/") {
 		if gs.AssetsRoot != "" {
-			if cand := filepath.Join(gs.AssetsRoot, platKey, "tw_overlay", relFS); isFile(cand) {
-				return cand
+			for _, cand := range []string{
+				filepath.Join(gs.AssetsRoot, platKey, relFS),
+				filepath.Join(gs.AssetsRoot, platKey, "tw_overlay", relFS),
+				filepath.Join(gs.AssetsRoot, platKey, "en_overlay", relFS),
+			} {
+				if isFile(cand) {
+					return cand
+				}
 			}
 		}
-		if dir := gs.CoreFS.DirRoot(); dir != "" {
+		if dir := gs.validDataDir(); dir != "" {
 			ovDir := "winr_overlay"
 			if platKey == "dgs" {
 				ovDir = "dgs_overlay"
 			}
-			if cand := filepath.Join(dir, "generated", ovDir, "tw_overlay", relFS); isFile(cand) {
-				return cand
+			for _, cand := range []string{
+				filepath.Join(dir, "generated", ovDir, "tw_overlay", relFS),
+				filepath.Join(dir, "generated", ovDir, "en_overlay", relFS),
+			} {
+				if isFile(cand) {
+					return cand
+				}
 			}
 		}
-		if platKey == "dgs" && gs.ArchiveDir != "" {
-			for _, cand := range []string{
+		if gs.ArchiveDir != "" {
+			archCands := []string{
 				filepath.Join(gs.ArchiveDir, "tw_overlay", relFS),
-				filepath.Join(gs.ArchiveDir, "android_tw_union", "data", relFS),
-			} {
+				filepath.Join(gs.ArchiveDir, "en_overlay", relFS),
+			}
+			if platKey == "dgs" {
+				archCands = append(archCands,
+					filepath.Join(gs.ArchiveDir, "android_tw_union", "data", relFS),
+					filepath.Join(gs.ArchiveDir, "android_en", "data", relFS),
+				)
+			}
+			for _, cand := range archCands {
 				if isFile(cand) {
 					return cand
 				}
@@ -208,6 +235,11 @@ func (gs *GameState) resolveAssetOnDisk(platform, lang, relSlash string) string 
 }
 
 func (gs *GameState) serveAssets(w http.ResponseWriter, r *http.Request) {
+	writeStaticCORSHeaders(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	// URL format: /assets/{platform}/{relPath...}
 	trimmed := strings.TrimPrefix(r.URL.Path, "/assets/")
 	parts := strings.SplitN(trimmed, "/", 2)
@@ -302,6 +334,11 @@ func miscContentType(rel string) string {
 }
 
 func (gs *GameState) serveMisc(w http.ResponseWriter, r *http.Request) {
+	writeStaticCORSHeaders(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	relSlash := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+strings.TrimPrefix(r.URL.Path, "/misc/"))), "/")
 	relFS := filepath.FromSlash(relSlash)
 	gs.mu.RLock()
@@ -374,7 +411,31 @@ func (gs *GameState) serveMisc(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("<!doctype html><html><body style='font-family:sans-serif;padding:24px'><h3>Legend Clover X v6.0.0 Offline</h3></body></html>"))
 }
 
+func renderOfflineNotificationFallbackHTML(lang string) []byte {
+	var htmlLang, title, msg string
+	switch lang {
+	case "zh-TW":
+		htmlLang = "zh-Hant"
+		title = "離線公告尚未下載"
+		msg = "此公告頁面包含於基礎資源包（common-core.lcpack）中。請開啟離線控制台下載基礎資源包後重新檢視。"
+	case "en":
+		htmlLang = "en"
+		title = "Offline Announcement Not Downloaded"
+		msg = "This announcement is packaged in the base asset pack (common-core.lcpack). Please download the base asset packs in the Offline Console and reopen."
+	default:
+		htmlLang = "ja"
+		title = "オフラインお知らせ未ダウンロード"
+		msg = "このお知らせは基本アセットパック（common-core.lcpack）に含まれています。オフラインコンソールから基本パックをダウンロードしてから再度開いてください。"
+	}
+	return []byte(`<!doctype html><html lang="` + htmlLang + `"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>` + title + `</title><style>body{margin:0;padding:24px;background:#f6f7f9;color:#222;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft JhengHei","Hiragino Sans",sans-serif;line-height:1.6}.card{max-width:560px;margin:24px auto;padding:20px 24px;background:#fff;border:1px solid #e2e6ec;border-radius:12px}h1{margin:0 0 10px;font-size:18px;color:#1b2430}p{margin:0;font-size:14px;color:#4a5568}</style></head><body><div class="card"><h1>` + title + `</h1><p>` + msg + `</p></div></body></html>`)
+}
+
 func (gs *GameState) serveNotification(w http.ResponseWriter, r *http.Request) {
+	writeStaticCORSHeaders(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	relSlash := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+strings.TrimPrefix(r.URL.Path, "/notification/"))), "/")
 	gs.mu.RLock()
 	reqLang := gs.langKey(gs.Cfg.Language)
@@ -448,6 +509,13 @@ func (gs *GameState) serveNotification(w http.ResponseWriter, r *http.Request) {
 	// CoreDataFS embedded JP notifications (bundled in core_data.zip & APK assets/offline_notification/jp_notifications/)
 	if raw, err := gs.CoreFS.ReadFile("notification", "jp_notifications/"+relSlash); err == nil {
 		serveNotifBytes(raw)
+		return
+	}
+	if isHTML {
+		gs.addLog(r.Method, r.URL.Path+" (offline-fallback)", 200)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(renderOfflineNotificationFallbackHTML(reqLang))
 		return
 	}
 	gs.addLog(r.Method, r.URL.Path, 404)

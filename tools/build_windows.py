@@ -3,6 +3,7 @@
 
 import argparse
 import gzip
+import hashlib
 import os
 import shutil
 import subprocess
@@ -91,7 +92,7 @@ def build_core_data_zip(out_zip: Path):
             zf.write(s_dir / fn, f"offline_seed/{fn}")
         for suf in ("ja", "zh_tw", "en"):
             raw = (s_dir / f"master_load_{suf}.json").read_bytes()
-            gz = gzip.compress(raw, compresslevel=6)
+            gz = gzip.compress(raw, compresslevel=6, mtime=0)
             zf.writestr(
                 zipfile.ZipInfo(f"offline_seed/master_load_{suf}.json.gz"),
                 gz,
@@ -99,7 +100,7 @@ def build_core_data_zip(out_zip: Path):
             )
         ratios_p = s_dir / "gacha_ratios_bundle.json"
         if ratios_p.is_file():
-            gz = gzip.compress(ratios_p.read_bytes(), compresslevel=6)
+            gz = gzip.compress(ratios_p.read_bytes(), compresslevel=6, mtime=0)
             zf.writestr(
                 zipfile.ZipInfo("offline_seed/gacha_ratios_bundle.json.gz"),
                 gz,
@@ -158,17 +159,34 @@ def build_core_data_zip(out_zip: Path):
     print(f"[win] Packed {out_zip} ({out_zip.stat().st_size:,} B)", flush=True)
 
 
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _safe_copy_file(src: Path, dst: Path):
+    """Copy src -> dst without preserving hard links to the archive (avoids shared writable inodes)."""
+    if dst.is_file():
+        st = dst.stat()
+        if st.st_nlink > 1:
+            dst.unlink()
+        elif st.st_size == src.stat().st_size and _file_sha256(dst) == _file_sha256(src):
+            return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+
+
 def sync_runtime_files(out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Top-level game binaries
+    # Top-level game binaries (never hard-linked to archive)
     for fn in ("baselib.dll", "GameAssembly.dll", "legeclox_cl.exe", "UnityCrashHandler64.exe", "UnityPlayer.dll"):
-        dst = out_dir / fn
-        src = PC_SRC / fn
-        if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
-            shutil.copy2(src, dst)
+        _safe_copy_file(PC_SRC / fn, out_dir / fn)
 
     # Freshly compiled version.dll
-    shutil.copy2(REPO / "windows_hook" / "version.dll", out_dir / "version.dll")
+    _safe_copy_file(REPO / "windows_hook" / "version.dll", out_dir / "version.dll")
 
     # Remove legacy locales/ runtime UI dict directory if present
     stale_locales = out_dir / "locales"
@@ -181,13 +199,11 @@ def sync_runtime_files(out_dir: Path):
     dst_data.mkdir(parents=True, exist_ok=True)
 
     for fn in ("app.info", "boot.config", "RuntimeInitializeOnLoads.json", "ScriptingAssemblies.json"):
-        shutil.copy2(src_data / fn, dst_data / fn)
+        _safe_copy_file(src_data / fn, dst_data / fn)
 
     # Verbatim JP 5.1.0 data.unity3d (TW/EN cores switched via version.dll IAT VFS hook)
     jp_u3d = REPO / "generated" / "core_lang" / "pc" / "ja" / "data.unity3d"
-    dst_u3d = dst_data / "data.unity3d"
-    if not dst_u3d.is_file() or dst_u3d.stat().st_size != jp_u3d.stat().st_size:
-        shutil.copy2(jp_u3d, dst_u3d)
+    _safe_copy_file(jp_u3d, dst_data / "data.unity3d")
 
     for sub in ("il2cpp_data", "Plugins", "Resources", "StreamingAssets"):
         dst_sub = dst_data / sub
@@ -196,11 +212,13 @@ def sync_runtime_files(out_dir: Path):
         if not dst_sub.is_dir():
             shutil.copytree(src_data / sub, dst_sub, symlinks=False)
 
-    # Purge any leftover test caches or saves in staging output
+    # Purge any leftover test caches, WebView2 profiles, resource overlays, ini, or saves in staging output
     for stale in (
         dst_data / "cache",
         dst_data / "PlayerPrefs",
         dst_data / "user_data",
+        dst_data / "resource",
+        out_dir / "legeclox_cl.exe.WebView2",
         out_dir / "save_data",
         out_dir / "legeclo_hook.log",
         out_dir / "legeclo_offline.ini",

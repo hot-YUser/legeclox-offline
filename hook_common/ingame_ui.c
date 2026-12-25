@@ -4200,7 +4200,7 @@ static void* create_adv_ai_badge_go(void* uiview, void* win_go) {
                 if (g_mi_tmp_set_fmax)  { float f = 14.0f; invoke_1(g_mi_tmp_set_fmax, tmp, &f); }
                 if (g_mi_tmp_set_ovf)   { int32_t m = 0; invoke_1(g_mi_tmp_set_ovf, tmp, &m); }
                 if (g_mi_tmp_set_align) { int32_t al = 514; invoke_1(g_mi_tmp_set_align, tmp, &al); } // TextAlignmentOptions.Center
-                if (g_mi_tmp_set_text)  { invoke_1(g_mi_tmp_set_text, tmp, p_string_new("AI \xE6\xA9\x9F\xE7\xBF\xBB")); }
+                if (g_mi_tmp_set_text)  { invoke_1(g_mi_tmp_set_text, tmp, p_string_new(is_en_lang() ? "AI MT" : "AI \xE6\xA9\x9F\xE7\xBF\xBB")); }
             }
         }
     }
@@ -4261,14 +4261,32 @@ static void hook_AdvUIView_setMessageText(void* self, void* text, void* method) 
 }
 
 static void hook_AdvLogNodeView_setMessage(void* self, void* text, void* method) {
-    static const uint16_t k_log_ai_prefix[7] = {
+    static const uint16_t k_log_ai_prefix_tw[7] = {
         '[', 'A', 'I', 0x6A5F, 0x7FFB, ']', ' ' // "[AI機翻] "
     };
+    static const uint16_t k_log_ai_prefix_en[8] = {
+        '[', 'A', 'I', ' ', 'M', 'T', ']', ' ' // "[AI MT] "
+    };
     int is_ai = 0;
-    void* clean_text = process_adv_sentinel_str(text, k_log_ai_prefix, 7, &is_ai);
+    void* clean_text = is_en_lang()
+        ? process_adv_sentinel_str(text, k_log_ai_prefix_en, 8, &is_ai)
+        : process_adv_sentinel_str(text, k_log_ai_prefix_tw, 7, &is_ai);
     if (p_orig_adv_log_set_msg) {
         p_orig_adv_log_set_msg(self, clean_text, method);
     }
+}
+
+// ---- 9b. MissionUseCase+<>c.<GetLimitedMissionPageInfoList>b__13_3 (ICF-guarded) ----
+static void* g_cls_mission_c = NULL;
+
+static uint8_t hook_MissionUseCase_b13_3(void* self, void* item, void* method) {
+    (void)method;
+    if (self && g_cls_mission_c && p_object_get_class &&
+        p_object_get_class(self) == g_cls_mission_c) {
+        return 1;
+    }
+    // MSVC /OPT:ICF peer fallback (SkillEffectSolutionOrderModule+<>c.<CheckEffectTrigger>b__17_4 / b__17_7):
+    return (item && (*(uint8_t*)((uint8_t*)item + 0x41) == 0)) ? 1 : 0;
 }
 
 // ---- 10. Installer Entry Point (called synchronously inside hook_common_install_all) ----
@@ -4917,8 +4935,8 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
                 if (nn && strcmp(nn, "<>c") == 0) {
                     void* m3 = p_class_get_method_from_name(ncls, "<GetLimitedMissionPageInfoList>b__13_3", 1);
                     if (m3 && *(void**)m3) {
-                        plat_patch_ret1(*(void**)m3);
-                        patched_lm_keep = 1;
+                        g_cls_mission_c = ncls;
+                        patched_lm_keep = plat_patch_jmp(*(void**)m3, (void*)hook_MissionUseCase_b13_3);
                     }
                     break;
                 }

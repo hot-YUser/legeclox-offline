@@ -255,6 +255,7 @@ data class ConsoleHostCallbacks(
     val onExportSlot: (String) -> Unit,
     val onImportSlot: (String) -> Unit,
     val onImportTranslation: () -> Unit,
+    val onImportAiTranslation: () -> Unit,
     val onGameLanguageChanged: (String) -> Unit,
 )
 
@@ -275,8 +276,11 @@ sealed interface ConsoleAction {
     data object CancelPackDownload : ConsoleAction
     data class SetTranslationMode(val mode: String) : ConsoleAction
     data object SyncTranslations : ConsoleAction
+    data class SaveCommunityTransUrl(val url: String) : ConsoleAction
     data object RefreshTranslations : ConsoleAction
     data class ImportTranslation(val uri: Uri) : ConsoleAction
+    data class ImportAiTranslation(val uri: Uri) : ConsoleAction
+    data class ClearTranslations(val layer: String) : ConsoleAction
     data class MutateSave(val op: String, val params: JSONObject, val autoUnlock: Boolean) : ConsoleAction
     data object UndoSaveEdit : ConsoleAction
 }
@@ -414,8 +418,8 @@ internal object ConsoleJsonParser {
         }
         return PacksStatus(
             state = obj.optString("state", "idle"),
-            currentPack = obj.optString("current_pack", ""),
-            doneBytes = obj.optLong("done_bytes", 0L),
+            currentPack = obj.optString("active_pack", ""),
+            doneBytes = obj.optLong("downloaded_bytes", 0L),
             totalBytes = obj.optLong("total_bytes", 0L),
             packs = list,
         )

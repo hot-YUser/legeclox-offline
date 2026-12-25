@@ -168,9 +168,11 @@ func readLcpackIndexFromFile(f *os.File) (*LcpackIndex, error) {
 }
 
 // VerifyFileSHA256 checks expectedHex against the file's SHA-256 (case-insensitive).
+// Empty expectedHex is rejected so manifests cannot silently bypass integrity verification.
 func VerifyFileSHA256(filePath, expectedHex string) error {
+	expectedHex = strings.TrimSpace(expectedHex)
 	if expectedHex == "" {
-		return nil
+		return errors.New("sha256 expected hash is empty")
 	}
 	f, err := os.Open(filePath)
 	if err != nil {

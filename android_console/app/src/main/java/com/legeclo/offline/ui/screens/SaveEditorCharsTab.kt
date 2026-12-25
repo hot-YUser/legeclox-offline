@@ -7,10 +7,8 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -19,17 +17,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -37,24 +32,29 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.legeclo.offline.ui.model.ConsoleUiState
 import com.legeclo.offline.ui.model.EditorCatalogData
 import com.legeclo.offline.ui.model.EditorCharMeta
-import com.legeclo.offline.ui.model.OwnedCharState
 import com.legeclo.offline.ui.model.SaveInspector
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
 private const val MAX_VISIBLE_CHARS = 60
 private const val MAX_STARS = 6
-private const val MAX_FAVORABILITY = 15
+private const val MAX_FAVORABILITY = 20
 private const val MAX_BOARD_STAGE = 4
 private const val MAX_CLASS_LEVEL = 4
 
-private val EraVersionPresets = listOf("1.0.0", "2.0.0", "3.0.0", "4.0.0", "5.1.0")
+private val EraVersionPresets = listOf(
+    "1.15.0" to "editor_ver_v1_early",
+    "1.99.9" to "editor_ver_v1_all",
+    "2.99.9" to "editor_ver_v2",
+    "3.99.9" to "editor_ver_v3",
+    "4.3.0" to "editor_ver_v43",
+    "5.1.0" to "editor_ver_v51",
+)
 
 private fun filterCatalogChars(catalog: EditorCatalogData?, query: String): List<EditorCharMeta> {
     val q = query.trim().lowercase()
@@ -166,14 +166,14 @@ private fun BatchAcquireCard(uiState: ConsoleUiState, insp: SaveInspector, onMut
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                EraVersionPresets.forEach { ver ->
+                EraVersionPresets.forEach { (ver, labelKey) ->
                     FilterChip(
                         selected = false,
                         onClick = {
                             val p = JSONObject().put("acquire", "by_version").put("max_version", ver)
                             onMutate("batch_characters", p, false)
                         },
-                        label = { Text("≤ v$ver") },
+                        label = { Text(uiState.t(labelKey, "≤ v$ver")) },
                     )
                 }
             }
@@ -237,119 +237,66 @@ private fun BatchGatedUpgradesSection(uiState: ConsoleUiState, insp: SaveInspect
     val boardRule = insp.unlocks["support_board"]
     val clsRule = insp.unlocks["class_up"]
 
-    if (boardRule != null && !boardRule.unlocked) {
-        LockedGateBanner(
-            uiState = uiState,
-            rule = boardRule,
-            onAutoUnlock = {
-                onMutate("batch_characters", JSONObject().put("training_board", MAX_BOARD_STAGE), true)
-            },
-        )
-    } else {
-        EditorLabeledSlider(
-            label = "${uiState.t("editor_char_board", "強化盤")}: ${board.roundToInt()}",
-            value = board,
-            range = 0f..MAX_BOARD_STAGE.toFloat(),
-            onValueChange = { board = it },
-        )
-        FilledTonalButton(
-            onClick = {
-                onMutate("batch_characters", JSONObject().put("training_board", board.roundToInt()), false)
-            },
-        ) { Text(uiState.t("btn_apply", "套用")) }
-    }
-
-    HorizontalDivider()
-
-    if (clsRule != null && !clsRule.unlocked) {
-        LockedGateBanner(
-            uiState = uiState,
-            rule = clsRule,
-            onAutoUnlock = {
-                onMutate("batch_characters", JSONObject().put("class_level", MAX_CLASS_LEVEL), true)
-            },
-        )
-    } else {
-        EditorLabeledSlider(
-            label = "${uiState.t("editor_char_class", "大師職階")}: ${cls.roundToInt()}",
-            value = cls,
-            range = 0f..MAX_CLASS_LEVEL.toFloat(),
-            onValueChange = { cls = it },
-        )
-        FilledTonalButton(
-            onClick = {
-                onMutate("batch_characters", JSONObject().put("class_level", cls.roundToInt()), false)
-            },
-        ) { Text(uiState.t("btn_apply", "套用")) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (boardRule != null && !boardRule.unlocked) {
+            LockedGateBanner(
+                uiState = uiState,
+                rule = boardRule,
+                onAutoUnlock = {
+                    onMutate("batch_characters", JSONObject().put("training_board", MAX_BOARD_STAGE), true)
+                },
+            )
+        } else {
+            EditorLabeledSlider(
+                label = "${uiState.t("editor_char_board", "強化盤")}: ${board.roundToInt()}",
+                value = board,
+                range = 0f..MAX_BOARD_STAGE.toFloat(),
+                onValueChange = { board = it },
+            )
+            FilledTonalButton(
+                onClick = {
+                    onMutate("batch_characters", JSONObject().put("training_board", board.roundToInt()), false)
+                },
+            ) { Text(uiState.t("btn_apply", "套用")) }
+        }
+        HorizontalDivider()
+        if (clsRule != null && !clsRule.unlocked) {
+            LockedGateBanner(
+                uiState = uiState,
+                rule = clsRule,
+                onAutoUnlock = {
+                    onMutate("batch_characters", JSONObject().put("class_level", MAX_CLASS_LEVEL), true)
+                },
+            )
+        } else {
+            EditorLabeledSlider(
+                label = "${uiState.t("editor_char_class", "大師職階")}: ${cls.roundToInt()}",
+                value = cls,
+                range = 0f..MAX_CLASS_LEVEL.toFloat(),
+                onValueChange = { cls = it },
+            )
+            FilledTonalButton(
+                onClick = {
+                    onMutate("batch_characters", JSONObject().put("class_level", cls.roundToInt()), false)
+                },
+            ) { Text(uiState.t("btn_apply", "套用")) }
+        }
+        HorizontalDivider()
+        BatchEngageRow(uiState = uiState, onMutate = onMutate)
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SingleCharacterSheet(
-    uiState: ConsoleUiState,
-    insp: SaveInspector,
-    meta: EditorCharMeta,
-    owned: OwnedCharState?,
-    onDismiss: () -> Unit,
-    onApply: (JSONObject, Boolean) -> Unit,
-) {
-    val cap = insp.charLevelCap.coerceAtLeast(1)
-    var lv by remember(meta.id) { mutableFloatStateOf((owned?.level ?: cap).coerceIn(1, cap).toFloat()) }
-    var stars by remember(meta.id) { mutableFloatStateOf((owned?.breakLimit ?: MAX_STARS).toFloat()) }
-    var fav by remember(meta.id) { mutableFloatStateOf((owned?.favorability ?: MAX_FAVORABILITY).toFloat()) }
-    var engaged by remember(meta.id) { mutableStateOf(owned?.engaged ?: false) }
-
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(meta.localizedName(uiState.status.config.language), style = MaterialTheme.typography.titleLarge)
-            Text("${meta.id} · v${meta.ver}", style = MaterialTheme.typography.bodySmall)
-            EditorLabeledSlider(
-                label = "${uiState.t("editor_char_level", "角色等級")}: Lv.${lv.roundToInt()}",
-                value = lv,
-                range = 1f..cap.toFloat(),
-                onValueChange = { lv = it },
-            )
-            EditorLabeledSlider(
-                label = "${uiState.t("editor_char_break_limit", "星級")}: ★${stars.roundToInt()}",
-                value = stars,
-                range = 1f..MAX_STARS.toFloat(),
-                onValueChange = { stars = it },
-            )
-            EditorLabeledSlider(
-                label = "${uiState.t("editor_char_fav", "好感度")}: Lv.${fav.roundToInt()}",
-                value = fav,
-                range = 1f..MAX_FAVORABILITY.toFloat(),
-                onValueChange = { fav = it },
-            )
-            if (meta.engageable) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(uiState.t("editor_char_engage", "婚約狀態"), style = MaterialTheme.typography.titleSmall)
-                    Switch(checked = engaged, onCheckedChange = { engaged = it })
-                }
-            }
-            Button(
-                onClick = {
-                    val p = JSONObject()
-                        .put("character_id", meta.id)
-                        .put("level", lv.roundToInt())
-                        .put("break_limit", stars.roundToInt())
-                        .put("favorability", fav.roundToInt())
-                    if (meta.engageable) p.put("engage", engaged)
-                    onApply(p, false)
-                },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text(uiState.t("editor_char_add_edit", "取得並編輯")) }
-            Spacer(Modifier.height(16.dp))
+private fun BatchEngageRow(uiState: ConsoleUiState, onMutate: SaveMutateCallback) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(uiState.t("editor_char_engage", "婚約狀態"), style = MaterialTheme.typography.labelLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(
+                onClick = { onMutate("batch_characters", JSONObject().put("engage", true), false) },
+            ) { Text(uiState.t("btn_engage_all", "可婚約全開 (244)")) }
+            OutlinedButton(
+                onClick = { onMutate("batch_characters", JSONObject().put("engage", false), false) },
+            ) { Text(uiState.t("btn_engage_none", "全部取消")) }
         }
     }
 }

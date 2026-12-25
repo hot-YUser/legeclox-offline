@@ -65,7 +65,7 @@ func (gs *GameState) tryForwardRemote(w http.ResponseWriter, r *http.Request, ba
 			req.Header.Set(h, v)
 		}
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := NewOutboundHTTPClient(15*time.Second, false)
 	resp, err := client.Do(req)
 	if err != nil {
 		return false

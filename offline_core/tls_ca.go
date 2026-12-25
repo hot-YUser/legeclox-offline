@@ -13,16 +13,16 @@ import (
 )
 
 var (
-	httpClientOnce sync.Once
-	sharedClient   *http.Client
+	rootCAPoolOnce sync.Once
+	rootCAPool     *x509.CertPool
+
+	transportOnce         sync.Once
+	transportNoCompress   *http.Transport
+	transportWithCompress *http.Transport
 )
 
-// newDownloadHTTPClient returns a high-throughput HTTP client whose TLS root pool
-// also loads Android 14+ APEX Conscrypt CA bundles (/apex/com.android.conscrypt/cacerts)
-// alongside standard OS roots so HTTPS downloads from GitHub Releases work reliably
-// on every Android 10-16 and Windows host.
-func getDownloadHTTPClient() *http.Client {
-	httpClientOnce.Do(func() {
+func sharedRootCAPool() *x509.CertPool {
+	rootCAPoolOnce.Do(func() {
 		pool, err := x509.SystemCertPool()
 		if err != nil || pool == nil {
 			pool = x509.NewCertPool()
@@ -46,23 +46,48 @@ func getDownloadHTTPClient() *http.Client {
 				}
 			}
 		}
-		tr := &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   15 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSClientConfig:       &tls.Config{RootCAs: pool},
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   16,
-			IdleConnTimeout:       60 * time.Second,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-			DisableCompression:    true, // .lcpack payloads are pre-compressed media/LZ4
-		}
-		sharedClient = &http.Client{
-			Transport: tr,
-		}
+		rootCAPool = pool
 	})
-	return sharedClient
+	return rootCAPool
+}
+
+func newSharedTransport(disableCompression bool) *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSClientConfig:       &tls.Config{RootCAs: sharedRootCAPool()},
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableCompression:    disableCompression,
+	}
+}
+
+// NewOutboundHTTPClient returns an HTTP client backed by a shared connection pool
+// whose TLS root pool loads Android 14+ APEX Conscrypt CA bundles alongside OS roots.
+// Pass disableCompression=true for pre-compressed binary artifacts (.lcpack, .lctrans.gz)
+// and disableCompression=false for standard JSON/API requests.
+func NewOutboundHTTPClient(timeout time.Duration, disableCompression bool) *http.Client {
+	transportOnce.Do(func() {
+		transportNoCompress = newSharedTransport(true)
+		transportWithCompress = newSharedTransport(false)
+	})
+	tr := transportWithCompress
+	if disableCompression {
+		tr = transportNoCompress
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+}
+
+// getDownloadHTTPClient returns a high-throughput HTTP client for large .lcpack downloads.
+func getDownloadHTTPClient() *http.Client {
+	return NewOutboundHTTPClient(0, true)
 }

@@ -52,6 +52,14 @@ class OfflineConsoleActivity : ComponentActivity() {
         }
     }
 
+    private val importAiTranslationLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.dispatch(ConsoleAction.ImportAiTranslation(uri))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -64,6 +72,7 @@ class OfflineConsoleActivity : ComponentActivity() {
             onExportSlot = ::startExportSlot,
             onImportSlot = ::startImportSlot,
             onImportTranslation = ::startImportTranslation,
+            onImportAiTranslation = ::startImportAiTranslation,
             onGameLanguageChanged = ::changeGameLanguage,
         )
 
@@ -120,6 +129,10 @@ class OfflineConsoleActivity : ComponentActivity() {
 
     private fun startImportTranslation() {
         importTranslationLauncher.launch(arrayOf("*/*"))
+    }
+
+    private fun startImportAiTranslation() {
+        importAiTranslationLauncher.launch(arrayOf("*/*"))
     }
 
     private fun changeGameLanguage(langCode: String) {

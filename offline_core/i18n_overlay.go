@@ -2455,11 +2455,42 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 		if mgr != nil {
 			mgr.Reload(lang)
 		}
+		gs.PurgeStaleCachedOverlayFiles("")
 		// Warm / verify overlay master cache synchronously when switching into an active overlay mode
 		if lang != "ja" && normMode != "official" {
 			_, _, _, _ = gs.GetOrBuildOverlayMasterZip(lang)
 		}
 		writeJSON(w, http.StatusOK, gs.TranslationStatus())
+
+	case "/console/api/translations/config":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			CommunityTransURL string `json:"community_trans_url"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_JSON"})
+			return
+		}
+		urlVal := strings.TrimSpace(req.CommunityTransURL)
+		gs.mu.Lock()
+		if urlVal == "" {
+			gs.Cfg.CommunityTransURL = ""
+			gs.Cfg.CommunityTransURLCleared = true
+		} else {
+			gs.Cfg.CommunityTransURL = urlVal
+			gs.Cfg.CommunityTransURLCleared = false
+		}
+		_ = gs.saveConfigLocked()
+		cfgCopy := gs.Cfg
+		gs.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"config":       cfgCopy,
+			"translations": gs.TranslationStatus(),
+		})
 
 	case "/console/api/translations/sync":
 		if r.Method != http.MethodPost {
@@ -2492,7 +2523,7 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 			return
 		}
 
-		client := &http.Client{Timeout: 30 * time.Second}
+		client := NewOutboundHTTPClient(30*time.Second, true)
 		resp, err := client.Get(syncURL)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "SYNC_FETCH_FAILED", "detail": err.Error()})
@@ -2547,13 +2578,19 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 		gs.mu.Lock()
 		if strings.TrimSpace(req.URL) != "" {
 			gs.Cfg.CommunityTransURL = syncURL
+			gs.Cfg.CommunityTransURLCleared = false
 			_ = gs.saveConfigLocked()
 		}
+		tMode := gs.Cfg.TranslationMode
 		gs.invalidateTranslationCachesLocked()
 		gs.mu.Unlock()
 
 		if mgr != nil {
 			mgr.Reload(lang)
+		}
+		gs.PurgeStaleCachedOverlayFiles("")
+		if lang != "ja" && tMode != "official" {
+			_, _, _, _ = gs.GetOrBuildOverlayMasterZip(lang)
 		}
 		writeJSON(w, http.StatusOK, gs.TranslationStatus())
 
@@ -2576,162 +2613,234 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_LAYER"})
 			return
 		}
+		gs.handleTranslationImport(w, r, targetIsAI, false)
 
-		gs.mu.RLock()
-		lang := gs.langKey(gs.Cfg.Language)
-		saveDir := gs.SaveDir
-		mgr := gs.I18n
-		gs.mu.RUnlock()
-
-		if lang == "ja" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LANGUAGE_NOT_SUPPORTED"})
+	case "/console/api/translations/import_ai":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 			return
 		}
+		gs.handleTranslationImport(w, r, true, true)
 
-		raw, err := readUploadPayload(r, 64<<20)
-		if err != nil || len(raw) == 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "EMPTY_OR_INVALID_UPLOAD"})
+	case "/console/api/translations/clear":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 			return
 		}
-
-		jsonBytes := raw
-		if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-			gr, err := gzip.NewReader(bytes.NewReader(raw))
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_GZIP"})
-				return
-			}
-			unpacked, err := io.ReadAll(io.LimitReader(gr, 128<<20))
-			_ = gr.Close()
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_GZIP"})
-				return
-			}
-			jsonBytes = unpacked
+		var req struct {
+			Layer string `json:"layer"`
 		}
-
-		var probe struct {
-			Schema string `json:"schema"`
-		}
-		if err := json.Unmarshal(jsonBytes, &probe); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_JSON"})
 			return
 		}
-
-		prefix := "community"
-		if targetIsAI {
-			prefix = "ai"
-		}
-		dstPath := filepath.Join(saveDir, "translations", prefix+"_"+langToPackSuffix(lang)+".lctrans.gz")
-
-		switch probe.Schema {
-		case "legeclo_pack_v1":
-			pack, err := decodePackBytes(jsonBytes)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_PACK", "detail": err.Error()})
-				return
-			}
-			if targetIsAI {
-				if !isAILayer(pack.Layer) {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LAYER_MISMATCH"})
-					return
-				}
-			} else {
-				if !isHumanLayer(pack.Layer) {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LAYER_MISMATCH_AI_REJECTED"})
-					return
-				}
-			}
-			if pack.Lang != "" && normalizeLang(pack.Lang) != lang {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LANG_MISMATCH"})
-				return
-			}
-			pack.recomputeStats()
-			gzBytes, err := encodePackGzip(pack)
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ENCODE_FAILED"})
-				return
-			}
-			if err := writeAtomic(dstPath, gzBytes); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "WRITE_FAILED", "detail": err.Error()})
-				return
-			}
-
-		case "legeclo_trans_v1":
-			var doc singleTransFile
-			if err := json.Unmarshal(jsonBytes, &doc); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_TRANS_FILE"})
-				return
-			}
-			if targetIsAI {
-				if !isAILayer(doc.Layer) {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LAYER_MISMATCH"})
-					return
-				}
-			} else {
-				if !isHumanLayer(doc.Layer) {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LAYER_MISMATCH_AI_REJECTED"})
-					return
-				}
-			}
-			if doc.Lang != "" && normalizeLang(doc.Lang) != lang {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LANG_MISMATCH"})
-				return
-			}
-
-			var targetPack *TranslationPack
-			if existingRaw, err := os.ReadFile(dstPath); err == nil {
-				if existing, err2 := decodePackBytes(existingRaw); err2 == nil {
-					if (targetIsAI && isAILayer(existing.Layer)) || (!targetIsAI && isHumanLayer(existing.Layer)) {
-						targetPack = existing
-					}
-				}
-			}
-			if targetPack == nil {
-				layerName := "human"
-				if targetIsAI {
-					layerName = "ai"
-				}
-				targetPack = &TranslationPack{
-					Schema:    "legeclo_pack_v1",
-					Layer:     layerName,
-					Lang:      lang,
-					Scenarios: map[string]map[string]ScenarioLineOverlay{},
-					Master:    map[string]map[string]map[string]string{},
-					Gacha:     map[string]GachaGroupOverlay{},
-				}
-			}
-			if _, err := mergeSingleTransIntoPack(targetPack, &doc); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "MERGE_FAILED", "detail": err.Error()})
-				return
-			}
-			gzBytes, err := encodePackGzip(targetPack)
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ENCODE_FAILED"})
-				return
-			}
-			if err := writeAtomic(dstPath, gzBytes); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "WRITE_FAILED", "detail": err.Error()})
-				return
-			}
-
-		default:
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_SCHEMA"})
+		layer := strings.ToLower(strings.TrimSpace(req.Layer))
+		if layer != "ai" && layer != "community" && layer != "all" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_LAYER"})
 			return
 		}
-
 		gs.mu.Lock()
+		lang := gs.langKey(gs.Cfg.Language)
+		saveDir := gs.SaveDir
+		mgr := gs.I18n
+		tMode := gs.Cfg.TranslationMode
+		suffixes := []string{langToPackSuffix(lang)}
+		if lang == "ja" {
+			suffixes = []string{"zh_tw", "en"}
+		}
+		transDir := filepath.Join(saveDir, "translations")
+		for _, suf := range suffixes {
+			if layer == "ai" || layer == "all" {
+				_ = os.Remove(filepath.Join(transDir, "ai_"+suf+".lctrans.gz"))
+			}
+			if layer == "community" || layer == "all" {
+				_ = os.Remove(filepath.Join(transDir, "community_"+suf+".lctrans.gz"))
+			}
+		}
 		gs.invalidateTranslationCachesLocked()
 		gs.mu.Unlock()
 
 		if mgr != nil {
 			mgr.Reload(lang)
 		}
-		writeJSON(w, http.StatusOK, gs.TranslationStatus())
+		gs.PurgeStaleCachedOverlayFiles("")
+		if lang != "ja" && tMode != "official" {
+			_, _, _, _ = gs.GetOrBuildOverlayMasterZip(lang)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"translations": gs.TranslationStatus(),
+		})
 
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (gs *GameState) handleTranslationImport(w http.ResponseWriter, r *http.Request, targetIsAI bool, wrapOK bool) {
+	gs.mu.RLock()
+	lang := gs.langKey(gs.Cfg.Language)
+	saveDir := gs.SaveDir
+	mgr := gs.I18n
+	tMode := gs.Cfg.TranslationMode
+	gs.mu.RUnlock()
+
+	if lang == "ja" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LANGUAGE_NOT_SUPPORTED"})
+		return
+	}
+
+	raw, err := readUploadPayload(r, 64<<20)
+	if err != nil || len(raw) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "EMPTY_OR_INVALID_UPLOAD"})
+		return
+	}
+
+	jsonBytes := raw
+	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_GZIP"})
+			return
+		}
+		unpacked, err := io.ReadAll(io.LimitReader(gr, 128<<20))
+		_ = gr.Close()
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_GZIP"})
+			return
+		}
+		jsonBytes = unpacked
+	}
+
+	var probe struct {
+		Schema string `json:"schema"`
+	}
+	if err := json.Unmarshal(jsonBytes, &probe); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_JSON"})
+		return
+	}
+
+	prefix := "community"
+	if targetIsAI {
+		prefix = "ai"
+	}
+	dstPath := filepath.Join(saveDir, "translations", prefix+"_"+langToPackSuffix(lang)+".lctrans.gz")
+
+	switch probe.Schema {
+	case "legeclo_pack_v1":
+		pack, err := decodePackBytes(jsonBytes)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_PACK", "detail": err.Error()})
+			return
+		}
+		if targetIsAI {
+			if !isAILayer(pack.Layer) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LAYER_MISMATCH"})
+				return
+			}
+		} else {
+			if !isHumanLayer(pack.Layer) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LAYER_MISMATCH_AI_REJECTED"})
+				return
+			}
+		}
+		if pack.Lang != "" && normalizeLang(pack.Lang) != lang {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LANG_MISMATCH"})
+			return
+		}
+		pack.recomputeStats()
+		gzBytes, err := encodePackGzip(pack)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ENCODE_FAILED"})
+			return
+		}
+		if err := writeAtomic(dstPath, gzBytes); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "WRITE_FAILED", "detail": err.Error()})
+			return
+		}
+
+	case "legeclo_trans_v1":
+		var doc singleTransFile
+		if err := json.Unmarshal(jsonBytes, &doc); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_TRANS_FILE"})
+			return
+		}
+		if targetIsAI {
+			if !isAILayer(doc.Layer) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LAYER_MISMATCH"})
+				return
+			}
+		} else {
+			if !isHumanLayer(doc.Layer) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LAYER_MISMATCH_AI_REJECTED"})
+				return
+			}
+		}
+		if doc.Lang != "" && normalizeLang(doc.Lang) != lang {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LANG_MISMATCH"})
+			return
+		}
+
+		var targetPack *TranslationPack
+		if existingRaw, err := os.ReadFile(dstPath); err == nil {
+			if existing, err2 := decodePackBytes(existingRaw); err2 == nil {
+				if (targetIsAI && isAILayer(existing.Layer)) || (!targetIsAI && isHumanLayer(existing.Layer)) {
+					targetPack = existing
+				}
+			}
+		}
+		if targetPack == nil {
+			layerName := "human"
+			if targetIsAI {
+				layerName = "ai"
+			}
+			targetPack = &TranslationPack{
+				Schema:    "legeclo_pack_v1",
+				Layer:     layerName,
+				Lang:      lang,
+				Scenarios: map[string]map[string]ScenarioLineOverlay{},
+				Master:    map[string]map[string]map[string]string{},
+				Gacha:     map[string]GachaGroupOverlay{},
+			}
+		}
+		if _, err := mergeSingleTransIntoPack(targetPack, &doc); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "MERGE_FAILED", "detail": err.Error()})
+			return
+		}
+		gzBytes, err := encodePackGzip(targetPack)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ENCODE_FAILED"})
+			return
+		}
+		if err := writeAtomic(dstPath, gzBytes); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "WRITE_FAILED", "detail": err.Error()})
+			return
+		}
+
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_SCHEMA"})
+		return
+	}
+
+	gs.mu.Lock()
+	gs.invalidateTranslationCachesLocked()
+	gs.mu.Unlock()
+
+	if mgr != nil {
+		mgr.Reload(lang)
+	}
+	gs.PurgeStaleCachedOverlayFiles("")
+	if lang != "ja" && tMode != "official" {
+		_, _, _, _ = gs.GetOrBuildOverlayMasterZip(lang)
+	}
+	if wrapOK {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           true,
+			"translations": gs.TranslationStatus(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, gs.TranslationStatus())
 }
 
 func readUploadPayload(r *http.Request, limit int64) ([]byte, error) {

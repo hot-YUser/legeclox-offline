@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
@@ -73,6 +75,11 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		mainPart, mainChapter := gs.computeMainProgressLocked(res)
 		slotsList := gs.listSlotsLocked()
 		resolvedCL := gs.resolvedConsoleLangLocked(r.Header.Get("Accept-Language"))
+		gameRunning, gamePID, needsRestart := gs.GameProcessStatus()
+		wv2Ready := gs.WebView2Ready
+		if gs.Platform == "dgs" {
+			wv2Ready = true
+		}
 		out := map[string]any{
 			"platform":              gs.Platform,
 			"port":                  gs.Port,
@@ -94,6 +101,10 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			"assets_root":           gs.AssetsRoot,
 			"archive_dir":           gs.ArchiveDir,
 			"game_exe":              gs.GameExe,
+			"game_running":          gameRunning,
+			"game_pid":              gamePID,
+			"webview2_ready":        wv2Ready,
+			"needs_game_restart":    needsRestart,
 			"assets_base":           gs.IsBaseAssetsReady(),
 			"overlay_tw":            gs.hasOverlayDir("zh-TW"),
 			"overlay_en":            gs.hasOverlayDir("en"),
@@ -135,9 +146,19 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
 			return
 		}
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		var rawFields map[string]any
+		if err := json.Unmarshal(rawBody, &rawFields); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
 		gs.mu.Lock()
 		nc := gs.Cfg // preserve omitted fields cleanly
-		if err := json.NewDecoder(r.Body).Decode(&nc); err != nil {
+		if err := json.Unmarshal(rawBody, &nc); err != nil {
 			gs.mu.Unlock()
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
@@ -160,8 +181,22 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		nc.UnlimitedStamina = true
 		nc.ShowConsoleShortcut = false
 		nc.TranslationMode = normalizeTranslationMode(nc.TranslationMode)
+		if _, hasCommURL := rawFields["community_trans_url"]; hasCommURL {
+			nc.CommunityTransURL = strings.TrimSpace(nc.CommunityTransURL)
+			if nc.CommunityTransURL == "" {
+				nc.CommunityTransURLCleared = true
+			} else {
+				nc.CommunityTransURLCleared = false
+			}
+		} else {
+			nc.CommunityTransURL = strings.TrimSpace(nc.CommunityTransURL)
+		}
+		if nc.Language == "zh-TW" && nc.CommunityTransURL == "" && !nc.CommunityTransURLCleared {
+			nc.CommunityTransURL = DefaultCommunityTransURL
+		}
 		prevLang := gs.Cfg.Language
 		prevTMode := gs.Cfg.TranslationMode
+		prevSkipOP := gs.Cfg.SkipOpeningMovie
 		gs.Cfg = nc
 		if prevLang != nc.Language || prevTMode != nc.TranslationMode {
 			gs.invalidateTranslationCachesLocked()
@@ -170,9 +205,17 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		_ = gs.saveConfigLocked()
 		gs.writeHookIniLocked()
 		mgr := gs.I18n
+		plat := gs.Platform
 		gs.mu.Unlock()
-		if mgr != nil && (prevLang != nc.Language || prevTMode != nc.TranslationMode) {
-			mgr.Reload(nc.Language)
+
+		if plat == "winr" && gs.IsGameRunning() && (prevLang != nc.Language || prevSkipOP != nc.SkipOpeningMovie) {
+			gs.SetNeedsGameRestart(true)
+		}
+		if prevLang != nc.Language || prevTMode != nc.TranslationMode {
+			if mgr != nil {
+				mgr.Reload(nc.Language)
+			}
+			gs.PurgeStaleCachedOverlayFiles("")
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "config": nc})
 
@@ -297,21 +340,90 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
 			return
 		}
-		gs.mu.Lock()
-		gs.writeHookIniLocked()
-		exe := gs.GameExe
-		gs.mu.Unlock()
-		if exe == "" {
-			writeJSON(w, 400, map[string]any{"error": "game executable not configured"})
+		var req struct {
+			Restart bool `json:"restart"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+		}
+		pid, restarted, alreadyRunning, err := gs.LaunchOrRestartGame(req.Restart)
+		if alreadyRunning {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": "GAME_ALREADY_RUNNING",
+				"pid":   pid,
+			})
 			return
 		}
-		cmd := exec.Command(exe, "/open_id=100001", "/pf_access_token=offline-token")
-		cmd.Dir = filepath.Dir(exe)
-		if err := cmd.Start(); err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
+		if err != nil {
+			code := http.StatusInternalServerError
+			if err.Error() == "game executable not configured" {
+				code = http.StatusBadRequest
+			}
+			writeJSON(w, code, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]any{"ok": true, "pid": cmd.Process.Pid})
+		writeJSON(w, 200, map[string]any{"ok": true, "pid": pid, "restarted": restarted})
+
+	case "/console/api/open_dir":
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if gs.Platform != "winr" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "DESKTOP_ONLY"})
+			return
+		}
+		var req struct {
+			Target string `json:"target"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+		}
+		var targetDir string
+		switch strings.ToLower(strings.TrimSpace(req.Target)) {
+		case "save":
+			targetDir = gs.SaveDir
+			_ = os.MkdirAll(targetDir, 0o755)
+		case "app":
+			if gs.GameExe != "" {
+				targetDir = filepath.Dir(gs.GameExe)
+			} else if gs.AssetsRoot != "" {
+				targetDir = filepath.Dir(gs.AssetsRoot)
+			} else {
+				targetDir = gs.SaveDir
+			}
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_TARGET"})
+			return
+		}
+		var openErr error
+		if gs.OnOpenDir != nil {
+			openErr = gs.OnOpenDir(targetDir)
+		} else {
+			openErr = exec.Command("explorer.exe", targetDir).Start()
+		}
+		if openErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": openErr.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "path": targetDir})
+
+	case "/console/api/shutdown":
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if gs.Platform != "winr" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "DESKTOP_ONLY"})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		if cb := gs.OnShutdown; cb != nil {
+			time.AfterFunc(300*time.Millisecond, cb)
+		}
 
 	default:
 		http.NotFound(w, r)

@@ -541,18 +541,24 @@ def inject_assets_and_libs(base_dir: Path):
     for suffix in ("ja", "zh_tw", "en"):
         src_json = REPO / "generated" / "seed" / f"master_load_{suffix}.json"
         dst_gz = s_dst / f"master_load_{suffix}.json.gz"
-        with open(src_json, "rb") as fin, gzip.open(dst_gz, "wb", compresslevel=6) as fout:
+        with open(src_json, "rb") as fin, open(dst_gz, "wb") as fraw, gzip.GzipFile(
+            filename="", mode="wb", compresslevel=6, fileobj=fraw, mtime=0
+        ) as fout:
             shutil.copyfileobj(fin, fout)
 
     ratios_src = REPO / "generated" / "seed" / "gacha_ratios_bundle.json"
     if ratios_src.is_file():
-        with open(ratios_src, "rb") as fin, gzip.open(s_dst / "gacha_ratios_bundle.json.gz", "wb", compresslevel=6) as fout:
+        with open(ratios_src, "rb") as fin, open(s_dst / "gacha_ratios_bundle.json.gz", "wb") as fraw, gzip.GzipFile(
+            filename="", mode="wb", compresslevel=6, fileobj=fraw, mtime=0
+        ) as fout:
             shutil.copyfileobj(fin, fout)
 
     edcat_src = REPO / "generated" / "seed" / "editor_catalog.json"
     if not edcat_src.is_file():
         raise FileNotFoundError(f"editor_catalog.json missing: {edcat_src}")
-    with open(edcat_src, "rb") as fin, gzip.open(s_dst / "editor_catalog.json.gz", "wb", compresslevel=6) as fout:
+    with open(edcat_src, "rb") as fin, open(s_dst / "editor_catalog.json.gz", "wb") as fraw, gzip.GzipFile(
+        filename="", mode="wb", compresslevel=6, fileobj=fraw, mtime=0
+    ) as fout:
         shutil.copyfileobj(fin, fout)
 
     for sub, src_dir in (

@@ -88,15 +88,16 @@ func Java_com_legeclo_offline_CoreBridge_nativeStart(
 	cl := jstringToGo(env, sysConsoleLang)
 
 	gs, err := offlinecore.NewGameState(offlinecore.Options{
-		Platform:       "dgs",
-		Port:           p,
-		CoreDataSource: apk,
-		AssetsRoot:     shared,
-		ArchiveDir:     shared,
-		SaveDir:        save,
-		LocalResDir:    localRes,
-		SysGameLang:    gl,
-		SysConsoleLang: cl,
+		Platform:          "dgs",
+		Port:              p,
+		CoreDataSource:    apk,
+		AssetsRoot:        shared,
+		ArchiveDir:        shared,
+		SaveDir:           save,
+		LocalResDir:       localRes,
+		ClientResourceDir: localRes,
+		SysGameLang:       gl,
+		SysConsoleLang:    cl,
 	})
 	if err != nil {
 		logErr(fmt.Sprintf("NewGameState failed: %v", err))

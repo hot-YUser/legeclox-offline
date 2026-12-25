@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -9,14 +10,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	offlinecore "legeclox_offline/offline_core"
 )
 
-func detectCoreDataSource(exeDir string) string {
+func detectCoreDataSource(exeDir string) (string, bool) {
 	// 1. Prefer portable sibling core_data.zip when running standalone
-	if _, err := os.Stat(filepath.Join(exeDir, "core_data.zip")); err == nil {
-		return filepath.Join(exeDir, "core_data.zip")
+	zp := filepath.Join(exeDir, "core_data.zip")
+	if _, err := os.Stat(zp); err == nil {
+		return zp, true
 	}
 	// 2. Fallback to dev/repo directory containing generated/master/master_meta.json
 	cands := []string{
@@ -31,28 +34,63 @@ func detectCoreDataSource(exeDir string) string {
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(c, "generated", "master", "master_meta.json")); err == nil {
-			return c
+			return c, false
 		}
 	}
-	return exeDir
+	return exeDir, false
 }
 
-func detectArchiveDir(exeDir string) string {
+func hasLegacyJPBase(dir string) bool {
+	if fi, err := os.Stat(filepath.Join(dir, "pc_jp", "legeclox_cl", "legeclox_cl_Data", "resource", "characters")); err == nil && fi.IsDir() {
+		return true
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "legeclox_cl_Data", "resource", "characters")); err == nil && fi.IsDir() {
+		return true
+	}
+	return false
+}
+
+func hasArchiveOverlayOrBanners(dir string) bool {
+	for _, p := range []string{
+		filepath.Join(dir, "tw_overlay", "ui", "gacha", "banner", "gch_sp99999.png"),
+		filepath.Join(dir, "en_overlay", "ui", "gacha", "banner", "gch_sp99999.png"),
+		filepath.Join(dir, "tw_overlay"),
+		filepath.Join(dir, "en_overlay"),
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func detectArchiveDir(exeDir string, isPortable bool) string {
+	if env := os.Getenv("LEGECLO_ARCHIVE"); env != "" && hasLegacyJPBase(env) {
+		return env
+	}
+	if isPortable {
+		// In portable standalone mode, never silently mount hardcoded $LEGECLO_ARCHIVE_DIR
+		// or bare raw pc_jp directories lacking overlays / exclusive gacha banners.
+		cands := []string{
+			exeDir,
+			filepath.Dir(exeDir),
+			filepath.Dir(filepath.Dir(exeDir)),
+		}
+		for _, c := range cands {
+			if c != "" && hasLegacyJPBase(c) && hasArchiveOverlayOrBanners(c) {
+				return c
+			}
+		}
+		return ""
+	}
 	cands := []string{
-		os.Getenv("LEGECLO_ARCHIVE"),
 		exeDir,
 		filepath.Dir(exeDir),
 		filepath.Dir(filepath.Dir(exeDir)),
 		`$LEGECLO_ARCHIVE_DIR`,
 	}
 	for _, c := range cands {
-		if c == "" {
-			continue
-		}
-		if fi, err := os.Stat(filepath.Join(c, "pc_jp", "legeclox_cl", "legeclox_cl_Data", "resource", "characters")); err == nil && fi.IsDir() {
-			return c
-		}
-		if fi, err := os.Stat(filepath.Join(c, "legeclox_cl_Data", "resource", "characters")); err == nil && fi.IsDir() {
+		if c != "" && hasLegacyJPBase(c) {
 			return c
 		}
 	}
@@ -72,11 +110,14 @@ func main() {
 	noBrowser := flag.Bool("no-browser", false, "Do not auto-open console browser")
 	flag.Parse()
 
+	isPortable := false
 	if *baseDir == "" {
-		*baseDir = detectCoreDataSource(exeDir)
+		*baseDir, isPortable = detectCoreDataSource(exeDir)
+	} else if st, err := os.Stat(*baseDir); err == nil && !st.IsDir() {
+		isPortable = true
 	}
 	if *archiveDir == "" {
-		*archiveDir = detectArchiveDir(exeDir)
+		*archiveDir = detectArchiveDir(exeDir, isPortable)
 	}
 	if *assetsRoot == "" {
 		*assetsRoot = filepath.Join(exeDir, "assets")
@@ -91,14 +132,36 @@ func main() {
 		}
 	}
 
+	clientResDir := filepath.Join(exeDir, "legeclox_cl_Data", "resource")
+	if *gameExe != "" {
+		clientResDir = filepath.Join(filepath.Dir(*gameExe), "legeclox_cl_Data", "resource")
+	}
+
+	sysGameLang, sysConsoleLang := detectWindowsSystemLocales()
+	wv2Ready := detectWebView2Ready()
+
+	var srv *http.Server
 	gs, err := offlinecore.NewGameState(offlinecore.Options{
-		Platform:       "winr",
-		Port:           *port,
-		CoreDataSource: *baseDir,
-		AssetsRoot:     *assetsRoot,
-		ArchiveDir:     *archiveDir,
-		SaveDir:        *saveDir,
-		GameExe:        *gameExe,
+		Platform:          "winr",
+		Port:              *port,
+		CoreDataSource:    *baseDir,
+		AssetsRoot:        *assetsRoot,
+		ArchiveDir:        *archiveDir,
+		SaveDir:           *saveDir,
+		LocalResDir:       clientResDir,
+		ClientResourceDir: clientResDir,
+		GameExe:           *gameExe,
+		SysGameLang:       sysGameLang,
+		SysConsoleLang:    sysConsoleLang,
+		WebView2Ready:     &wv2Ready,
+		OnOpenDir:         openDirInExplorer,
+		OnShutdown: func() {
+			if srv != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(ctx)
+			}
+		},
 	})
 	if err != nil {
 		log.Fatalf("init state failed: %v", err)
@@ -106,12 +169,18 @@ func main() {
 	defer gs.Close()
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
-	log.Printf("[LegecloOffline v6.0.0] listening on http://%s/ui (plat=%s lang=%s mode=%s core=%s assets=%s archive=%s)",
-		addr, gs.Platform, gs.Cfg.Language, gs.Cfg.SaveMode, gs.BaseDir, gs.AssetsRoot, gs.ArchiveDir)
+	srv = &http.Server{
+		Addr:              addr,
+		Handler:           gs.NewHandler(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	log.Printf("[LegecloOffline v6.0.0] listening on http://%s/ui (plat=%s lang=%s sys=%s/%s wv2=%v mode=%s core=%s assets=%s archive=%s)",
+		addr, gs.Platform, gs.Cfg.Language, sysGameLang, sysConsoleLang, wv2Ready, gs.Cfg.SaveMode, gs.BaseDir, gs.AssetsRoot, gs.ArchiveDir)
 	if !*noBrowser && runtime.GOOS == "windows" {
 		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", fmt.Sprintf("http://%s/ui", addr)).Start()
 	}
-	if err := http.ListenAndServe(addr, gs.NewHandler()); err != nil {
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("server error: %v", err)
 	}
 }

@@ -371,13 +371,17 @@ def is_font_or_atlas_tex(name: str) -> bool:
     return False
 
 
-def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> dict:
+def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool, env_jp_ref=None) -> dict:
     """Transplant all genuinely pixel-differing standalone Texture2Ds & their Sprites.
 
     Handles duplicate-name standalone Texture2Ds (e.g. AchievePlate 84x44 vs 200x120,
     Background 32x32 vs 1104x124, ActionSelectArrow, BattleButtonSkillPlate) by pairing
     duplicate names strictly on exact (m_Width, m_Height) and closest pixels, and pairing
     Sprites via their backing Texture2D PathID so unrelated UI sprites are never clobbered.
+
+    For PC targets, passes Android JP 5.1.0 as env_jp_ref so the diff test compares the
+    same ASTC encoder family (Android JP vs Android TW/EN) instead of suffering hundreds of
+    false-positive DXT5<->ASTC quantization mismatches that bloat data.unity3d with RGBA32.
     """
     # Count JP standalone Texture2Ds by (af_name, m_Name) to detect same-name collisions
     jp_tex_counts = defaultdict(int)
@@ -386,6 +390,17 @@ def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> 
             d = o.read()
             if not is_font_or_atlas_tex(d.m_Name):
                 jp_tex_counts[(o.assets_file.name, d.m_Name)] += 1
+
+    # Index Android JP reference standalone Texture2Ds when building PC to eliminate ASTC<->DXT5 noise
+    jp_ref_texs = defaultdict(list)
+    jp_ref_by_pid = {}
+    if is_pc and env_jp_ref is not None:
+        for o in env_jp_ref.objects:
+            if o.type.name == "Texture2D":
+                d = o.read()
+                if not is_font_or_atlas_tex(d.m_Name):
+                    jp_ref_texs[(o.assets_file.name, d.m_Name)].append((o, d))
+                    jp_ref_by_pid[(o.assets_file.name, o.path_id)] = (o, d)
 
     # Index oth standalone Texture2Ds and Sprites by (af_name, m_Name) and by backing Texture2D PathID
     oth_texs = defaultdict(list)
@@ -413,7 +428,14 @@ def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> 
             if rd_t.get("m_FileID") == 0 and rd_t.get("m_PathID", 0) != 0:
                 jp_tex_sprites[(o.assets_file.name, rd_t["m_PathID"])].append((o, tt["m_Name"]))
 
-    stats = {"tex_checked": 0, "tex_updated": 0, "sprites_updated": 0, "dup_skipped": 0, "sample_updated": []}
+    stats = {
+        "tex_checked": 0,
+        "tex_updated": 0,
+        "sprites_updated": 0,
+        "dup_skipped": 0,
+        "ref_oracle_used": 0,
+        "sample_updated": [],
+    }
 
     for o in env_jp.objects:
         if o.type.name != "Texture2D":
@@ -426,6 +448,20 @@ def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> 
         cands = oth_texs.get((mapped_af, nm))
         if not cands:
             continue
+
+        # Locate matching Android JP 5.1.0 reference object (same codec family as env_oth) if available
+        ref_d = None
+        if is_pc and env_jp_ref is not None:
+            ref_hit = jp_ref_by_pid.get((o.assets_file.name, o.path_id))
+            if ref_hit is not None and ref_hit[1].m_Name == nm and ref_hit[1].m_Width == jd.m_Width and ref_hit[1].m_Height == jd.m_Height:
+                ref_d = ref_hit[1]
+            else:
+                ref_cands = [
+                    rd for _, rd in jp_ref_texs.get((o.assets_file.name, nm), [])
+                    if rd.m_Width == jd.m_Width and rd.m_Height == jd.m_Height
+                ]
+                if len(ref_cands) == 1:
+                    ref_d = ref_cands[0]
 
         is_dup = (len(cands) > 1) or (jp_tex_counts[(o.assets_file.name, nm)] > 1)
         if not is_dup:
@@ -444,13 +480,27 @@ def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> 
             if len(same_dim) == 1:
                 oth_o, od = same_dim[0]
             else:
-                # Multiple same-name AND same-dim candidates: pick exact raw match or lowest pixel diff
+                # Multiple same-name AND same-dim candidates: pick exact raw match (against same-codec ref) or lowest pixel diff
                 oth_o, od = same_dim[0]
-                if not is_pc:
-                    j_raw = jd.get_image_data()
-                    raw_hit = next(((c, cd) for c, cd in same_dim if cd.m_TextureFormat == jd.m_TextureFormat and cd.get_image_data() == j_raw), None)
+                cmp_d = ref_d if ref_d is not None else (jd if not is_pc else None)
+                if cmp_d is not None:
+                    c_raw = cmp_d.get_image_data()
+                    raw_hit = next(((c, cd) for c, cd in same_dim if cd.m_TextureFormat == cmp_d.m_TextureFormat and cd.get_image_data() == c_raw), None)
                     if raw_hit is not None:
                         oth_o, od = raw_hit
+                    else:
+                        try:
+                            j_img_cmp = cmp_d.image.convert("RGBA")
+                            best_d = 1e9
+                            for c, cd in same_dim:
+                                c_img = cd.image.convert("RGBA")
+                                st = ImageStat.Stat(ImageChops.difference(j_img_cmp, c_img))
+                                md = sum(st.mean) / 4.0
+                                if md < best_d:
+                                    best_d = md
+                                    oth_o, od = c, cd
+                        except Exception:
+                            pass
                 else:
                     try:
                         j_img_cmp = jd.image.convert("RGBA")
@@ -467,14 +517,20 @@ def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> 
 
         stats["tex_checked"] += 1
 
-        # Fast path for Android: exact same dims + format + raw bytes -> identical!
-        if not is_pc and jd.m_Width == od.m_Width and jd.m_Height == od.m_Height and jd.m_TextureFormat == od.m_TextureFormat:
-            if jd.get_image_data() == od.get_image_data():
+        # Compare same-codec pair (Android JP vs Android TW/EN) when available to avoid ASTC<->DXT5 false positives
+        cmp_d = ref_d if (is_pc and ref_d is not None) else jd
+        use_same_codec = (not is_pc) or (ref_d is not None)
+        if use_same_codec and ref_d is not None:
+            stats["ref_oracle_used"] += 1
+
+        # Fast path: exact same dims + format + raw bytes -> identical!
+        if use_same_codec and cmp_d.m_Width == od.m_Width and cmp_d.m_Height == od.m_Height and cmp_d.m_TextureFormat == od.m_TextureFormat:
+            if cmp_d.get_image_data() == od.get_image_data():
                 continue
 
         # Pixel comparison (filters out minor ASTC/BC7 codec quantization differences on identical icons)
         try:
-            j_img = jd.image.convert("RGBA")
+            j_img = cmp_d.image.convert("RGBA")
             o_img = od.image.convert("RGBA")
         except Exception:
             continue
@@ -487,9 +543,13 @@ def transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc: bool) -> 
             stat = ImageStat.Stat(diff_img)
             mean_diff = sum(stat.mean) / 4.0
             max_diff = max(e[1] for e in stat.extrema)
-            # Filter out minor ASTC/BC7 quantization noise while catching all localized art/text
-            if mean_diff > 1.2 or (max_diff > 32 and mean_diff > 0.35):
-                differs = True
+            if use_same_codec:
+                if mean_diff > 1.2 or (max_diff > 32 and mean_diff > 0.35):
+                    differs = True
+            else:
+                # Fallback only for PC-exclusive textures absent in Android JP reference
+                if mean_diff > 12.0:
+                    differs = True
 
         if not differs:
             continue
@@ -1145,7 +1205,7 @@ def install_jp_tw_union_fallback_font(env_jp, env_tw, tmp_node) -> list[str]:
     return patched
 
 
-def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None, out_path: Path) -> dict:
+def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None, out_path: Path, jp_ref_path: Path | None = None) -> dict:
     t0 = time.time()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if lang == "ja":
@@ -1179,6 +1239,7 @@ def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None
     print(f"[{plat}/{lang}] Loading JP 5.1.0 & official {lang} 4.3.0 data.unity3d...", flush=True)
     env_jp = UnityPy.load(str(jp_u3d_path))
     env_oth = UnityPy.load(str(oth_u3d_path))
+    env_jp_ref = UnityPy.load(str(jp_ref_path)) if (is_pc and jp_ref_path is not None and jp_ref_path.is_file()) else None
     tmp_node = load_tmp_fontasset_typetree()
 
     print(f"[{plat}/{lang}] 1/5 Transplanting authentic {lang} official fonts...", flush=True)
@@ -1188,7 +1249,8 @@ def build_one(plat: str, lang: str, jp_u3d_path: Path, oth_u3d_path: Path | None
     sa_stats = transplant_sprite_atlases(env_jp, env_oth, is_pc=is_pc)
 
     print(f"[{plat}/{lang}] 3/5 Transplanting differing standalone Texture2Ds & Sprites...", flush=True)
-    tex_stats = transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc=is_pc)
+    tex_stats = transplant_standalone_textures_and_sprites(env_jp, env_oth, is_pc=is_pc, env_jp_ref=env_jp_ref)
+    del env_jp_ref
 
     print(f"[{plat}/{lang}] 4/5 Transplanting built-in scene, MenuPlate & resources.assets static texts...", flush=True)
     txt_stats = transplant_scene_texts(env_jp, env_oth, lang=lang)
@@ -1286,7 +1348,7 @@ def main():
             tw_and = td_p / "tw_and.unity3d"
             en_and = td_p / "en_and.unity3d"
 
-            if "android" in plats:
+            if "android" in plats or ("pc" in plats and any(l != "ja" for l in langs)):
                 with zipfile.ZipFile(JP_APK) as z:
                     jp_and.write_bytes(z.read("assets/bin/Data/data.unity3d"))
             if "zh-TW" in langs or "ja" in langs:
@@ -1298,10 +1360,11 @@ def main():
 
             for plat in plats:
                 jp_src = jp_and if plat == "android" else JP_PC_U3D
+                jp_ref = jp_and if plat == "pc" else None
                 for lang in langs:
                     oth_src = tw_and if lang in ("ja", "zh-TW") else en_and
                     out_p = OUT_ROOT / plat / lang / "data.unity3d"
-                    res = build_one(plat, lang, jp_src, oth_src, out_p)
+                    res = build_one(plat, lang, jp_src, oth_src, out_p, jp_ref_path=jp_ref)
                     per_audit = OUT_ROOT / f"unity3d_audit_{plat}_{lang}.json"
                     per_audit.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
                     print(f"Saved audit report -> {per_audit.relative_to(REPO)}", flush=True)

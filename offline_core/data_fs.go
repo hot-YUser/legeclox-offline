@@ -98,6 +98,10 @@ func (c *CoreDataFS) DirRoot() string {
 	return c.dirRoot
 }
 
+func (c *CoreDataFS) IsZip() bool {
+	return c != nil && c.zr != nil
+}
+
 // ReadFile loads a core resource by category ("master", "seed", "asset_union", "locales")
 // and slash-separated relative path. If a .json file is absent, transparently reads and
 // decompresses <relPath>.gz when available.

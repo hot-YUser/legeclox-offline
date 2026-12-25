@@ -206,7 +206,7 @@ func (pm *PackManager) effectiveReleaseBaseURL() string {
 
 func (pm *PackManager) isPackInstalledLocked(p LcpackMeta, legacyReady bool) bool {
 	if rec, ok := pm.installed[p.ID]; ok {
-		if p.SHA256 == "" || strings.EqualFold(rec.SHA256, p.SHA256) {
+		if strings.TrimSpace(p.SHA256) != "" && strings.EqualFold(rec.SHA256, p.SHA256) {
 			return true
 		}
 	}

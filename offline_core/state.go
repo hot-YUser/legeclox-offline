@@ -1,11 +1,24 @@
 package offlinecore
 
 import (
+	"bufio"
+	"bytes"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,24 +33,24 @@ type Config struct {
 	Language            string   `json:"language"`                        // "ja", "zh-TW", "en"
 	ConsoleLang         string   `json:"console_lang"`                    // "auto", "zh-TW", "ja", "en", "zh-CN"
 	SaveMode            string   `json:"save_mode"`                       // "full_max", "part1_clear", "fresh"
-	HideRedDots         bool     `json:"hide_red_dots"`                   // always true in offline console
-	ShowAllGachas       bool     `json:"show_all_gachas"`                 // always true in offline console
-	UiI18n              bool     `json:"ui_i18n"`                         // default true
-	UnlimitedStamina    bool     `json:"unlimited_stamina"`               // always true in offline console
-	SkipOpeningMovie    bool     `json:"skip_opening_movie"`              // optional: skip cold-start OP video
-	ShowConsoleShortcut bool     `json:"show_console_shortcut"`           // deprecated legacy flag (kept for JSON compat)
-	AutoDownload        bool     `json:"auto_download"`                   // on-demand .lcpack fetch
-	AssetsBaseURL       string   `json:"assets_base_url,omitempty"`       // override GitHub Release v6.0 base URL
-	SocialServerURL     string   `json:"social_server_url,omitempty"`     // optional future private server for Friend/Guild/Chat/Ranking
-	RemoteServerURL     string   `json:"remote_server_url,omitempty"`     // optional future full private server URL
-	GachaFilterCategory string   `json:"gacha_filter_category,omitempty"` // "", "free", "npick", "select", "pick", "step", "ticket", "sp", "other"
-	GachaFilterVersion  string   `json:"gacha_filter_version,omitempty"`  // "", "1.x".."4.x", or exact version e.g. "1.2.0", "4.3.0"
-	GachaFilterQuery    string   `json:"gacha_filter_query,omitempty"`    // keyword (pool name / trilingual char name / version / date / ID; space=AND)
-	GachaSort           string   `json:"gacha_sort,omitempty"`            // "", "default", "newest", "oldest", "pinned"
-	GachaPinnedIDs      []string `json:"gacha_pinned_ids,omitempty"`      // ordered pinned gacha_group_id list
-	GachaJumpTargetID   string   `json:"gacha_jump_target_id,omitempty"`  // one-shot jump target set by console, consumed on entering Gacha page
-	TranslationMode     string   `json:"translation_mode,omitempty"`      // "", "official", "community", "ai"
-	CommunityTransURL   string   `json:"community_trans_url,omitempty"`   // optional remote URL for community_<lang>.lctrans.gz
+	HideRedDots              bool     `json:"hide_red_dots"`                         // always true in offline console
+	ShowAllGachas            bool     `json:"show_all_gachas"`                       // always true in offline console
+	UnlimitedStamina         bool     `json:"unlimited_stamina"`                     // always true in offline console
+	SkipOpeningMovie         bool     `json:"skip_opening_movie"`                    // optional: skip cold-start OP video
+	ShowConsoleShortcut      bool     `json:"show_console_shortcut"`                 // deprecated legacy flag (kept for JSON compat)
+	AutoDownload             bool     `json:"auto_download"`                         // on-demand .lcpack fetch
+	AssetsBaseURL            string   `json:"assets_base_url,omitempty"`             // override GitHub Release v6.0 base URL
+	SocialServerURL          string   `json:"social_server_url,omitempty"`           // optional future private server for Friend/Guild/Chat/Ranking
+	RemoteServerURL          string   `json:"remote_server_url,omitempty"`           // optional future full private server URL
+	GachaFilterCategory      string   `json:"gacha_filter_category,omitempty"`       // "", "free", "npick", "select", "pick", "step", "ticket", "sp", "other"
+	GachaFilterVersion       string   `json:"gacha_filter_version,omitempty"`        // "", "1.x".."4.x", or exact version e.g. "1.2.0", "4.3.0"
+	GachaFilterQuery         string   `json:"gacha_filter_query,omitempty"`          // keyword (pool name / trilingual char name / version / date / ID; space=AND)
+	GachaSort                string   `json:"gacha_sort,omitempty"`                  // "", "default", "newest", "oldest", "pinned"
+	GachaPinnedIDs           []string `json:"gacha_pinned_ids,omitempty"`            // ordered pinned gacha_group_id list
+	GachaJumpTargetID        string   `json:"gacha_jump_target_id,omitempty"`        // one-shot jump target set by console, consumed on entering Gacha page
+	TranslationMode          string   `json:"translation_mode,omitempty"`            // "", "official", "community", "ai"
+	CommunityTransURL        string   `json:"community_trans_url"`                   // remote URL for community_<lang>.lctrans.gz (empty when cleared or non-zh-TW)
+	CommunityTransURLCleared bool     `json:"community_trans_url_cleared,omitempty"` // true when user explicitly cleared community_trans_url
 }
 
 func DefaultConfig(sysLang, sysConsoleLang string) Config {
@@ -59,7 +72,6 @@ func DefaultConfig(sysLang, sysConsoleLang string) Config {
 		SaveMode:            "full_max",
 		HideRedDots:         true,
 		ShowAllGachas:       true,
-		UiI18n:              true,
 		UnlimitedStamina:    true,
 		SkipOpeningMovie:    false,
 		ShowConsoleShortcut: false,
@@ -132,31 +144,51 @@ type RequestLogEntry struct {
 }
 
 type Options struct {
-	Platform       string // "winr" (Windows) or "dgs" (Android)
-	Port           int
-	CoreDataSource string // directory (with generated/ or core_data.zip) OR path to base.apk / core_data.zip
-	AssetsRoot     string // unified writable assets root containing common/, winr/ or dgs/, lcpack_state.json
-	ArchiveDir     string // optional legacy read-only $LEGECLO_ARCHIVE_DIR or /sdcard/Download/LegecloOffline
-	SaveDir        string // writable save/config directory
-	LocalResDir    string // game-local writable resource dir for seeding root manifest ("winr" / "dgs")
-	GameExe        string // Windows legeclox_cl.exe path (empty on Android)
-	SysGameLang    string // optional system default game language
-	SysConsoleLang string // optional system default console language
+	Platform          string // "winr" (Windows) or "dgs" (Android)
+	Port              int
+	CoreDataSource    string // directory (with generated/ or core_data.zip) OR path to base.apk / core_data.zip
+	DataDir           string // optional dev directory containing generated/core_lang or generated/*_overlay
+	AssetsRoot        string // unified writable assets root containing common/, winr/ or dgs/, lcpack_state.json
+	ArchiveDir        string // optional legacy read-only $LEGECLO_ARCHIVE_DIR or /sdcard/Download/LegecloOffline
+	SaveDir           string // writable save/config directory
+	LocalResDir       string // game-local writable resource dir for seeding root manifest ("winr" / "dgs")
+	ClientResourceDir string // game-local resource cache dir for PurgeStaleCachedOverlayFiles (defaults to LocalResDir)
+	GameExe           string // Windows legeclox_cl.exe path (empty on Android)
+	SysGameLang       string // optional system default game language
+	SysConsoleLang    string // optional system default console language
+	WebView2Ready     *bool  // optional Windows WebView2 Runtime availability (Android always true)
+	OnOpenDir         func(dir string) error
+	OnShutdown        func()
+	LaunchGameFn      func(exe string) (pid int, waitFn func(), killFn func() error, err error)
 }
 
 type GameState struct {
-	mu          sync.RWMutex
-	Platform    string // "winr" or "dgs"
-	CoreFS      *CoreDataFS
-	BaseDir     string // display/legacy directory root (or zip path)
-	AssetsRoot  string // unified .lcpack extract directory
-	ArchiveDir  string // legacy read-only archive/shared root
-	SaveDir     string // writable save/config directory
-	LocalResDir string // writable local resource dir for root manifest
-	GameExe        string // path to legeclox_cl.exe (Windows only)
-	Port           int
-	SysConsoleLang string // OS/device default console locale ("zh-TW", "ja", "en", "zh-CN")
-	Cfg            Config
+	mu                sync.RWMutex
+	Platform          string // "winr" or "dgs"
+	CoreFS            *CoreDataFS
+	BaseDir           string // display/legacy directory root (or zip path)
+	DataDir           string // optional dev directory containing core_lang / overlays
+	AssetsRoot        string // unified .lcpack extract directory
+	ArchiveDir        string // legacy read-only archive/shared root
+	SaveDir           string // writable save/config directory
+	LocalResDir       string // writable local resource dir for root manifest
+	ClientResourceDir string // writable local resource dir for stale overlay cache purge
+	GameExe           string // path to legeclox_cl.exe (Windows only)
+	Port              int
+	SysConsoleLang    string // OS/device default console locale ("zh-TW", "ja", "en", "zh-CN")
+	WebView2Ready     bool
+	OnOpenDir         func(dir string) error
+	OnShutdown        func()
+	LaunchGameFn      func(exe string) (pid int, waitFn func(), killFn func() error, err error)
+
+	gameProcMu       sync.Mutex
+	gameRunning      bool
+	gamePID          int
+	gameKillFn       func() error
+	gameDoneCh       chan struct{}
+	needsGameRestart bool
+
+	Cfg                 Config
 	MasterMeta     MasterMeta
 	Overlay        OverlayManifest
 	DgsOverlay     map[string]map[string]bool
@@ -202,8 +234,23 @@ func NewGameState(opts Options) (*GameState, error) {
 		assetsRoot = opts.ArchiveDir
 	}
 	localResDir := opts.LocalResDir
+	if localResDir == "" {
+		localResDir = opts.ClientResourceDir
+	}
 	if localResDir == "" && opts.GameExe != "" {
 		localResDir = filepath.Join(filepath.Dir(opts.GameExe), "legeclox_cl_Data", "resource")
+	}
+	clientResDir := opts.ClientResourceDir
+	if clientResDir == "" {
+		clientResDir = localResDir
+	}
+	dataDir := opts.DataDir
+	if dataDir == "" {
+		dataDir = coreFS.DirRoot()
+	}
+	wv2Ready := true
+	if plat == "winr" && opts.WebView2Ready != nil {
+		wv2Ready = *opts.WebView2Ready
 	}
 
 	sysCL := normalizeConsoleLang(opts.SysConsoleLang)
@@ -211,22 +258,28 @@ func NewGameState(opts Options) (*GameState, error) {
 		sysCL = "zh-TW"
 	}
 	gs := &GameState{
-		Platform:       plat,
-		CoreFS:         coreFS,
-		BaseDir:        coreFS.SourceDesc(),
-		AssetsRoot:     assetsRoot,
-		ArchiveDir:     opts.ArchiveDir,
-		SaveDir:        opts.SaveDir,
-		LocalResDir:    localResDir,
-		GameExe:        opts.GameExe,
-		Port:           opts.Port,
-		SysConsoleLang: sysCL,
-		Cfg:            DefaultConfig(opts.SysGameLang, opts.SysConsoleLang),
-		DgsOverlay:     map[string]map[string]bool{},
-		GachaHist:      []any{},
-		ActiveBtl:      map[string]string{},
-		LogBuf:         make([]RequestLogEntry, 0, 200),
-		MasterCache:    map[string][]byte{},
+		Platform:          plat,
+		CoreFS:            coreFS,
+		BaseDir:           coreFS.SourceDesc(),
+		DataDir:           dataDir,
+		AssetsRoot:        assetsRoot,
+		ArchiveDir:        opts.ArchiveDir,
+		SaveDir:           opts.SaveDir,
+		LocalResDir:       localResDir,
+		ClientResourceDir: clientResDir,
+		GameExe:           opts.GameExe,
+		Port:              opts.Port,
+		SysConsoleLang:    sysCL,
+		WebView2Ready:     wv2Ready,
+		OnOpenDir:         opts.OnOpenDir,
+		OnShutdown:        opts.OnShutdown,
+		LaunchGameFn:      opts.LaunchGameFn,
+		Cfg:               DefaultConfig(opts.SysGameLang, opts.SysConsoleLang),
+		DgsOverlay:        map[string]map[string]bool{},
+		GachaHist:         []any{},
+		ActiveBtl:         map[string]string{},
+		LogBuf:            make([]RequestLogEntry, 0, 200),
+		MasterCache:       map[string][]byte{},
 	}
 
 	// Load master_meta.json
@@ -280,14 +333,18 @@ func NewGameState(opts Options) (*GameState, error) {
 	if b, err := os.ReadFile(cfgPath); err == nil {
 		_ = json.Unmarshal(b, &gs.Cfg)
 		gs.Cfg.Language = gs.langKey(gs.Cfg.Language)
+		gs.Cfg.CommunityTransURL = strings.TrimSpace(gs.Cfg.CommunityTransURL)
 		var rawCfg map[string]any
 		_ = json.Unmarshal(b, &rawCfg)
-		if _, hasExplicitCommURL := rawCfg["community_trans_url"]; !hasExplicitCommURL {
-			if gs.Cfg.Language == "zh-TW" {
-				gs.Cfg.CommunityTransURL = DefaultCommunityTransURL
-			} else {
-				gs.Cfg.CommunityTransURL = ""
+		if rawVal, hasExplicitCommURL := rawCfg["community_trans_url"]; hasExplicitCommURL {
+			if s, ok := rawVal.(string); ok && strings.TrimSpace(s) == "" && gs.Cfg.Language == "zh-TW" {
+				if _, hasClearedFlag := rawCfg["community_trans_url_cleared"]; !hasClearedFlag {
+					gs.Cfg.CommunityTransURLCleared = true
+				}
 			}
+		}
+		if gs.Cfg.Language == "zh-TW" && gs.Cfg.CommunityTransURL == "" && !gs.Cfg.CommunityTransURLCleared {
+			gs.Cfg.CommunityTransURL = DefaultCommunityTransURL
 		}
 		if gs.Cfg.SaveMode != "fresh" && gs.Cfg.SaveMode != "part1_clear" {
 			gs.Cfg.SaveMode = "full_max"
@@ -314,6 +371,7 @@ func NewGameState(opts Options) (*GameState, error) {
 	gs.I18n = NewTranslationOverlayManager(gs)
 	gs.writeHookIniLocked()
 	gs.SeedLocalRootManifest()
+	gs.PurgeStaleCachedOverlayFiles("")
 	return gs, nil
 }
 
@@ -345,20 +403,152 @@ func (gs *GameState) NewHandler() http.Handler {
 			gs.handleV1(w, r)
 		case strings.HasPrefix(p, "/assets/"):
 			gs.serveAssets(w, r)
-		case strings.HasPrefix(p, "/master/") || strings.HasSuffix(p, ".zip"):
+		case strings.HasPrefix(p, "/master/") || isRootMasterZipPath(p):
 			gs.serveMasterZip(w, r)
 		case strings.HasPrefix(p, "/misc/"):
 			gs.serveMisc(w, r)
 		case strings.HasPrefix(p, "/notification/"):
 			gs.serveNotification(w, r)
 		case strings.HasPrefix(p, "/graphql"):
-			writeJSON(w, 200, map[string]any{"data": map[string]any{}})
+			gs.handleGraphQL(w, r)
 		default:
 			gs.addLog(r.Method, p, 404)
 			http.NotFound(w, r)
 		}
 	})
 	return mux
+}
+
+const wsAcceptGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// isRootMasterZipPath matches single-segment root Master ZIP requests such as
+// "/9f0ff3da-7043-4e68-bf14-ba3b48bb0f4a.zip" issued by the game client,
+// while still rejecting arbitrary nested ".zip" paths.
+func isRootMasterZipPath(p string) bool {
+	return len(p) > 5 && strings.HasPrefix(p, "/") && strings.HasSuffix(p, ".zip") && !strings.Contains(p[1:], "/")
+}
+
+// handleGraphQL serves standard JSON for HTTP requests and performs a zero-dependency
+// RFC 6455 WebSocket 101 handshake for /graphql and /graphql/ so HybridWebSocket stays clean.
+func (gs *GameState) handleGraphQL(w http.ResponseWriter, r *http.Request) {
+	wsKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") && wsKey != "" {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "hijack unsupported"})
+			return
+		}
+		sum := sha1.Sum([]byte(wsKey + wsAcceptGUID))
+		accept := base64.StdEncoding.EncodeToString(sum[:])
+
+		subproto := ""
+		if rawProto := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Protocol")); rawProto != "" {
+			if first := strings.TrimSpace(strings.Split(rawProto, ",")[0]); first != "" {
+				subproto = first
+			}
+		}
+
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		var hdr strings.Builder
+		hdr.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+		hdr.WriteString("Upgrade: websocket\r\n")
+		hdr.WriteString("Connection: Upgrade\r\n")
+		hdr.WriteString("Sec-WebSocket-Accept: " + accept + "\r\n")
+		if subproto != "" {
+			hdr.WriteString("Sec-WebSocket-Protocol: " + subproto + "\r\n")
+		}
+		hdr.WriteString("\r\n")
+		if _, err := rw.WriteString(hdr.String()); err != nil {
+			_ = conn.Close()
+			return
+		}
+		if err := rw.Flush(); err != nil {
+			_ = conn.Close()
+			return
+		}
+		gs.addLog(r.Method, r.URL.Path+" [ws]", http.StatusSwitchingProtocols)
+		go serveGraphQLWebSocket(conn, rw.Reader)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{}})
+}
+
+func writeWSControlFrame(conn net.Conn, opcode byte, payload []byte) error {
+	if len(payload) > 125 {
+		payload = payload[:125]
+	}
+	frame := make([]byte, 2+len(payload))
+	frame[0] = 0x80 | (opcode & 0x0F)
+	frame[1] = byte(len(payload))
+	copy(frame[2:], payload)
+	_, err := conn.Write(frame)
+	return err
+}
+
+func serveGraphQLWebSocket(conn net.Conn, br *bufio.Reader) {
+	defer conn.Close()
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			return
+		}
+		opcode := hdr[0] & 0x0F
+		masked := (hdr[1] & 0x80) != 0
+		plen := uint64(hdr[1] & 0x7F)
+		switch plen {
+		case 126:
+			var ext [2]byte
+			if _, err := io.ReadFull(br, ext[:]); err != nil {
+				return
+			}
+			plen = uint64(binary.BigEndian.Uint16(ext[:]))
+		case 127:
+			var ext [8]byte
+			if _, err := io.ReadFull(br, ext[:]); err != nil {
+				return
+			}
+			plen = binary.BigEndian.Uint64(ext[:])
+		}
+		if plen > 1<<20 {
+			return
+		}
+		var maskKey [4]byte
+		if masked {
+			if _, err := io.ReadFull(br, maskKey[:]); err != nil {
+				return
+			}
+		}
+		var payload []byte
+		if plen > 0 {
+			payload = make([]byte, plen)
+			if _, err := io.ReadFull(br, payload); err != nil {
+				return
+			}
+			if masked {
+				for i := range payload {
+					payload[i] ^= maskKey[i%4]
+				}
+			}
+		}
+		switch opcode {
+		case 0x9: // Ping -> Pong
+			if err := writeWSControlFrame(conn, 0xA, payload); err != nil {
+				return
+			}
+		case 0x8: // Close -> echo Close and exit
+			var closePayload []byte
+			if len(payload) >= 2 {
+				closePayload = payload[:2]
+			}
+			_ = writeWSControlFrame(conn, 0x8, closePayload)
+			return
+		default:
+			// Silently ignore Text/Binary/Continuation/Pong frames
+		}
+	}
 }
 
 func (gs *GameState) langKey(lang string) string {
@@ -479,25 +669,109 @@ func (gs *GameState) saveGachaHistLocked() error {
 	return writeAtomic(target, b)
 }
 
+func isNonEmptyDir(p string) bool {
+	if p == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	entries, err := os.ReadDir(p)
+	return err == nil && len(entries) > 0
+}
+
+func hasCoreOrOverlayDataDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, sub := range []string{
+		filepath.Join(dir, "generated", "core_lang"),
+		filepath.Join(dir, "core_lang"),
+		filepath.Join(dir, "generated", "winr_overlay"),
+		filepath.Join(dir, "generated", "dgs_overlay"),
+	} {
+		if isNonEmptyDir(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// validDataDir returns a directory that actually contains localized core_lang or overlays,
+// strictly decoupled from portable CoreDataSource (core_data.zip).
+func (gs *GameState) validDataDir() string {
+	cands := []string{gs.DataDir}
+	if gs.CoreFS != nil {
+		if dr := gs.CoreFS.DirRoot(); dr != "" && dr != gs.DataDir {
+			cands = append(cands, dr)
+		}
+	}
+	if gs.GameExe != "" {
+		cands = append(cands, filepath.Dir(gs.GameExe))
+	}
+	for _, c := range cands {
+		if hasCoreOrOverlayDataDir(c) {
+			return c
+		}
+	}
+	return ""
+}
+
 func (gs *GameState) writeHookIniLocked() {
 	if gs.GameExe == "" {
 		return
 	}
 	iniPath := filepath.Join(filepath.Dir(gs.GameExe), "legeclo_offline.ini")
-	dataDir := gs.CoreFS.DirRoot()
-	if dataDir == "" {
-		dataDir = filepath.Dir(gs.GameExe)
-	}
+	dataDir := gs.validDataDir()
 	content := fmt.Sprintf(
-		"port=%d\nlang=%s\nui_i18n=%d\nhide_red_dots=%d\nskip_opening_movie=%d\nassets_root=%s\narchive_dir=%s\ndata_dir=%s\n",
-		gs.Port, gs.langKey(gs.Cfg.Language), boolToInt(gs.Cfg.UiI18n), boolToInt(gs.Cfg.HideRedDots),
+		"port=%d\nlang=%s\nhide_red_dots=%d\nskip_opening_movie=%d\nassets_root=%s\narchive_dir=%s\ndata_dir=%s\n",
+		gs.Port, gs.langKey(gs.Cfg.Language), boolToInt(gs.Cfg.HideRedDots),
 		boolToInt(gs.Cfg.SkipOpeningMovie), gs.AssetsRoot, gs.ArchiveDir, dataDir,
 	)
-	_ = os.WriteFile(iniPath, []byte(content), 0o644)
+	if err := writeAtomic(iniPath, []byte(content)); err != nil {
+		log.Printf("[offline_core] WARN writeHookIni(%s) failed: %v", iniPath, err)
+	}
 }
 
-// SeedLocalRootManifest copies the platform root manifest ("winr" or "dgs") once into
-// the game's writable local resource directory so read-only shared/archive copies are untouched.
+func fileSHA256(p string) ([32]byte, error) {
+	var zero [32]byte
+	f, err := os.Open(p)
+	if err != nil {
+		return zero, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return zero, err
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+func filesEqualSHA256(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	sa, err1 := os.Stat(a)
+	sb, err2 := os.Stat(b)
+	if err1 != nil || err2 != nil || sa.IsDir() || sb.IsDir() {
+		return false
+	}
+	if sa.Size() != sb.Size() {
+		return false
+	}
+	ha, err1 := fileSHA256(a)
+	hb, err2 := fileSHA256(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return ha == hb
+}
+
+// SeedLocalRootManifest copies the platform root manifest ("winr" or "dgs") into
+// the game's writable local resource directory whenever its SHA-256 content differs.
 func (gs *GameState) SeedLocalRootManifest() {
 	if gs.LocalResDir == "" {
 		return
@@ -531,18 +805,179 @@ func (gs *GameState) SeedLocalRootManifest() {
 		if err != nil || stSrc.IsDir() || stSrc.Size() == 0 {
 			continue
 		}
-		if stDst, err2 := os.Stat(dst); err2 == nil && stDst.Size() == stSrc.Size() {
+		if filesEqualSHA256(dst, src) {
 			return
 		}
-		_ = os.MkdirAll(gs.LocalResDir, 0o755)
 		if raw, err3 := os.ReadFile(src); err3 == nil {
-			_ = os.WriteFile(dst, raw, 0o644)
+			if err4 := writeAtomic(dst, raw); err4 != nil {
+				log.Printf("[offline_core] WARN SeedLocalRootManifest(%s) failed: %v", dst, err4)
+			}
 			return
 		}
 	}
 }
 
+// PurgeStaleCachedOverlayFiles removes cached fileInfo and stale overlay files under
+// resourceDir (defaulting to gs.ClientResourceDir) that do not match the current language.
+func (gs *GameState) PurgeStaleCachedOverlayFiles(resourceDir string) int {
+	resDir := strings.TrimSpace(resourceDir)
+	if resDir == "" {
+		resDir = gs.ClientResourceDir
+	}
+	if resDir == "" {
+		resDir = gs.LocalResDir
+	}
+	if resDir == "" {
+		return 0
+	}
+	st, err := os.Stat(resDir)
+	if err != nil || !st.IsDir() {
+		return 0
+	}
+
+	gs.mu.RLock()
+	plat := gs.Platform
+	lang := gs.langKey(gs.Cfg.Language)
+	suffix := gs.langFileSuffix(lang)
+	overlayTracked := make(map[string]bool)
+	if plat == "dgs" {
+		for _, m := range gs.DgsOverlay {
+			for rel := range m {
+				overlayTracked[rel] = true
+			}
+		}
+	} else {
+		for _, m := range gs.Overlay.Winr {
+			for rel := range m {
+				overlayTracked[rel] = true
+			}
+		}
+	}
+	gs.mu.RUnlock()
+
+	purged := 0
+
+	// 1. Purge cached fileInfo / fileInfo.json if content mismatches current language's manifest
+	expectedFI, fiErr := gs.CoreFS.ReadFile("asset_union", "fileInfo_"+plat+"_"+suffix+".json")
+	if fiErr == nil && len(expectedFI) > 0 {
+		for _, fiName := range []string{"fileInfo", "fileInfo.json"} {
+			p := filepath.Join(resDir, fiName)
+			if isFile(p) {
+				if raw, rerr := os.ReadFile(p); rerr == nil && !bytes.Equal(raw, expectedFI) {
+					if os.Remove(p) == nil {
+						purged++
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Collect .invalidate_cache.txt entries (mirrors Android OfflineBootstrap.purgeStaleCachedOverlayFiles)
+	invSet := map[string]bool{}
+	markerPaths := []string{
+		filepath.Join(resDir, ".invalidate_cache.txt"),
+	}
+	if gs.AssetsRoot != "" {
+		markerPaths = append(markerPaths, filepath.Join(gs.AssetsRoot, plat, ".invalidate_cache.txt"))
+	}
+	if gs.ArchiveDir != "" {
+		markerPaths = append(markerPaths, filepath.Join(gs.ArchiveDir, plat, ".invalidate_cache.txt"))
+	}
+	for _, mp := range markerPaths {
+		if !isFile(mp) {
+			continue
+		}
+		raw, rerr := os.ReadFile(mp)
+		if rerr != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(line)), "/")
+			if rel == "" || strings.Contains(rel, "..") || rel == plat {
+				continue
+			}
+			invSet[rel] = true
+		}
+	}
+
+	checkAndPurge := func(rel, cached string, fromMarker bool) {
+		if !isFile(cached) {
+			return
+		}
+		expected := gs.resolveAssetOnDisk(plat, lang, rel)
+		if expected != "" {
+			if filepath.Clean(expected) != filepath.Clean(cached) && !filesEqualSHA256(cached, expected) {
+				if os.Remove(cached) == nil {
+					purged++
+				}
+			}
+			return
+		}
+		if lang == "ja" {
+			if fromMarker {
+				if os.Remove(cached) == nil {
+					purged++
+				}
+				return
+			}
+			// If cached file matches a known TW/EN overlay while running in ja, purge it.
+			for _, ovLang := range []string{"zh-TW", "en"} {
+				if ovPath := gs.resolveAssetOnDisk(plat, ovLang, rel); ovPath != "" &&
+					filepath.Clean(ovPath) != filepath.Clean(cached) &&
+					filesEqualSHA256(cached, ovPath) {
+					if os.Remove(cached) == nil {
+						purged++
+					}
+					return
+				}
+			}
+		}
+	}
+
+	for rel := range invSet {
+		checkAndPurge(rel, filepath.Join(resDir, filepath.FromSlash(rel)), true)
+	}
+
+	// 3. Walk cached files inside resDir and purge any tracked overlay files that mismatch current lang
+	if len(overlayTracked) > 0 {
+		_ = filepath.WalkDir(resDir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || d.IsDir() {
+				return nil
+			}
+			relFS, rerr := filepath.Rel(resDir, path)
+			if rerr != nil {
+				return nil
+			}
+			rel := filepath.ToSlash(relFS)
+			if rel == plat || rel == "fileInfo" || rel == "fileInfo.json" || rel == ".invalidate_cache.txt" || invSet[rel] {
+				return nil
+			}
+			if overlayTracked[rel] {
+				checkAndPurge(rel, path, false)
+			}
+			return nil
+		})
+	}
+
+	if purged > 0 {
+		log.Printf("[offline_core] purged %d stale cached overlay file(s) from %s (lang=%s)", purged, resDir, lang)
+	}
+	return purged
+}
+
+const exclusiveGachaBannerSentinel = "ui/gacha/banner/gch_sp99999.png"
+
+// hasExclusiveGachaBanners reports whether the 73 TW/EN-exclusive gacha banners
+// referenced by fileInfo_*_ja.json (verified via sentinel gch_sp99999.png) are resolvable on disk.
+func (gs *GameState) hasExclusiveGachaBanners() bool {
+	return gs.resolveAssetOnDisk(gs.Platform, "ja", exclusiveGachaBannerSentinel) != ""
+}
+
 func (gs *GameState) hasLegacyBaseAssets() bool {
+	if gs.ArchiveDir == "" {
+		return false
+	}
+	baseFound := false
 	if gs.Platform == "dgs" {
 		for _, p := range []string{
 			filepath.Join(gs.ArchiveDir, "jp_dgs", "dgs"),
@@ -550,20 +985,32 @@ func (gs *GameState) hasLegacyBaseAssets() bool {
 			filepath.Join(gs.ArchiveDir, "data", "dgs"),
 		} {
 			if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() > 0 {
-				return true
+				baseFound = true
+				break
 			}
 		}
-		return false
-	}
-	for _, p := range []string{
-		filepath.Join(gs.ArchiveDir, "pc_jp", "legeclox_cl", "legeclox_cl_Data", "resource", "characters"),
-		filepath.Join(gs.ArchiveDir, "legeclox_cl_Data", "resource", "characters"),
-	} {
-		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			return true
+	} else {
+		for _, p := range []string{
+			filepath.Join(gs.ArchiveDir, "pc_jp", "legeclox_cl", "legeclox_cl_Data", "resource", "characters"),
+			filepath.Join(gs.ArchiveDir, "legeclox_cl_Data", "resource", "characters"),
+		} {
+			if st, err := os.Stat(p); err == nil && st.IsDir() {
+				baseFound = true
+				break
+			}
 		}
 	}
-	return false
+	if !baseFound {
+		return false
+	}
+	// A bare raw JP archive lacking overlays or the 73 exclusive gacha banners must NOT report ready.
+	if !gs.hasExclusiveGachaBanners() {
+		return false
+	}
+	if !gs.hasOverlayDir("zh-TW") && !gs.hasOverlayDir("en") {
+		return false
+	}
+	return true
 }
 
 func (gs *GameState) hasUnifiedBaseAssets() bool {
@@ -571,10 +1018,10 @@ func (gs *GameState) hasUnifiedBaseAssets() bool {
 		return false
 	}
 	rootFile := filepath.Join(gs.AssetsRoot, gs.Platform, gs.Platform)
-	if st, err := os.Stat(rootFile); err == nil && !st.IsDir() && st.Size() > 0 {
-		return true
+	if st, err := os.Stat(rootFile); err != nil || st.IsDir() || st.Size() == 0 {
+		return false
 	}
-	return false
+	return gs.hasExclusiveGachaBanners()
 }
 
 func (gs *GameState) IsBaseAssetsReady() bool {
@@ -586,28 +1033,164 @@ func (gs *GameState) hasOverlayDir(lang string) bool {
 	if lang == "en" {
 		sub = "en_overlay"
 	}
-	cands := []string{
-		filepath.Join(gs.AssetsRoot, gs.Platform, sub),
-		filepath.Join(gs.ArchiveDir, sub),
+	ovRoot := "winr_overlay"
+	if gs.Platform == "dgs" {
+		ovRoot = "dgs_overlay"
 	}
-	if gs.Platform == "winr" {
-		if dir := gs.CoreFS.DirRoot(); dir != "" {
-			cands = append(cands, filepath.Join(dir, "generated", "winr_overlay", sub))
-		}
-	} else {
-		if dir := gs.CoreFS.DirRoot(); dir != "" {
-			cands = append(cands, filepath.Join(dir, "generated", "dgs_overlay", sub))
-		}
+	cands := []string{}
+	if gs.AssetsRoot != "" {
+		cands = append(cands, filepath.Join(gs.AssetsRoot, gs.Platform, sub))
+	}
+	if dir := gs.validDataDir(); dir != "" {
+		cands = append(cands, filepath.Join(dir, "generated", ovRoot, sub))
+	}
+	if gs.ArchiveDir != "" {
+		cands = append(cands, filepath.Join(gs.ArchiveDir, sub))
 	}
 	for _, c := range cands {
-		if c == "" {
-			continue
-		}
-		if st, err := os.Stat(c); err == nil && st.IsDir() {
+		if isNonEmptyDir(c) {
 			return true
 		}
 	}
 	return false
+}
+
+// GameProcessStatus returns whether the tracked desktop game executable is running, its PID,
+// and whether a restart is recommended because language or skip_opening_movie changed while running.
+func (gs *GameState) GameProcessStatus() (running bool, pid int, needsRestart bool) {
+	gs.gameProcMu.Lock()
+	defer gs.gameProcMu.Unlock()
+	return gs.gameRunning, gs.gamePID, gs.needsGameRestart
+}
+
+func (gs *GameState) IsGameRunning() bool {
+	gs.gameProcMu.Lock()
+	defer gs.gameProcMu.Unlock()
+	return gs.gameRunning
+}
+
+func (gs *GameState) SetNeedsGameRestart(v bool) {
+	gs.gameProcMu.Lock()
+	gs.needsGameRestart = v
+	gs.gameProcMu.Unlock()
+}
+
+// StopGameProcess gracefully terminates a tracked game process and waits up to timeout.
+func (gs *GameState) StopGameProcess(timeout time.Duration) {
+	gs.gameProcMu.Lock()
+	running := gs.gameRunning
+	killFn := gs.gameKillFn
+	doneCh := gs.gameDoneCh
+	gs.gameProcMu.Unlock()
+	if !running {
+		return
+	}
+	if killFn != nil {
+		_ = killFn()
+	}
+	if doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(timeout):
+		}
+	}
+	gs.gameProcMu.Lock()
+	if gs.gameDoneCh == doneCh {
+		gs.gameRunning = false
+		gs.gamePID = 0
+		gs.gameKillFn = nil
+		gs.gameDoneCh = nil
+		gs.needsGameRestart = false
+	}
+	gs.gameProcMu.Unlock()
+}
+
+func defaultLaunchGameProcess(exe string) (int, func(), func() error, error) {
+	cmd := exec.Command(exe, "/open_id=100001", "/pf_access_token=offline-token")
+	cmd.Dir = filepath.Dir(exe)
+	if err := cmd.Start(); err != nil {
+		return 0, nil, nil, err
+	}
+	pid := cmd.Process.Pid
+	waitFn := func() {
+		_ = cmd.Wait()
+	}
+	killFn := func() error {
+		if runtime.GOOS == "windows" {
+			// Request graceful WM_CLOSE first via taskkill, then force kill if needed.
+			_ = exec.Command("taskkill", "/PID", strconv.Itoa(pid)).Run()
+			time.Sleep(800 * time.Millisecond)
+			return cmd.Process.Kill()
+		}
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			return cmd.Process.Kill()
+		}
+		time.Sleep(300 * time.Millisecond)
+		return cmd.Process.Kill()
+	}
+	return pid, waitFn, killFn, nil
+}
+
+// LaunchOrRestartGame starts the game executable while preventing accidental duplicate instances.
+// When restart=true and the game is already running, it gracefully stops the existing process,
+// rewrites legeclo_offline.ini, purges stale cached overlay files, and launches a fresh instance.
+func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool, alreadyRunning bool, err error) {
+	gs.mu.RLock()
+	exe := gs.GameExe
+	launchFn := gs.LaunchGameFn
+	gs.mu.RUnlock()
+	if exe == "" {
+		return 0, false, false, errors.New("game executable not configured")
+	}
+
+	running, curPID, _ := gs.GameProcessStatus()
+	if running {
+		if !restart {
+			return curPID, false, true, nil
+		}
+		gs.StopGameProcess(5 * time.Second)
+		restarted = true
+	}
+
+	gs.mu.Lock()
+	gs.writeHookIniLocked()
+	gs.mu.Unlock()
+	gs.PurgeStaleCachedOverlayFiles("")
+
+	if launchFn == nil {
+		launchFn = defaultLaunchGameProcess
+	}
+	newPID, waitFn, killFn, lerr := launchFn(exe)
+	if lerr != nil {
+		return 0, restarted, false, lerr
+	}
+
+	done := make(chan struct{})
+	gs.gameProcMu.Lock()
+	gs.gameRunning = true
+	gs.gamePID = newPID
+	gs.gameKillFn = killFn
+	gs.gameDoneCh = done
+	gs.needsGameRestart = false
+	gs.gameProcMu.Unlock()
+
+	go func() {
+		if waitFn != nil {
+			waitFn()
+		}
+		gs.gameProcMu.Lock()
+		if gs.gameDoneCh == done {
+			gs.gameRunning = false
+			gs.gamePID = 0
+			gs.gameKillFn = nil
+			gs.gameDoneCh = nil
+			gs.needsGameRestart = false
+		}
+		gs.gameProcMu.Unlock()
+		close(done)
+	}()
+
+	return newPID, restarted, false, nil
 }
 
 func (gs *GameState) addLog(method, path string, status int) {

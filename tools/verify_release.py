@@ -2,6 +2,8 @@
 """Automated regression & release integrity verifier for Legend Clover X v6.0.0 Offline Edition."""
 
 import argparse
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -78,8 +80,77 @@ def http_req(url, method="GET", body=None):
         return e.code, dict(e.headers), e.read()
 
 
+def _md5_file(p: Path) -> str:
+    h = hashlib.md5()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _purge_win_dir_residuals(win_dir: Path):
+    win_data = win_dir / "legeclox_cl_Data"
+    for stale in (
+        win_dir / "legeclo_offline.ini",
+        win_dir / "legeclo_hook.log",
+        win_dir / "save_data",
+        win_dir / "legeclox_cl.exe.WebView2",
+        win_data / "resource",
+        win_data / "cache",
+        win_data / "PlayerPrefs",
+        win_data / "user_data",
+    ):
+        if stale.is_dir():
+            shutil.rmtree(stale, ignore_errors=True)
+        elif stale.is_file():
+            stale.unlink()
+
+
+def _ws_handshake_status(url: str) -> int:
+    """Send an RFC 6455 WebSocket upgrade request and return the HTTP status code."""
+    if os.name == "posix" and WIN_CURL.is_file():
+        cmd = [
+            str(WIN_CURL), "--http1.1", "-sS", "--max-time", "3",
+            "-D", "-", "-o", "NUL",
+            "-H", "Connection: Upgrade",
+            "-H", "Upgrade: websocket",
+            "-H", "Sec-WebSocket-Version: 13",
+            "-H", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            url,
+        ]
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+        head = res.stdout.decode("iso-8859-1", errors="ignore")
+        for ln in head.splitlines():
+            if ln.startswith("HTTP/"):
+                return int(ln.split()[1])
+        raise RuntimeError(f"No HTTP status line from WS handshake (rc={res.returncode}): {head!r} {res.stderr.decode(errors='ignore')!r}")
+    import socket
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    with socket.create_connection((u.hostname, u.port or 80), timeout=3) as s:
+        req = (
+            f"GET {u.path or '/'} HTTP/1.1\r\n"
+            f"Host: {u.netloc}\r\n"
+            "Connection: Upgrade\r\n"
+            "Upgrade: websocket\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        ).encode("ascii")
+        s.sendall(req)
+        s.settimeout(3)
+        head = s.recv(1024).decode("iso-8859-1", errors="ignore")
+        for ln in head.splitlines():
+            if ln.startswith("HTTP/"):
+                return int(ln.split()[1])
+        raise RuntimeError(f"No HTTP status line from WS handshake: {head!r}")
+
+
 def verify_masters():
-    print("[1/5] Verifying trilingual Master ZIP archives...")
+    print("[1/6] Verifying trilingual Master ZIP archives...")
     meta = json.loads((REPO / "generated" / "master" / "master_meta.json").read_text(encoding="utf-8"))
     char_samples = {}
     for lang, info in meta["languages"].items():
@@ -146,7 +217,20 @@ def verify_assets_and_fonts():
             u3d = core_root / plat / lang / "data.unity3d"
             meta = core_root / plat / lang / "global-metadata.dat"
             assert u3d.is_file() and u3d.stat().st_size > 80_000_000, f"Invalid core data.unity3d: {u3d}"
+            if plat == "pc" and lang in ("zh-TW", "en"):
+                assert u3d.stat().st_size < 140_000_000, (
+                    f"PC {lang} data.unity3d bloated ({u3d.stat().st_size:,} B >= 140 MB); check ASTC<->DXT5 RGBA32 regression!"
+                )
             assert meta.is_file() and meta.stat().st_size > 15_000_000, f"Invalid core global-metadata.dat: {meta}"
+
+    # Verify metadata_audit.json reports zero corrupted non-CJK CustomAttributes across all 6 builds
+    md_audit_p = core_root / "metadata_audit.json"
+    assert md_audit_p.is_file(), f"Missing {md_audit_p}"
+    md_audit = json.loads(md_audit_p.read_text(encoding="utf-8"))
+    for plat in ("android", "pc"):
+        for lang in ("ja", "zh-TW", "en"):
+            bad_cnt = md_audit["summary"][plat][lang].get("attrs_non_cjk_corrupted", -1)
+            assert bad_cnt == 0, f"metadata_audit {plat}/{lang} has attrs_non_cjk_corrupted={bad_cnt} (must be 0)"
     seen_guids = set()
     for lang in ("zh-TW", "en"):
         uz = core_root / "android" / lang / "unity_core.zip"
@@ -173,11 +257,28 @@ def verify_assets_and_fonts():
         assert (REPO / "generated" / "winr_overlay" / ov / "ui/components/pages/gacha_new/uigacha_page.prefab").is_file()
         assert (REPO / "generated" / "dgs_overlay" / ov / "ui/components/pages/gacha_new/uigacha_page.prefab").is_file()
 
-    # Verify reorganized 22-pack lcpack manifest
-    lcm = json.loads((REPO / "generated" / "asset_union" / "lcpack_manifest.json").read_text(encoding="utf-8"))
-    pack_ids = {p["id"] for p in lcm["packs"]}
+    # Verify reorganized 22-pack lcpack manifest (22/22 non-empty SHA-256 + fresher than core_lang)
+    lcm_path = REPO / "generated" / "asset_union" / "lcpack_manifest.json"
+    lcm = json.loads(lcm_path.read_text(encoding="utf-8"))
+    assert len(lcm["packs"]) == 22, f"Expected 22 packs in lcpack_manifest.json, got {len(lcm['packs'])}"
+    pack_by_id = {p["id"]: p for p in lcm["packs"]}
     for req_pid in ("lang-zh-tw-common", "lang-en-common", "lang-zh-tw-winr", "lang-en-winr", "lang-zh-tw-dgs", "lang-en-dgs"):
-        assert req_pid in pack_ids, f"Missing trilingual pack in lcpack_manifest.json: {req_pid}"
+        assert req_pid in pack_by_id, f"Missing trilingual pack in lcpack_manifest.json: {req_pid}"
+    for req_base in ("winr-ui-core", "dgs-ui-core"):
+        assert pack_by_id[req_base]["scope"] == "required", f"{req_base} must be scope=required"
+    hex64_re = re.compile(r"^[0-9a-f]{64}$")
+    for p in lcm["packs"]:
+        sha = p.get("sha256", "")
+        assert hex64_re.match(sha), f"Invalid/empty sha256 for pack {p['id']}: {sha!r}"
+    lcm_mtime = lcm_path.stat().st_mtime
+    for plat in ("android", "pc"):
+        for lang in ("ja", "zh-TW", "en"):
+            for fn in ("data.unity3d", "global-metadata.dat"):
+                cp = core_root / plat / lang / fn
+                assert lcm_mtime >= cp.stat().st_mtime, f"lcpack_manifest.json older than {cp}"
+    for lang in ("zh-TW", "en"):
+        uz = core_root / "android" / lang / "unity_core.zip"
+        assert lcm_mtime >= uz.stat().st_mtime, f"lcpack_manifest.json older than {uz}"
 
     win_dir = REPO / "out" / "windows_v6.0.0"
     assert win_dir.is_dir(), f"Missing Windows bundle: {win_dir}"
@@ -186,6 +287,17 @@ def verify_assets_and_fonts():
             p = Path(root) / name
             assert not p.is_symlink(), f"Symlink/NTFS Junction forbidden in portable Windows bundle: {p}"
     win_data = win_dir / "legeclox_cl_Data"
+    for forbidden_dirty in (
+        win_dir / "legeclo_offline.ini",
+        win_dir / "legeclo_hook.log",
+        win_dir / "save_data",
+        win_dir / "legeclox_cl.exe.WebView2",
+        win_data / "resource",
+        win_data / "cache",
+        win_data / "PlayerPrefs",
+        win_data / "user_data",
+    ):
+        assert not forbidden_dirty.exists(), f"Dirty residual artifact forbidden in Windows release dir: {forbidden_dirty}"
     for req_file in (
         win_dir / "LegecloOffline.exe",
         win_dir / "legeclox_cl.exe",
@@ -196,10 +308,70 @@ def verify_assets_and_fonts():
         win_data / "Resources" / "unity default resources",
     ):
         assert req_file.is_file() and req_file.stat().st_size > 0, f"Missing/empty Windows runtime file: {req_file}"
+    for bin_file in (
+        win_dir / "baselib.dll",
+        win_dir / "GameAssembly.dll",
+        win_dir / "legeclox_cl.exe",
+        win_dir / "UnityCrashHandler64.exe",
+        win_dir / "UnityPlayer.dll",
+        win_dir / "version.dll",
+        win_data / "data.unity3d",
+    ):
+        assert bin_file.stat().st_nlink == 1, f"Hard link (nlink={bin_file.stat().st_nlink}) forbidden in Windows release dir: {bin_file}"
+    assert _md5_file(win_data / "data.unity3d") == _md5_file(core_root / "pc" / "ja" / "data.unity3d"), (
+        "Windows data.unity3d MD5 does not match generated/core_lang/pc/ja/data.unity3d"
+    )
+    assert _md5_file(win_data / "il2cpp_data" / "Metadata" / "global-metadata.dat") == _md5_file(
+        core_root / "pc" / "ja" / "global-metadata.dat"
+    ), "Windows global-metadata.dat MD5 does not match generated/core_lang/pc/ja/global-metadata.dat"
     assert not (win_dir / "locales").exists(), "Legacy locales/ ui_prefabs.json dir must not exist in Windows bundle"
     assert list((win_data / "Plugins" / "x86_64").glob("*.dll")), "Missing Windows x86_64 native plugins"
     assert any((win_data / "StreamingAssets").rglob("*")), "Empty Windows StreamingAssets directory"
-    print("  PASS: 6 fileInfo + 6 core data.unity3d/metadata + 2 unity_core.zip + 3 OP videos + 22-pack manifest + portable Windows bundle")
+
+    # Cross-check core_data.zip against shipped APK assets/ (decompressed SHA-256 parity)
+    apk_ref = REPO / "out" / "legeclo-v6.0.0-arm64.apk"
+    if apk_ref.is_file():
+        with zipfile.ZipFile(win_dir / "core_data.zip", "r") as zwin, zipfile.ZipFile(apk_ref, "r") as zapk:
+            w_names = set(zwin.namelist())
+            a_names = {n[len("assets/"):] for n in zapk.namelist() if n.startswith("assets/")}
+            for prefix in ("offline_master/", "offline_misc/", "offline_notification/", "offline_locales/"):
+                w_sub = {n for n in w_names if n.startswith(prefix)}
+                a_sub = {n for n in a_names if n.startswith(prefix)}
+                assert w_sub == a_sub, f"core_data.zip vs APK mismatch under {prefix}: win-only={w_sub-a_sub} apk-only={a_sub-w_sub}"
+                for n in sorted(w_sub):
+                    assert _sha256_bytes(zwin.read(n)) == _sha256_bytes(zapk.read("assets/" + n)), f"SHA-256 mismatch: {n}"
+            for n in ("offline_asset_union/overlay_manifest.json", "offline_asset_union/lcpack_manifest.json"):
+                assert _sha256_bytes(zwin.read(n)) == _sha256_bytes(zapk.read("assets/" + n)), f"SHA-256 mismatch: {n}"
+            for n in (
+                "offline_seed/full_max_user_data.json",
+                "offline_seed/fresh_start_user_data.json",
+                "offline_seed/game_catalog.json",
+                "offline_seed/era_catalog.json",
+                "offline_seed/gacha_index.json",
+                "offline_seed/announcements_ja.json",
+                "offline_seed/announcements_zh_tw.json",
+                "offline_seed/announcements_en.json",
+            ):
+                assert _sha256_bytes(zwin.read(n)) == _sha256_bytes(zapk.read("assets/" + n)), f"SHA-256 mismatch: {n}"
+            for gz_name in (
+                "offline_seed/master_load_ja.json.gz",
+                "offline_seed/master_load_zh_tw.json.gz",
+                "offline_seed/master_load_en.json.gz",
+                "offline_seed/gacha_ratios_bundle.json.gz",
+            ):
+                if gz_name in w_names and gz_name in a_names:
+                    assert _sha256_bytes(gzip.decompress(zwin.read(gz_name))) == _sha256_bytes(
+                        gzip.decompress(zapk.read("assets/" + gz_name))
+                    ), f"Decompressed SHA-256 mismatch: {gz_name}"
+            if "offline_seed/editor_catalog.json" in w_names and "offline_seed/editor_catalog.json.gz" in a_names:
+                assert _sha256_bytes(zwin.read("offline_seed/editor_catalog.json")) == _sha256_bytes(
+                    gzip.decompress(zapk.read("assets/offline_seed/editor_catalog.json.gz"))
+                ), "editor_catalog.json mismatch vs APK editor_catalog.json.gz"
+            if "translations/ai_zh_tw.lctrans.gz" in w_names and "offline_translations/ai_zh_tw.lctrans.gz" in a_names:
+                assert _sha256_bytes(zwin.read("translations/ai_zh_tw.lctrans.gz")) == _sha256_bytes(
+                    zapk.read("assets/offline_translations/ai_zh_tw.lctrans.gz")
+                ), "ai_zh_tw.lctrans.gz mismatch between core_data.zip and APK"
+    print("  PASS: 6 fileInfo + 6 core data.unity3d/metadata (0 attr corruption, <140MB) + 2 unity_core.zip + 22/22 sha256 manifest + clean Windows bundle + core_data.zip/APK parity")
 
 
 def verify_zero_self_translation():
@@ -285,7 +457,9 @@ def verify_live_http_api():
             guid = json.loads(raw)["result"]["MasterDataVersionGuid"]
             assert guid == exp_guid, f"{lang}: expected {exp_guid}, got {guid}"
             st, _, zbytes = http_req(f"{base}/{guid}.zip")
-            assert st == 200 and zbytes[:4] == b"PK\x03\x04", f"Bad zip for {lang}"
+            assert st == 200 and zbytes[:4] == b"PK\x03\x04", f"Bad root zip for {lang}"
+            st, _, zbytes2 = http_req(f"{base}/master/{guid}.zip")
+            assert st == 200 and zbytes2[:4] == b"PK\x03\x04", f"Bad /master/ zip for {lang}"
         if (REPO / "generated" / "translations" / "ai_zh_tw.lctrans.gz").is_file():
             cfg["language"] = "zh-TW"
             cfg["translation_mode"] = ""
@@ -299,7 +473,9 @@ def verify_live_http_api():
             ai_guid = json.loads(raw)["result"]["MasterDataVersionGuid"]
             assert ai_guid != expected_guids["zh-TW"], f"Expected overlay GUID != official GUID, got {ai_guid}"
             st, _, zbytes = http_req(f"{base}/{ai_guid}.zip")
-            assert st == 200 and zbytes[:4] == b"PK\x03\x04", "Bad overlay master zip for zh-TW ai"
+            assert st == 200 and zbytes[:4] == b"PK\x03\x04", "Bad root overlay master zip for zh-TW ai"
+            st, _, zbytes2 = http_req(f"{base}/master/{ai_guid}.zip")
+            assert st == 200 and zbytes2[:4] == b"PK\x03\x04", "Bad /master/ overlay master zip for zh-TW ai"
             cfg["language"] = "en"
             cfg["translation_mode"] = ""
             st, _, _ = http_req(f"{base}/console/api/config", "POST", cfg)
@@ -394,9 +570,11 @@ def verify_live_http_api():
         gh = json.loads(raw)["result"].get("gacha_emission_history", [])
         assert len(gh) >= 20 and gh[0]["sheet_type"] == 2, f"Invalid gacha_emission_history: {gh[:2]}"
 
-        # 6. EOS missing image returns 404
+        # 6. EOS missing image returns 404 + WebSocket /graphql RFC 6455 101 handshake
         st, _, _ = http_req(f"{base}/misc/game-info/a8RcSYvh3bYA.png")
         assert st == 404, f"Expected 404 for missing misc png, got {st}"
+        ws_st = _ws_handshake_status(f"{base}/graphql")
+        assert ws_st == 101, f"Expected HTTP 101 WebSocket handshake on /graphql, got {ws_st}"
 
         # 7. Fresh Start progression flow + sub-modes + 4.3.0 import normalizer
         st, _, exp_raw = http_req(f"{base}/console/api/save/export")
@@ -504,6 +682,53 @@ def verify_live_http_api():
         except Exception:
             proc.kill()
         shutil.rmtree(tmp_save, ignore_errors=True)
+        _purge_win_dir_residuals(REPO / "out" / "windows_v6.0.0")
+
+
+def verify_standalone_zero_arg():
+    print("  Verifying standalone zero-arg portable launch (no -data / -archive)...")
+    src_win = REPO / "out" / "windows_v6.0.0"
+    stage = REPO / "out" / "_verify_standalone_tmp"
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True, exist_ok=True)
+    proc = None
+    try:
+        shutil.copy2(src_win / "LegecloOffline.exe", stage / "LegecloOffline.exe")
+        shutil.copy2(src_win / "core_data.zip", stage / "core_data.zip")
+        port = 18598
+        proc = subprocess.Popen(
+            [str(stage / "LegecloOffline.exe"), "-port", str(port), "-no-browser"],
+            cwd=str(stage),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        base = f"http://127.0.0.1:{port}"
+        st_json = None
+        for _ in range(30):
+            try:
+                st, _, raw = http_req(f"{base}/console/api/status")
+                if st == 200:
+                    st_json = json.loads(raw)
+                    break
+            except Exception:
+                time.sleep(0.25)
+        assert st_json is not None, "Standalone zero-arg LegecloOffline.exe did not start within timeout"
+        assert st_json.get("assets_base") is False, (
+            f"Standalone zero-arg launch falsely reported assets_base=True without assets/packs: "
+            f"assets_root={st_json.get('assets_root')!r} archive_dir={st_json.get('archive_dir')!r}"
+        )
+        ws_st = _ws_handshake_status(f"{base}/graphql")
+        assert ws_st == 101, f"Standalone /graphql WebSocket handshake expected 101, got {ws_st}"
+        print("  PASS: Standalone zero-arg launch (no false ready, /graphql WS 101)")
+    finally:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def verify_apks():
@@ -592,6 +817,7 @@ def main():
     verify_assets_and_fonts()
     verify_zero_self_translation()
     verify_live_http_api()
+    verify_standalone_zero_arg()
     if not args.skip_apks:
         verify_apks()
     else:

@@ -79,8 +79,11 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             }
             is ConsoleAction.SetTranslationMode,
             ConsoleAction.SyncTranslations,
+            is ConsoleAction.SaveCommunityTransUrl,
             ConsoleAction.RefreshTranslations,
             is ConsoleAction.ImportTranslation,
+            is ConsoleAction.ImportAiTranslation,
+            is ConsoleAction.ClearTranslations,
             -> launchTranslationAction(
                 scope = viewModelScope,
                 stateFlow = _state,
@@ -223,8 +226,15 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                     _state.update { it.copy(busy = false, inspector = insp, snackbarMessage = it.t(successKey)) }
                     refreshQuietly()
                 } else {
-                    val errMsg = res.json.optString("error", "Error ${res.statusCode}")
-                    _state.update { it.copy(busy = false, snackbarMessage = errMsg) }
+                    val errCode = res.json.optString("code", res.json.optString("error", ""))
+                    val errFallback = res.json.optString("error", "Error ${res.statusCode}")
+                    val fallbackMsg = res.json.optString("message", errFallback)
+                    _state.update {
+                        it.copy(
+                            busy = false,
+                            snackbarMessage = localizeSaveError(it, errCode, fallbackMsg),
+                        )
+                    }
                 }
             } catch (e: IOException) {
                 _state.update { it.copy(busy = false, snackbarMessage = e.message) }
@@ -273,11 +283,28 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 private const val TRANS_HTTP_OK = 200
 private const val ERR_COMMUNITY_URL_NOT_CONFIGURED = "COMMUNITY_URL_NOT_CONFIGURED"
 
+private fun localizeSaveError(state: ConsoleUiState, code: String, fallback: String): String = when (code) {
+    "TUTORIAL_ACTIVE" -> state.t("err_tutorial_active", fallback)
+    "PREREQUISITE_LOCKED" -> fallback.ifEmpty { state.t("err_prereq_locked") }
+    else -> fallback.ifEmpty { code.ifEmpty { "Error" } }
+}
+
+private fun localizeTransError(state: ConsoleUiState, code: String): String = when (code) {
+    "LAYER_MISMATCH" -> state.t("err_trans_layer_mismatch", code)
+    "LAYER_MISMATCH_AI_REJECTED" -> state.t("err_trans_layer_ai_rejected", code)
+    "LANG_MISMATCH" -> state.t("err_trans_lang_mismatch", code)
+    "INVALID_PACK" -> state.t("err_trans_invalid_pack", code)
+    "INVALID_GZIP" -> state.t("err_trans_invalid_gzip", code)
+    "SHA256_MISMATCH" -> state.t("err_trans_sha256_mismatch", code)
+    else -> code
+}
+
 private data class TranslationOutcome(
     val translations: TranslationsStatus? = null,
     val messageKey: String? = null,
     val messageDetail: String = "",
     val isRawError: Boolean = false,
+    val updatedCommunityUrl: String? = null,
 )
 
 private fun launchTranslationAction(
@@ -299,9 +326,16 @@ private fun launchTranslationAction(
             )
         }
         stateFlow.update { cur ->
-            val nextStatus = outcome.translations?.let { tr ->
+            val nextStatus = (outcome.translations?.let { tr ->
                 cur.status.copy(translationMode = tr.mode, translations = tr)
-            } ?: cur.status
+            } ?: cur.status).let { st ->
+                val url = outcome.updatedCommunityUrl
+                if (url != null) {
+                    st.copy(translations = st.translations.copy(communityUrl = url))
+                } else {
+                    st
+                }
+            }
             val msg = formatTranslationMessage(cur, outcome)
             cur.copy(
                 busy = if (showBusy) false else cur.busy,
@@ -334,6 +368,16 @@ private fun executeTranslationAction(
     }
 }
 
+private fun translationSuccessKey(action: ConsoleAction): String? = when (action) {
+    is ConsoleAction.SetTranslationMode -> "msg_trans_mode_updated"
+    ConsoleAction.SyncTranslations -> "msg_trans_sync_ok"
+    is ConsoleAction.SaveCommunityTransUrl -> "msg_trans_url_saved"
+    is ConsoleAction.ImportTranslation -> "msg_trans_import_ok"
+    is ConsoleAction.ImportAiTranslation -> "msg_trans_import_ai_ok"
+    is ConsoleAction.ClearTranslations -> "msg_trans_clear_ok"
+    else -> null
+}
+
 private fun mapTranslationResponse(
     action: ConsoleAction,
     lang: String,
@@ -343,14 +387,14 @@ private fun mapTranslationResponse(
     return when {
         res != null && res.statusCode == TRANS_HTTP_OK -> {
             val fallbackMode = (action as? ConsoleAction.SetTranslationMode)?.mode.orEmpty()
-            val tr = ConsoleJsonParser.parseTranslations(res.json, lang, fallbackMode)
-            val okKey = when (action) {
-                is ConsoleAction.SetTranslationMode -> "msg_trans_mode_updated"
-                ConsoleAction.SyncTranslations -> "msg_trans_sync_ok"
-                is ConsoleAction.ImportTranslation -> "msg_trans_import_ok"
-                else -> null
-            }
-            TranslationOutcome(translations = tr, messageKey = okKey)
+            val payload = res.json.optJSONObject("translations") ?: res.json
+            val tr = ConsoleJsonParser.parseTranslations(payload, lang, fallbackMode)
+            val updatedUrl = (action as? ConsoleAction.SaveCommunityTransUrl)?.url
+            TranslationOutcome(
+                translations = tr,
+                messageKey = translationSuccessKey(action),
+                updatedCommunityUrl = updatedUrl,
+            )
         }
         action is ConsoleAction.SyncTranslations && errCode == ERR_COMMUNITY_URL_NOT_CONFIGURED ->
             TranslationOutcome(messageKey = "msg_trans_sync_unconfigured")
@@ -363,8 +407,11 @@ private fun mapTranslationResponse(
 
 private fun mapTranslationFailure(action: ConsoleAction, detail: String): TranslationOutcome = when (action) {
     ConsoleAction.SyncTranslations -> TranslationOutcome(messageKey = "msg_trans_sync_err", messageDetail = detail)
-    is ConsoleAction.ImportTranslation -> TranslationOutcome(
-        messageKey = "msg_trans_import_err",
+    is ConsoleAction.ImportTranslation,
+    is ConsoleAction.ImportAiTranslation,
+    -> TranslationOutcome(messageKey = "msg_trans_import_err", messageDetail = detail)
+    is ConsoleAction.ClearTranslations -> TranslationOutcome(
+        messageKey = "msg_trans_clear_err",
         messageDetail = detail,
     )
     else -> TranslationOutcome(messageDetail = detail.ifEmpty { "Error" }, isRawError = true)
@@ -373,7 +420,8 @@ private fun mapTranslationFailure(action: ConsoleAction, detail: String): Transl
 private fun formatTranslationMessage(state: ConsoleUiState, outcome: TranslationOutcome): String? = when {
     outcome.isRawError -> outcome.messageDetail.ifEmpty { null }
     outcome.messageKey == null -> null
-    outcome.messageDetail.isNotEmpty() -> "${state.t(outcome.messageKey)}: ${outcome.messageDetail}"
+    outcome.messageDetail.isNotEmpty() ->
+        "${state.t(outcome.messageKey)}: ${localizeTransError(state, outcome.messageDetail)}"
     else -> state.t(outcome.messageKey)
 }
 

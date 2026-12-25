@@ -255,7 +255,10 @@ private fun MainTabContent(
                 },
                 onDownloadPacks = { onAction(ConsoleAction.StartPackDownload(it)) },
                 onSyncTranslations = { onAction(ConsoleAction.SyncTranslations) },
+                onSaveCommunityTransUrl = { onAction(ConsoleAction.SaveCommunityTransUrl(it)) },
                 onImportTranslation = host.onImportTranslation,
+                onImportAiTranslation = host.onImportAiTranslation,
+                onClearTranslations = { onAction(ConsoleAction.ClearTranslations(it)) },
             )
         }
     }

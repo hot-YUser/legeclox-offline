@@ -19,6 +19,7 @@
 1. 取得 `out/windows_v6.0.0/`（獨立可攜目錄，含 `core_data.zip`）。
 2. 執行 `LegecloOffline.exe`（監聽 `127.0.0.1:18590` 並自動開啟 `http://127.0.0.1:18590/ui`）。
 3. 首次使用於控制台下載 `.lcpack` 資源包（或指定既有歸檔目錄 `-archive`），選擇 `日本語`、`繁體中文` 或 `English` 與存檔模式後點擊 **啟動遊戲**。
+4. 升級覆蓋 Windows 版本時，請保留 `legeclox_cl_Data/PlayerPrefs/` 與 `legeclox_cl_Data/user_data/`（以及存檔目錄），避免遺失本地設定與登入狀態。
 
 ### Android
 

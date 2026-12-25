@@ -903,13 +903,18 @@ def _parse_single_string_attr_blob(blob: bytes):
         return None
 
 
-def extract_field_custom_attr_strings(md: bytes) -> dict[tuple[str, str], tuple[int, str]]:
-    """Map (TypeFullName, FieldName) -> (field_token, attr_string) for all single-string field CustomAttributes."""
+def extract_field_custom_attr_strings(md: bytes) -> dict[tuple[str, str], tuple[int, int, str]]:
+    """Map (TypeFullName, FieldName) -> (range_idx, field_token, attr_string) for all single-string field CustomAttributes.
+
+    Scopes attributeDataRange strictly by Il2CppImageDefinition [customAttributeStart, customAttributeStart + customAttributeCount)
+    so cross-assembly 0x04xxxxxx field_token collisions never occur.
+    """
     fields = struct.unpack_from("<64i", md, 0)
     str_off = fields[6]
     fld_off = fields[24]
     nt_off, nt_sz = fields[32], fields[33]
     td_off, td_sz = fields[40], fields[41]
+    img_off, img_sz = fields[42], fields[43]
     ad_off = fields[50]
     adr_off, adr_sz = fields[52], fields[53]
 
@@ -946,51 +951,76 @@ def extract_field_custom_attr_strings(md: bytes) -> dict[tuple[str, str], tuple[
             cur = par
         return "+".join(reversed(parts))
 
-    tok_to_blob = {}
+    n_imgs = img_sz // 40
     n_ranges = adr_sz // 8 - 1
-    for i in range(n_ranges):
-        tok, s_off = struct.unpack_from("<2I", md, adr_off + i * 8)
-        _, e_off = struct.unpack_from("<2I", md, adr_off + (i + 1) * 8)
-        if (tok >> 24) == 0x04:
-            tok_to_blob[tok] = md[ad_off + s_off : ad_off + e_off]
-
     out = {}
-    for ti in range(total_types):
-        _, _, f_start, f_cnt = td_info[ti]
-        if f_start < 0 or f_cnt <= 0:
+    for img_idx in range(n_imgs):
+        _, _, t_start, t_cnt, _, _, _, _, ca_start, ca_cnt = struct.unpack_from("<iiiIiIiIiI", md, img_off + img_idx * 40)
+        if ca_cnt <= 0 or t_cnt <= 0:
             continue
-        tname = None
-        for k in range(f_cnt):
-            fni, _, ftok = struct.unpack_from("<3I", md, fld_off + (f_start + k) * 12)
-            blob = tok_to_blob.get(ftok)
-            if blob is None:
+        assert 0 <= ca_start and ca_start + ca_cnt <= n_ranges, (
+            f"Image {img_idx} customAttribute range [{ca_start}, +{ca_cnt}) out of bounds (n_ranges={n_ranges})"
+        )
+        # Per-image (img_idx, field_token) -> (range_idx, blob); verified unique within each image
+        img_tok_to_blob = {}
+        for r_idx in range(ca_start, ca_start + ca_cnt):
+            tok, s_off = struct.unpack_from("<2I", md, adr_off + r_idx * 8)
+            _, e_off = struct.unpack_from("<2I", md, adr_off + (r_idx + 1) * 8)
+            if (tok >> 24) == 0x04:
+                assert tok not in img_tok_to_blob, (
+                    f"Duplicate field_token {hex(tok)} inside image {img_idx}"
+                )
+                img_tok_to_blob[tok] = (r_idx, md[ad_off + s_off : ad_off + e_off])
+
+        for ti in range(t_start, t_start + t_cnt):
+            _, _, f_start, f_cnt = td_info[ti]
+            if f_start < 0 or f_cnt <= 0:
                 continue
-            parsed = _parse_single_string_attr_blob(blob)
-            if parsed is None:
-                continue
-            if tname is None:
-                tname = full_type_name(ti)
-            out[(tname, get_cstr(fni))] = (ftok, parsed[0])
+            tname = None
+            for k in range(f_cnt):
+                fni, _, ftok = struct.unpack_from("<3I", md, fld_off + (f_start + k) * 12)
+                hit = img_tok_to_blob.get(ftok)
+                if hit is None:
+                    continue
+                r_idx, blob = hit
+                parsed = _parse_single_string_attr_blob(blob)
+                if parsed is None:
+                    continue
+                if tname is None:
+                    tname = full_type_name(ti)
+                out[(tname, get_cstr(fni))] = (r_idx, ftok, parsed[0])
     return out
 
 
-def patch_custom_attribute_strings(md: bytes, oth_attr_map: dict[tuple[str, str], tuple[int, str]], lang_code: str) -> tuple[bytes, int]:
-    """Transplant official (TypeFullName, FieldName) CustomAttribute strings into md's attributeData."""
+def patch_custom_attribute_strings(
+    md: bytes,
+    oth_attr_map: dict[tuple[str, str], tuple[int, int, str]],
+    lang_code: str,
+) -> tuple[bytes, int, list[dict]]:
+    """Transplant official (TypeFullName, FieldName) CustomAttribute strings into md's attributeData.
+
+    Indexes replacements strictly by unique attributeDataRange index (scoped per image)
+    so cross-assembly field_token collisions cannot overwrite unrelated attributes.
+    """
     jp_attrs = extract_field_custom_attr_strings(md)
-    tok_replace = {}
-    for key, (jp_tok, jp_str) in jp_attrs.items():
+    range_replace: dict[int, tuple[tuple[str, str], int, str, str]] = {}
+    for key, (jp_ridx, jp_tok, jp_str) in jp_attrs.items():
         oth = oth_attr_map.get(key)
         if not oth:
             continue
-        _, oth_str = oth
+        _, _, oth_str = oth
         if not oth_str or oth_str == jp_str:
             continue
         if lang_code == "en" and re.search(r"[\u3040-\u30ff]", oth_str):
             continue
-        tok_replace[jp_tok] = oth_str
+        if not CJK_RE.search(jp_str):
+            # Never overwrite non-CJK field CustomAttributes (e.g. technical identifiers/comments)
+            continue
+        assert jp_ridx not in range_replace, f"Duplicate range_idx {jp_ridx} for {key}"
+        range_replace[jp_ridx] = (key, jp_tok, jp_str, oth_str)
 
-    if not tok_replace:
-        return md, 0
+    if not range_replace:
+        return md, 0, []
 
     fields = struct.unpack_from("<64i", md, 0)
     ad_off = fields[50]
@@ -1003,6 +1033,7 @@ def patch_custom_attribute_strings(md: bytes, oth_attr_map: dict[tuple[str, str]
     new_ad_off = len(out)
     new_ad = bytearray()
     replaced = 0
+    changed_log: list[dict] = []
 
     for i in range(n_ranges):
         tok, s_off = struct.unpack_from("<2I", md, adr_off + i * 8)
@@ -1010,14 +1041,21 @@ def patch_custom_attribute_strings(md: bytes, oth_attr_map: dict[tuple[str, str]
         blob = md[ad_off + s_off : ad_off + e_off]
         new_start = len(new_ad)
         struct.pack_into("<2I", out, adr_off + i * 8, tok, new_start)
-        if tok in tok_replace:
+        rep = range_replace.get(i)
+        if rep is not None:
+            key, exp_tok, jp_str, oth_str = rep
+            assert tok == exp_tok, f"range {i} token mismatch for {key}: {hex(tok)} != {hex(exp_tok)}"
             parsed = _parse_single_string_attr_blob(blob)
-            if parsed is not None:
-                _, str_len_pos, s_end = parsed
-                nb = tok_replace[tok].encode("utf-8")
-                blob = blob[:str_len_pos] + _write_ci32_nonneg(len(nb)) + nb + blob[s_end:]
-                replaced += 1
+            assert parsed is not None, f"range {i} ({key}) failed to re-parse single-string blob"
+            orig_val, str_len_pos, s_end = parsed
+            assert orig_val == jp_str, f"range {i} ({key}) string mismatch: {orig_val!r} != {jp_str!r}"
+            nb = oth_str.encode("utf-8")
+            blob = blob[:str_len_pos] + _write_ci32_nonneg(len(nb)) + nb + blob[s_end:]
+            replaced += 1
+            changed_log.append({"type": key[0], "field": key[1], "range_idx": i, "token": hex(tok), "jp": jp_str, "new": oth_str})
         new_ad.extend(blob)
+
+    assert replaced == len(range_replace), f"Replaced {replaced} != planned {len(range_replace)}"
 
     # Trailing sentinel range entry
     sent_tok = struct.unpack_from("<I", md, adr_off + n_ranges * 8)[0]
@@ -1030,7 +1068,33 @@ def patch_custom_attribute_strings(md: bytes, oth_attr_map: dict[tuple[str, str]
 
     # Update header attributeDataOffset (field 50 -> byte 200) & attributeDataSize (field 51 -> byte 204)
     struct.pack_into("<ii", out, 50 * 4, new_ad_off, new_ad_sz)
-    return bytes(out), replaced
+    return bytes(out), replaced, changed_log
+
+
+def _verify_no_unexpected_attr_changes(orig_md: bytes, patched_md: bytes, allowed_ranges: set[int]) -> int:
+    """Hard byte-level verification across every attributeDataRange entry."""
+    oh = struct.unpack_from("<64i", orig_md, 0)
+    ph = struct.unpack_from("<64i", patched_md, 0)
+    oad_off, oadr_off, oadr_sz = oh[50], oh[52], oh[53]
+    pad_off, padr_off, padr_sz = ph[50], ph[52], ph[53]
+    assert oadr_sz == padr_sz, f"attributeDataRangeSize changed: {oadr_sz} != {padr_sz}"
+    n_ranges = oadr_sz // 8 - 1
+    non_cjk_corrupted = 0
+    for i in range(n_ranges):
+        otok, os_off = struct.unpack_from("<2I", orig_md, oadr_off + i * 8)
+        _, oe_off = struct.unpack_from("<2I", orig_md, oadr_off + (i + 1) * 8)
+        ptok, ps_off = struct.unpack_from("<2I", patched_md, padr_off + i * 8)
+        _, pe_off = struct.unpack_from("<2I", patched_md, padr_off + (i + 1) * 8)
+        assert otok == ptok, f"Token mismatch at range {i}: {hex(otok)} != {hex(ptok)}"
+        ob = orig_md[oad_off + os_off : oad_off + oe_off]
+        pb = patched_md[pad_off + ps_off : pad_off + pe_off]
+        if ob != pb:
+            assert i in allowed_ranges, f"Unexpected CustomAttribute modification at range {i} (token {hex(otok)})"
+            op = _parse_single_string_attr_blob(ob)
+            if op is None or not CJK_RE.search(op[0]):
+                non_cjk_corrupted += 1
+    assert non_cjk_corrupted == 0, f"Detected {non_cjk_corrupted} non-CJK CustomAttribute overwrites!"
+    return non_cjk_corrupted
 
 
 def patch_metadata_bytes(orig_md: bytes, mapping: dict[str, str]) -> tuple[bytes, int]:
@@ -1103,17 +1167,20 @@ def main():
             dst_file = dst_dir / "global-metadata.dat"
             if mp is None:
                 dst_file.write_bytes(base_md)
-                rep, attr_rep = 0, 0
+                rep, attr_rep, non_cjk_bad = 0, 0, 0
             else:
                 patched, rep = patch_metadata_bytes(base_md, mp)
-                patched, attr_rep = patch_custom_attribute_strings(patched, amap, lang)
-                # Round-trip verification of Enum DisplayName attributes & localized string literals
+                patched, attr_rep, attr_log = patch_custom_attribute_strings(patched, amap, lang)
+                non_cjk_bad = _verify_no_unexpected_attr_changes(
+                    base_md, patched, {entry["range_idx"] for entry in attr_log}
+                )
+                # Strict round-trip verification of Enum DisplayName attributes & localized string literals
                 chk_attrs = extract_field_custom_attr_strings(patched)
-                c_key = ("Common.Enum.CommonParameterIconType", "attack")
-                if c_key in chk_attrs:
-                    got_atk = chk_attrs[c_key][1]
-                    exp_atk = "物攻" if lang == "zh-TW" else "Attack"
-                    assert got_atk == exp_atk, f"Expected {c_key}=={exp_atk!r}, got {got_atk!r}"
+                c_key = ("Common.Resource.CommonParameterIconType", "attack")
+                assert c_key in chk_attrs, f"{plat}/{lang} missing required CustomAttribute key {c_key}"
+                got_atk = chk_attrs[c_key][2]
+                exp_atk = "物攻" if lang == "zh-TW" else "Attack"
+                assert got_atk == exp_atk, f"Expected {c_key}=={exp_atk!r}, got {got_atk!r}"
                 chk_lits = parse_metadata_literals(patched)
                 chk_lit_set = set(chk_lits)
                 assert not any("</color=" in s for s in chk_lits), f"{lang} metadata contains malformed </color= tag!"
@@ -1167,8 +1234,17 @@ def main():
                     ):
                         assert req_s in chk_lit_set, f"EN metadata missing expected literal: {req_s!r}"
                 dst_file.write_bytes(patched)
-            summary[plat][lang] = {"size": dst_file.stat().st_size, "replaced": rep, "attrs_replaced": attr_rep}
-            print(f"  Wrote {dst_file.relative_to(REPO)} ({dst_file.stat().st_size:,} B, replaced={rep}, attrs={attr_rep})", flush=True)
+            summary[plat][lang] = {
+                "size": dst_file.stat().st_size,
+                "replaced": rep,
+                "attrs_replaced": attr_rep,
+                "attrs_non_cjk_corrupted": non_cjk_bad,
+            }
+            print(
+                f"  Wrote {dst_file.relative_to(REPO)} ({dst_file.stat().st_size:,} B, "
+                f"replaced={rep}, attrs={attr_rep}, non_cjk_corrupted={non_cjk_bad})",
+                flush=True,
+            )
 
     # Save audit report
     audit = {

@@ -3,14 +3,18 @@
 Build semantic .lcpack asset bundles and lcpack_manifest.json for Legend Clover X v6.0.0.
 
 Architecture:
-  - 10 common-* packs (11.42 GB, 72.3% of total game): shared across Windows & Android.
+  - 12 common-* packs (10 base + 2 lang): shared across Windows & Android.
     UnityFS TextAsset bundles have Block 0 stored uncompressed so m_TargetPlatform sits
     at an exact uncompressed byte offset (plat_off); Android writes verbatim (13) and
     Windows flips 1 byte (13 -> 19) on unpack with zero recompression.
-  - 5 winr-* packs (5.23 GB): Windows Direct3D 11 textures/shaders + TW/EN UI overlays.
-  - 5 dgs-* packs (5.26 GB): Android GLES3/ASTC textures/shaders + TW/EN UI overlays.
-  - Every .lcpack strictly < 1.95 GiB (safe for GitHub Release 2 GiB limit).
+  - 5 winr-* packs (3 base + 2 lang): Windows Direct3D 11 textures/shaders + TW/EN UI overlays
+    (winr-ui-core includes the 73 exclusive gacha banners declared in fileInfo_winr_ja.json).
+  - 5 dgs-* packs (3 base + 2 lang): Android GLES3/ASTC textures/shaders + TW/EN UI overlays
+    (dgs-ui-core includes the 73 exclusive gacha banners declared in fileInfo_dgs_ja.json).
+  - 22 packs total. Every .lcpack strictly < 1.95 GiB (safe for GitHub Release 2 GiB limit).
 """
+
+from __future__ import annotations
 
 import argparse
 import concurrent.futures
@@ -197,10 +201,17 @@ def build_pack_plan():
     add_pack("lang-zh-tw-dgs", "dgs", "dgs", "optional", "Android 繁體中文 5.1 核心與完整介面層", lang="zh-TW")
     add_pack("lang-en-dgs", "dgs", "dgs", "optional", "Android 英文 5.1 核心與完整介面層", lang="en")
 
+    ex_banners = sorted(om.get("exclusive_banners", []))
+    assert len(ex_banners) == 73, f"Expected 73 exclusive_banners in overlay_manifest.json, got {len(ex_banners)}"
+    ex_banners_set = set(ex_banners)
+
     sound_adv_all = []
     movie_adv_all = []
 
     for name in sorted(a_map.keys()):
+        if name in ex_banners_set:
+            # Exclusive banners come from TW overlay / TW archive, added explicitly below
+            continue
         asz = a_map[name]
         if name == "dgs":
             packs["dgs-ui-core"]["items"].append(("dgs", dgs_res / "dgs", asz, "dgs", False))
@@ -244,6 +255,21 @@ def build_pack_plan():
 
     if "winr" in w_map:
         packs["winr-ui-core"]["items"].append(("winr", win_res / "winr", w_map["winr"], "winr", False))
+
+    # Include the 73 exclusive gacha banners declared in fileInfo_{winr,dgs}_ja.json inside the
+    # required base packs so lang=ja never hits 404 / AssetBundleLoadAsyncJob NRE on the gacha page.
+    for rel in ex_banners:
+        w_src = WINR_OV_DIR / "tw_overlay" / rel
+        if not w_src.is_file():
+            w_src = WINR_OV_DIR / "en_overlay" / rel
+        assert w_src.is_file(), f"Missing exclusive banner for winr-ui-core: {rel}"
+        packs["winr-ui-core"]["items"].append((rel, w_src, w_map.get(rel, w_src.stat().st_size), "winr", False))
+
+        d_src = tw_dgs_res / rel
+        if not d_src.is_file():
+            d_src = en_dgs_res / rel
+        assert d_src.is_file(), f"Missing exclusive banner for dgs-ui-core: {rel}"
+        packs["dgs-ui-core"]["items"].append((rel, d_src, a_map.get(rel, d_src.stat().st_size), "dgs", False))
 
     for i, bucket in enumerate(split_balanced(sound_adv_all, 3), 1):
         packs[f"common-sound-adv-{i}"]["items"].extend(bucket)
@@ -354,9 +380,18 @@ def _load_one_item(item):
     return (rel, target_dir, raw, plat_off)
 
 
-def write_lcpack_file(pack_def, out_path: Path):
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_suffix(".lcpack.tmp")
+def write_lcpack_file(pack_def, out_path: Path | None):
+    """Build or stream-hash one v1 .lcpack archive.
+
+    When out_path is None, streams the exact byte sequence (entries + JSON index + LCPK footer)
+    directly through SHA-256 without persisting multi-GB binaries to disk.
+    """
+    tmp = None
+    fout = None
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(".lcpack.tmp")
+        fout = open(tmp, "wb")
     h = hashlib.sha256()
     entries = []
     offset = 0
@@ -364,29 +399,31 @@ def write_lcpack_file(pack_def, out_path: Path):
     skipped = 0
     items = pack_def["items"]
 
-    with open(tmp, "wb") as fout, concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-        batch_size = 128
-        for start in range(0, len(items), batch_size):
-            batch = items[start : start + batch_size]
-            results = list(pool.map(_load_one_item, batch))
-            for res in results:
-                if res is None:
-                    skipped += 1
-                    continue
-                rel, target_dir, raw, plat_off = res
-                fout.write(raw)
-                h.update(raw)
-                entries.append({
-                    "path": rel,
-                    "target_dir": target_dir,
-                    "offset": offset,
-                    "size": len(raw),
-                    "plat_off": plat_off,
-                })
-                offset += len(raw)
-                written_files += 1
-            if written_files and written_files % 2500 < batch_size:
-                print(f"  [{pack_def['id']}] {written_files}/{len(items)} files ({offset/1e6:.1f} MB)...", flush=True)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            batch_size = 128
+            for start in range(0, len(items), batch_size):
+                batch = items[start : start + batch_size]
+                results = list(pool.map(_load_one_item, batch))
+                for res in results:
+                    if res is None:
+                        skipped += 1
+                        continue
+                    rel, target_dir, raw, plat_off = res
+                    if fout is not None:
+                        fout.write(raw)
+                    h.update(raw)
+                    entries.append({
+                        "path": rel,
+                        "target_dir": target_dir,
+                        "offset": offset,
+                        "size": len(raw),
+                        "plat_off": plat_off,
+                    })
+                    offset += len(raw)
+                    written_files += 1
+                if written_files and written_files % 2500 < batch_size:
+                    print(f"  [{pack_def['id']}] {written_files}/{len(items)} files ({offset/1e6:.1f} MB)...", flush=True)
 
         idx_bytes = json.dumps(
             {
@@ -398,19 +435,30 @@ def write_lcpack_file(pack_def, out_path: Path):
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8")
-        fout.write(idx_bytes)
+        if fout is not None:
+            fout.write(idx_bytes)
         h.update(idx_bytes)
 
         footer = struct.pack("<QI4s", offset, len(idx_bytes), b"LCPK")
-        fout.write(footer)
+        if fout is not None:
+            fout.write(footer)
         h.update(footer)
+    finally:
+        if fout is not None:
+            fout.close()
 
     total_sz = offset + len(idx_bytes) + 16
+    if skipped > 0:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"Pack {pack_def['id']} skipped {skipped} missing source file(s)!")
     if total_sz > MAX_PACK_BYTES:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
         raise RuntimeError(f"Pack {pack_def['id']} exceeded 1.95 GiB limit: {total_sz:,} B")
 
-    tmp.replace(out_path)
+    if tmp is not None and out_path is not None:
+        tmp.replace(out_path)
     return total_sz, h.hexdigest(), written_files, skipped
 
 
@@ -418,8 +466,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="/tmp/legeclo_lcpacks", help="Output directory for .lcpack files")
     ap.add_argument("--manifest-only", action="store_true", help="Generate lcpack_manifest.json without writing .lcpack binaries")
-    ap.add_argument("--pack", action="append", default=[], help="Build only specific pack ID(s)")
-    ap.add_argument("--all", action="store_true", help="Build all 20 .lcpack bundles")
+    ap.add_argument("--compute-sha256", action="store_true", help="Stream-compute exact size & SHA-256 for selected packs (all 22 if no --pack given) without keeping multi-GB binaries on disk")
+    ap.add_argument("--pack", action="append", default=[], help="Build/hash only specific pack ID(s)")
+    ap.add_argument("--all", action="store_true", help="Build all 22 .lcpack bundles")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -438,6 +487,11 @@ def main():
     build_ids = set(args.pack)
     if args.all:
         build_ids = set(packs.keys())
+    stream_only = False
+    if args.compute_sha256:
+        if not build_ids:
+            build_ids = set(packs.keys())
+        stream_only = True
     if args.manifest_only:
         build_ids = set()
 
@@ -454,11 +508,12 @@ def main():
 
         if pid in build_ids:
             t1 = time.time()
-            out_path = out_dir / pdef["file"]
+            out_path = None if stream_only else (out_dir / pdef["file"])
             sz, sha, written, skipped = write_lcpack_file(pdef, out_path)
             fcount = written
+            verb = "Hashed" if stream_only else "Built"
             print(
-                f"[lcpack] Built {pid:22s}: {written:6d} files (skip={skipped}), "
+                f"[lcpack] {verb} {pid:22s}: {written:6d} files (skip={skipped}), "
                 f"{sz/1e6:7.1f} MB, sha256={sha[:12]}... ({time.time()-t1:.1f}s)",
                 flush=True,
             )

@@ -44,10 +44,12 @@ typedef void* (*fn_value_box)(void* klass, void* data);
 typedef void* (*fn_array_new)(void* elem_cls, uintptr_t len);
 typedef uint32_t (*fn_array_length)(void* arr);
 typedef void  (*fn_field_static_get_value)(void* field, void* value);
+typedef void* (*fn_resolve_icall)(const char* name);
 static fn_value_box p_value_box = NULL;
 static fn_array_new p_array_new = NULL;
 static fn_array_length p_array_length = NULL;
 static fn_field_static_get_value p_field_static_get_value = NULL;
+static fn_resolve_icall p_resolve_icall = NULL;
 static void* g_cls_system_byte = NULL;
 
 typedef struct {
@@ -232,7 +234,9 @@ static void hook_ReceiveDmmPremium(void* on_success, void* method) {
     }
 }
 
+typedef void (*fn_pim_ctor)(void* self, void* pid, void* pwd, void* idt, void* acc, void* method);
 static void* g_pim_cls = NULL;
+static fn_pim_ctor p_orig_pim_ctor = NULL;
 static size_t g_pim_off_pid = 0;
 static size_t g_pim_off_pwd = 0;
 static size_t g_pim_off_idt = 0;
@@ -242,24 +246,32 @@ static int g_pim_logged = 0;
 static void refresh_active_slot_tag(int force);
 
 static void hook_PlayerIdentifierModel_ctor(void* self, void* pid, void* pwd, void* idt, void* acc, void* method) {
-    (void)method;
     if (!self) return;
     // Guard against MSVC /OPT:ICF & LLD ICF folding PlayerIdentifierModel..ctor with other
     // 4-field constructors (e.g. AnnouncementPopupModel..ctor, SynergyMasterModel..ctor).
+    // Calling through the trampoline preserves Unity's incremental GC write barrier for all peers.
     if (g_pim_cls && p_object_get_class && p_object_get_class(self) == g_pim_cls) {
         refresh_active_slot_tag(1);
         if (is_il2cpp_str_empty(pid)) pid = p_string_new("100001");
         if (is_il2cpp_str_empty(pwd)) pwd = p_string_new("offline-password-v600");
         if (is_il2cpp_str_empty(idt)) idt = p_string_new("offline-id-token-v600");
         if (is_il2cpp_str_empty(acc)) acc = p_string_new("offline-access-token-v600");
-        if (g_pim_off_pid) *(void**)((uint8_t*)self + g_pim_off_pid) = pid;
-        if (g_pim_off_pwd) *(void**)((uint8_t*)self + g_pim_off_pwd) = pwd;
-        if (g_pim_off_idt) *(void**)((uint8_t*)self + g_pim_off_idt) = idt;
-        if (g_pim_off_acc) *(void**)((uint8_t*)self + g_pim_off_acc) = acc;
         if (!g_pim_logged) {
             g_pim_logged = 1;
             plat_log("[v6hook] PlayerIdentifierModel..ctor populated offline credentials");
         }
+        if (p_orig_pim_ctor) {
+            p_orig_pim_ctor(self, pid, pwd, idt, acc, method);
+            return;
+        }
+        if (g_pim_off_pid) *(void**)((uint8_t*)self + g_pim_off_pid) = pid;
+        if (g_pim_off_pwd) *(void**)((uint8_t*)self + g_pim_off_pwd) = pwd;
+        if (g_pim_off_idt) *(void**)((uint8_t*)self + g_pim_off_idt) = idt;
+        if (g_pim_off_acc) *(void**)((uint8_t*)self + g_pim_off_acc) = acc;
+        return;
+    }
+    if (p_orig_pim_ctor) {
+        p_orig_pim_ctor(self, pid, pwd, idt, acc, method);
         return;
     }
     *(void**)((uint8_t*)self + 0x10) = pid;
@@ -375,11 +387,99 @@ static uint8_t hook_LegendMastery_AnyCanLegendEnhance_1(int32_t group_id, void* 
     return 0;
 }
 
-// ---- 2c3. MenuPlatePageBehaviour menuSupportButton -> Open Offline Console ----
+// ---- 2c3. MenuPlatePageBehaviour menuSupportButton -> Open Offline Console (ICF-guarded) ----
+typedef void* (*fn_base_get_state)(void* self, void* method);
+typedef uint8_t (*fn_substate_is_state)(void* st, int32_t state, void* method);
+typedef void (*fn_substate_set_state)(void* st, int32_t state, uint8_t force, void* method);
+
+static void* g_cls_menu_plate = NULL;
+static fn_base_get_state p_base_get_state = NULL;
+static fn_substate_is_state p_substate_is_state = NULL;
+static fn_substate_set_state p_substate_set_state = NULL;
+
 static void hook_MenuSupportButton_Click(void* self, void* method) {
-    (void)self; (void)method;
-    plat_log("[v6hook] Menu Support button tapped -> opening offline console");
-    plat_open_console();
+    (void)method;
+    if (self && g_cls_menu_plate && p_object_get_class &&
+        p_object_get_class(self) == g_cls_menu_plate) {
+        plat_log("[v6hook] Menu Support button tapped -> opening offline console");
+        plat_open_console();
+        return;
+    }
+    // MSVC /OPT:ICF peer fallback (LegendMasteryPageBehaviour Back, EventLoginBonusPopupBehaviour Close,
+    // StaminaRecoveryPopupBehaviour): restore exact original state transition:
+    //   if (this.get_state().IsState(0)) this.get_state().SetState(7, true);
+    if (self && p_base_get_state && p_substate_is_state && p_substate_set_state) {
+        void* st = p_base_get_state(self, NULL);
+        if (st && p_substate_is_state(st, 0, NULL)) {
+            void* st2 = p_base_get_state(self, NULL);
+            if (st2) p_substate_set_state(st2, 7, 1, NULL);
+        }
+    }
+}
+
+// ---- 2c4. Block dead external URLs in UnityEngine.Application.OpenURL (covers WebPageUtility.OpenURL) ----
+typedef void (*fn_app_open_url_icall)(void* url_str);
+static fn_app_open_url_icall p_app_open_url_icall = NULL;
+
+static int host_matches_domain(const char* host, const char* domain) {
+    size_t hlen = strlen(host);
+    size_t dlen = strlen(domain);
+    if (hlen < dlen) return 0;
+    if (hlen == dlen) return STRCASECMP(host, domain) == 0;
+    return host[hlen - dlen - 1] == '.' && STRCASECMP(host + hlen - dlen, domain) == 0;
+}
+
+static int is_blocked_external_url(const char* url) {
+    if (!url || url[0] == '\0') return 0;
+    const char* sep = strstr(url, "://");
+    if (!sep) return 0;
+    const char* hstart = sep + 3;
+    char host[256];
+    size_t j = 0;
+    if (*hstart == '[') {
+        for (const char* p = hstart; *p && j + 1 < sizeof(host); p++) {
+            host[j++] = *p;
+            if (*p == ']') break;
+        }
+    } else {
+        for (const char* p = hstart; *p && *p != '/' && *p != '?' && *p != '#' && *p != ':' && j + 1 < sizeof(host); p++) {
+            host[j++] = *p;
+        }
+    }
+    host[j] = '\0';
+    if (host[0] == '\0') return 0;
+    if (STRCASECMP(host, "127.0.0.1") == 0 ||
+        STRCASECMP(host, "localhost") == 0 ||
+        STRCASECMP(host, "[::1]") == 0) {
+        return 0;
+    }
+    static const char* const k_blocked_domains[] = {
+        "dmm.co.jp",
+        "dmm.com",
+        "dmmgames.com",
+        "legend-clover.net"
+    };
+    for (size_t i = 0; i < sizeof(k_blocked_domains) / sizeof(k_blocked_domains[0]); i++) {
+        if (host_matches_domain(host, k_blocked_domains[i])) return 1;
+    }
+    return 0;
+}
+
+static void hook_Application_OpenURL(void* url_str, void* method) {
+    (void)method;
+    if (!url_str) return;
+    char url[1024];
+    hook_common_str_to_utf8(url_str, url, sizeof(url));
+    if (is_blocked_external_url(url)) {
+        plat_log("[v6hook] Blocked dead external URL in Application.OpenURL: %s", url);
+        return;
+    }
+    if (!p_app_open_url_icall && p_resolve_icall) {
+        p_app_open_url_icall = (fn_app_open_url_icall)p_resolve_icall("UnityEngine.Application::OpenURL(System.String)");
+    }
+    if (p_app_open_url_icall) {
+        p_app_open_url_icall(url_str);
+    }
 }
 
 // ---- 2d. Localized Opening PV Movie Hook (Common.Resource.PathUtility.GetOpeningMoviePath) ----
@@ -667,6 +767,8 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
         if (is_winr) {
             snprintf(out, out_sz, "%s/pc_jp/legeclox_cl/legeclox_cl_Data/resource/%s", g_hcfg.archive_dir, r);
             if (plat_file_exists(out)) return 1;
+            snprintf(out, out_sz, "%s/legeclox_cl_Data/resource/%s", g_hcfg.archive_dir, r);
+            if (plat_file_exists(out)) return 1;
         } else {
             snprintf(out, out_sz, "%s/jp_dgs/%s", g_hcfg.archive_dir, r);
             if (plat_file_exists(out)) return 1;
@@ -730,9 +832,16 @@ static void* resolve_full_path_str(void* path_str) {
     char buf[1024];
     il2cpp_str_to_utf8(path_str, buf, sizeof(buf));
     const char* marker = strstr(buf, "/resource/");
+    if (!marker) marker = strstr(buf, "\\resource\\");
     if (marker) {
+        char rel[512];
+        size_t j = 0;
+        for (const char* p = marker + 10; *p && j + 1 < sizeof(rel); p++) {
+            rel[j++] = (*p == '\\') ? '/' : *p;
+        }
+        rel[j] = '\0';
         char cand[1536];
-        if (resolve_overlay_buf(marker + 10, cand, sizeof(cand))) return p_string_new(cand);
+        if (resolve_overlay_buf(rel, cand, sizeof(cand))) return p_string_new(cand);
     }
     return path_str;
 }
@@ -909,8 +1018,6 @@ static void* hook_PlayerPrefsTypeExtend_GetKey(int32_t type, void* method) {
 typedef void (*fn_popup_setup_close)(void* self, void* ua, void* method);
 typedef void (*fn_btn_change_normal)(void* btn, void* method);
 typedef void (*fn_btn_set_listener)(void* btn, int32_t sound_type, void* ua_arr, void* method);
-typedef void* (*fn_base_get_state)(void* self, void* method);
-typedef void (*fn_substate_set_state)(void* st, int32_t state, uint8_t force, void* method);
 typedef void (*fn_ua_ctor)(void* ua, void* target, intptr_t method_ptr, void* method);
 
 static size_t g_icp_off_decide = 0;
@@ -926,8 +1033,6 @@ static fn_ua_ctor p_ua_ctor = NULL;
 static fn_popup_setup_close p_popup_setup_close = NULL;
 static fn_btn_change_normal p_btn_change_normal = NULL;
 static fn_btn_set_listener p_btn_set_listener = NULL;
-static fn_base_get_state p_base_get_state = NULL;
-static fn_substate_set_state p_substate_set_state = NULL;
 static void* g_mi_tmp_set_text_icp = NULL;
 
 static void* make_unity_action_for(void* target, void* mi) {
@@ -1048,6 +1153,7 @@ void hook_common_install_all(void* il2cpp_lib) {
     p_array_new = (fn_array_new)plat_dlsym(il2cpp_lib, "il2cpp_array_new");
     p_array_length = (fn_array_length)plat_dlsym(il2cpp_lib, "il2cpp_array_length");
     p_field_static_get_value = (fn_field_static_get_value)plat_dlsym(il2cpp_lib, "il2cpp_field_static_get_value");
+    p_resolve_icall = (fn_resolve_icall)plat_dlsym(il2cpp_lib, "il2cpp_resolve_icall");
     ingame_ui_bind_extra_symbols(il2cpp_lib);
 
     if (!p_domain_get || !p_domain_get_assemblies || !p_assembly_get_image || !p_image_get_name ||
@@ -1149,7 +1255,7 @@ void hook_common_install_all(void* il2cpp_lib) {
         if (prm && *(void**)prm) plat_patch_jmp(*(void**)prm, (void*)hook_ReceiveDmmPremium);
     }
 
-    // B2) PlayerIdentifierModel..ctor(4) with ICF exact-class guard
+    // B2) PlayerIdentifierModel..ctor(4) with ICF exact-class guard + trampoline (preserves GC write barrier)
     void* pim_cls = p_class_from_name(img, "Domains.User.Profile.Model", "PlayerIdentifierModel");
     if (pim_cls) {
         g_pim_cls = pim_cls;
@@ -1163,8 +1269,15 @@ void hook_common_install_all(void* il2cpp_lib) {
         if (f4) g_pim_off_acc = p_field_get_offset(f4);
         void* ctor = p_class_get_method_from_name(pim_cls, ".ctor", 4);
         if (ctor && *(void**)ctor) {
-            int ok = plat_patch_jmp(*(void**)ctor, (void*)hook_PlayerIdentifierModel_ctor);
-            plat_log("[v6hook] Hooked PlayerIdentifierModel..ctor (ICF-guarded) ok=%d", ok);
+            void* orig = NULL;
+            int ok = plat_patch_hook(*(void**)ctor, (void*)hook_PlayerIdentifierModel_ctor, &orig);
+            if (ok && orig) {
+                p_orig_pim_ctor = (fn_pim_ctor)orig;
+                plat_log("[v6hook] Hooked PlayerIdentifierModel..ctor (ICF-guarded trampoline) ok=1");
+            } else {
+                ok = plat_patch_jmp(*(void**)ctor, (void*)hook_PlayerIdentifierModel_ctor);
+                plat_log("[v6hook] Hooked PlayerIdentifierModel..ctor (ICF-guarded jmp fallback) ok=%d", ok);
+            }
         }
     }
 
@@ -1267,9 +1380,27 @@ void hook_common_install_all(void* il2cpp_lib) {
     }
 
     // C4) Repurpose Menu -> Contact Support button as unified in-game Offline Console launcher
+    //     Bind BaseBehaviour.get_state / SubState.{IsState,SetState} unconditionally so MSVC ICF peers
+    //     (LegendMasteryPageBehaviour Back, EventLoginBonusPopupBehaviour Close, StaminaRecoveryPopupBehaviour)
+    //     restore their exact original state transitions.
+    {
+        void* bb_cls = p_class_from_name(img, "Common", "BaseBehaviour");
+        void* ss_cls = p_class_from_name(img, "Common.Utils", "SubState");
+        if (bb_cls) {
+            void* m_gs = p_class_get_method_from_name(bb_cls, "get_state", 0);
+            if (m_gs && *(void**)m_gs) p_base_get_state = (fn_base_get_state)(*(void**)m_gs);
+        }
+        if (ss_cls) {
+            void* m_is = p_class_get_method_from_name(ss_cls, "IsState", 1);
+            void* m_ss = p_class_get_method_from_name(ss_cls, "SetState", 2);
+            if (m_is && *(void**)m_is) p_substate_is_state = (fn_substate_is_state)(*(void**)m_is);
+            if (m_ss && *(void**)m_ss) p_substate_set_state = (fn_substate_set_state)(*(void**)m_ss);
+        }
+    }
     void* mp_cls = p_class_from_name(img, "Alter.UI", "MenuPlatePageBehaviour");
     if (mp_cls) {
         void* m_sup = p_class_get_method_from_name(mp_cls, "<Setup>b__29_4", 0);
+        void* m_sup_owner = mp_cls;
         if (!m_sup && p_class_get_nested_types && p_class_get_name) {
             void* iter = NULL;
             void* nested = NULL;
@@ -1277,15 +1408,57 @@ void hook_common_install_all(void* il2cpp_lib) {
                 const char* nname = p_class_get_name(nested);
                 if (nname && strcmp(nname, "<>c") == 0) {
                     m_sup = p_class_get_method_from_name(nested, "<Setup>b__29_4", 0);
+                    if (m_sup) m_sup_owner = nested;
                     break;
                 }
             }
         }
         if (m_sup && *(void**)m_sup) {
+            g_cls_menu_plate = m_sup_owner;
             int ok = plat_patch_jmp(*(void**)m_sup, (void*)hook_MenuSupportButton_Click);
-            plat_log("[v6hook] Hooked MenuPlatePageBehaviour.<Setup>b__29_4 (Contact -> Console) ok=%d", ok);
+            plat_log("[v6hook] Hooked MenuPlatePageBehaviour.<Setup>b__29_4 (ICF-guarded Contact -> Console) ok=%d", ok);
         } else {
             plat_log("[v6hook] WARN MenuPlatePageBehaviour.<Setup>b__29_4 not found");
+        }
+    }
+
+    // C5) Disable dead external analytics/telemetry & block dead DMM/official URLs cross-platform
+    {
+        void* fbu_cls = p_class_from_name(img, "Common.FireBase", "FireBaseUtility");
+        if (fbu_cls) {
+            void* m_fb = p_class_get_method_from_name(fbu_cls, "SendFireBaseAnalyticsLog", 2);
+            if (m_fb && *(void**)m_fb) {
+                int ok = plat_patch_ret_void(*(void**)m_fb);
+                plat_log("[v6hook] Disabled FireBaseUtility.SendFireBaseAnalyticsLog(2) ok=%d", ok);
+            }
+        }
+        void* fb_img = hook_common_find_image("Firebase.Analytics.dll");
+        if (fb_img) {
+            void* fba_cls = p_class_from_name(fb_img, "Firebase.Analytics", "FirebaseAnalytics");
+            void* m_le = fba_cls ? p_class_get_method_from_name(fba_cls, "LogEvent", 2) : NULL;
+            if (m_le && *(void**)m_le) {
+                int ok = plat_patch_ret_void(*(void**)m_le);
+                plat_log("[v6hook] Disabled FirebaseAnalytics.LogEvent(2) ok=%d", ok);
+            }
+        }
+        void* usa_img = hook_common_find_image("Unity.Services.Analytics.dll");
+        if (usa_img) {
+            void* disp_cls = p_class_from_name(usa_img, "Unity.Services.Analytics.Internal", "Dispatcher");
+            if (disp_cls) {
+                void* m_fl = p_class_get_method_from_name(disp_cls, "Flush", 0);
+                void* m_fb2 = p_class_get_method_from_name(disp_cls, "FlushBufferToService", 0);
+                int ok1 = (m_fl && *(void**)m_fl) ? plat_patch_ret_void(*(void**)m_fl) : 0;
+                int ok2 = (m_fb2 && *(void**)m_fb2) ? plat_patch_ret_void(*(void**)m_fb2) : 0;
+                plat_log("[v6hook] Disabled Unity.Services.Analytics Dispatcher.Flush=%d/%d", ok1, ok2);
+            }
+        }
+        if (core_img && p_resolve_icall) {
+            void* app_cls = p_class_from_name(core_img, "UnityEngine", "Application");
+            void* m_url = app_cls ? p_class_get_method_from_name(app_cls, "OpenURL", 1) : NULL;
+            if (m_url && *(void**)m_url) {
+                int ok = plat_patch_jmp(*(void**)m_url, (void*)hook_Application_OpenURL);
+                plat_log("[v6hook] Hooked UnityEngine.Application.OpenURL(1) (dead external URL guard) ok=%d", ok);
+            }
         }
     }
 
