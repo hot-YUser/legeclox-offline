@@ -10,6 +10,7 @@
 #include <jni.h>
 #include <link.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -23,6 +24,8 @@
 #include <unistd.h>
 
 #include "../hook_common/hook_platform.h"
+
+extern void hook_common_on_config_updated(void);
 
 #define TAG "LegecloV6Hook"
 
@@ -277,6 +280,8 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     int port = get_cfg_port();
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    int nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     struct timeval tv;
     tv.tv_sec = 2;
     tv.tv_usec = 0;
@@ -344,6 +349,8 @@ int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, 
     int port = get_cfg_port();
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    int nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     struct timeval tv;
     tv.tv_sec = 3;
     tv.tv_usec = 0;
@@ -756,6 +763,7 @@ JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_armUnityInit(
     g_hcfg.skip_opening_movie = skipOpeningMovie ? 1 : 0;
     memcpy(lang_snap, g_hcfg.lang, sizeof(lang_snap));
     pthread_mutex_unlock(&g_cfg_mu);
+    hook_common_on_config_updated();
 
     if (hook_common_is_installed()) {
         plat_log("[v6hook] Hooks already installed; refreshed runtime config lang=%s hide_red_dots=%d skip_op=%d",
@@ -819,6 +827,7 @@ JNIEXPORT void JNICALL Java_com_legeclo_offline_NativeHook_updateConfig(
     g_hcfg.skip_opening_movie = skip_val;
     memcpy(lang_snap, g_hcfg.lang, sizeof(lang_snap));
     pthread_mutex_unlock(&g_cfg_mu);
+    hook_common_on_config_updated();
 
     plat_log("[v6hook] Updated runtime config -> lang=%s hide_red_dots=%d skip_op=%d",
              lang_snap, hide_val, skip_val);

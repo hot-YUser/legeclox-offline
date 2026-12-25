@@ -5,6 +5,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -18,12 +19,14 @@
 typedef CRITICAL_SECTION HookMutex;
 static HookMutex g_adv_id_mu;
 static HookMutex g_slot_mu;
+static HookMutex g_ov_cache_mu;
 static INIT_ONCE g_hook_mu_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK init_hook_mutexes_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
     (void)once; (void)param; (void)ctx;
     InitializeCriticalSection(&g_adv_id_mu);
     InitializeCriticalSection(&g_slot_mu);
+    InitializeCriticalSection(&g_ov_cache_mu);
     return TRUE;
 }
 
@@ -33,15 +36,42 @@ static inline void ensure_hook_mutexes(void) {
 static inline void hook_mutex_lock(HookMutex* m)   { ensure_hook_mutexes(); EnterCriticalSection(m); }
 static inline void hook_mutex_unlock(HookMutex* m) { LeaveCriticalSection(m); }
 static inline uintptr_t hook_current_tid(void)     { return (uintptr_t)GetCurrentThreadId(); }
+static inline uint64_t hook_monotonic_ms(void)     { return (uint64_t)GetTickCount64(); }
+
+static int hook_dir_exists(const char* path) {
+    if (!path || path[0] == '\0') return 0;
+    wchar_t wpath[1024];
+    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024);
+    if (n <= 1) return 0;
+    for (int i = 0; i < n - 1; i++) {
+        if (wpath[i] == L'/') wpath[i] = L'\\';
+    }
+    DWORD a = GetFileAttributesW(wpath);
+    return (a != INVALID_FILE_ATTRIBUTES) && ((a & FILE_ATTRIBUTE_DIRECTORY) != 0);
+}
 #else
 typedef pthread_mutex_t HookMutex;
-static HookMutex g_adv_id_mu = PTHREAD_MUTEX_INITIALIZER;
-static HookMutex g_slot_mu   = PTHREAD_MUTEX_INITIALIZER;
+static HookMutex g_adv_id_mu   = PTHREAD_MUTEX_INITIALIZER;
+static HookMutex g_slot_mu     = PTHREAD_MUTEX_INITIALIZER;
+static HookMutex g_ov_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static inline void ensure_hook_mutexes(void)       {}
 static inline void hook_mutex_lock(HookMutex* m)   { pthread_mutex_lock(m); }
 static inline void hook_mutex_unlock(HookMutex* m) { pthread_mutex_unlock(m); }
 static inline uintptr_t hook_current_tid(void)     { return (uintptr_t)pthread_self(); }
+static inline uint64_t hook_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return 0;
+}
+
+static int hook_dir_exists(const char* path) {
+    if (!path || path[0] == '\0') return 0;
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+}
 #endif
 
 static void copy_cfg_lang(char* out, size_t out_sz) {
@@ -554,6 +584,11 @@ static void hook_Application_OpenURL(void* url_str, void* method) {
     }
 }
 
+static void* hook_Application_get_version(void* method) {
+    (void)method;
+    return p_string_new("6.0.0");
+}
+
 // ---- 2d. Localized Opening PV Movie Hook (Common.Resource.PathUtility.GetOpeningMoviePath) ----
 typedef void* (*fn_get_str_0)(void* method);
 static fn_get_str_0 p_app_get_streaming_assets_path = NULL;
@@ -822,18 +857,73 @@ static uint8_t hook_AdvEVSCData_setData(void* self, void* binary, void* method) 
     return p_orig_adv_evsc_set_data ? p_orig_adv_evsc_set_data(self, target_bin, method) : 0;
 }
 
-static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
-    while (*r == '/') r++;
-    if (strchr(r, '/') == NULL) return 0;
-    {
-        char ov_id[128];
-        if (extract_adv_id_from_path(r, ov_id, sizeof(ov_id))) {
-            adv_id_note_overlay_path(ov_id);
+#define OV_CACHE_SLOTS 4096
+#define OV_CACHE_MASK  (OV_CACHE_SLOTS - 1)
+#define OV_PROBE_STEPS 4
+#define OV_NEG_TTL_MS  3000ULL
+
+typedef struct {
+    uint64_t hash;
+    uint32_t gen;
+    uint8_t  state;         // 0 = empty, 1 = hit, 2 = miss
+    uint64_t ts_ms;
+    char     rel[256];
+    char     resolved[512];
+} OvCacheEntry;
+
+typedef struct {
+    uint32_t gen;
+    int      exists;        // -1 = unknown, 0 = absent, 1 = exists
+    uint64_t ts_ms;
+    char     path[512];
+} OvDirCache;
+
+static OvCacheEntry g_ov_cache[OV_CACHE_SLOTS];
+static OvDirCache   g_ov_dir_cache[3]; // 0 = assets_root, 1 = data_dir, 2 = archive_dir
+static volatile uint32_t g_ov_cfg_gen = 1;
+static char g_ov_last_lang[32] = "";
+
+void hook_common_on_config_updated(void) {
+    __sync_add_and_fetch(&g_ov_cfg_gen, 1);
+}
+
+static uint64_t ov_fnv1a(const char* s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int ov_root_dir_exists(int slot_idx, const char* path, uint32_t gen, uint64_t now_ms) {
+    if (!path || path[0] == '\0') return 0;
+    hook_mutex_lock(&g_ov_cache_mu);
+    OvDirCache* dc = &g_ov_dir_cache[slot_idx];
+    if (dc->gen == gen && dc->exists >= 0 && strcmp(dc->path, path) == 0) {
+        if (dc->exists == 1 || (now_ms - dc->ts_ms) < OV_NEG_TTL_MS) {
+            int res = dc->exists;
+            hook_mutex_unlock(&g_ov_cache_mu);
+            return res;
         }
     }
+    hook_mutex_unlock(&g_ov_cache_mu);
 
-    char lang_buf[32];
-    copy_cfg_lang(lang_buf, sizeof(lang_buf));
+    int ex = hook_dir_exists(path) ? 1 : 0;
+
+    hook_mutex_lock(&g_ov_cache_mu);
+    dc = &g_ov_dir_cache[slot_idx];
+    dc->gen = gen;
+    dc->exists = ex;
+    dc->ts_ms = now_ms;
+    snprintf(dc->path, sizeof(dc->path), "%s", path);
+    hook_mutex_unlock(&g_ov_cache_mu);
+    return ex;
+}
+
+static int resolve_overlay_buf_uncached(const char* r, const char* lang_buf,
+                                        int has_assets, int has_data, int has_archive,
+                                        char* out, size_t out_sz) {
     int is_tw = (strcmp(lang_buf, "zh-TW") == 0 || strcmp(lang_buf, "zh_tw") == 0);
     int is_en = (strcmp(lang_buf, "en") == 0 || strcmp(lang_buf, "EN") == 0);
     const char* ov_sub = is_tw ? "tw_overlay" : (is_en ? "en_overlay" : NULL);
@@ -842,27 +932,27 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
     // 1. Localized overlays (safe data extensions only, never font/)
     if (ov_sub && is_safe_overlay_rel(r)) {
         // 1a. Unified common localized scenarios (adv/scenario/*.evsc.bytes)
-        if (g_hcfg.assets_root[0] != '\0' && strncmp(r, "adv/scenario/", 13) == 0) {
+        if (has_assets && strncmp(r, "adv/scenario/", 13) == 0) {
             const char* base = r + 13;
             snprintf(out, out_sz, "%s/common/scenario_%s/%s",
                      g_hcfg.assets_root, is_tw ? "zh_tw" : "en", base);
             if (plat_file_exists(out)) return 1;
         }
         // 1b. Unified platform GPU overlay (<assets_root>/<plat>/{tw,en}_overlay)
-        if (g_hcfg.assets_root[0] != '\0') {
+        if (has_assets) {
             snprintf(out, out_sz, "%s/%s/%s/%s", g_hcfg.assets_root, g_hcfg.platform, ov_sub, r);
             if (plat_file_exists(out)) return 1;
         }
         // 1c. Legacy / dev overlays (transplanted overlays ALWAYS take priority)
-        if (is_winr && g_hcfg.data_dir[0] != '\0') {
+        if (is_winr && has_data) {
             snprintf(out, out_sz, "%s/generated/winr_overlay/%s/%s", g_hcfg.data_dir, ov_sub, r);
             if (plat_file_exists(out)) return 1;
         } else if (!is_winr) {
-            if (g_hcfg.data_dir[0] != '\0') {
+            if (has_data) {
                 snprintf(out, out_sz, "%s/generated/dgs_overlay/%s/%s", g_hcfg.data_dir, ov_sub, r);
                 if (plat_file_exists(out)) return 1;
             }
-            if (g_hcfg.archive_dir[0] != '\0') {
+            if (has_archive) {
                 snprintf(out, out_sz, "%s/%s/%s", g_hcfg.archive_dir, ov_sub, r);
                 if (plat_file_exists(out)) return 1;
             }
@@ -870,7 +960,7 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
     }
 
     // 2. Unified .lcpack asset tree: common/ then <platform>/
-    if (g_hcfg.assets_root[0] != '\0') {
+    if (has_assets) {
         snprintf(out, out_sz, "%s/common/%s", g_hcfg.assets_root, r);
         if (plat_file_exists(out)) return 1;
         snprintf(out, out_sz, "%s/%s/%s", g_hcfg.assets_root, g_hcfg.platform, r);
@@ -878,7 +968,7 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
     }
 
     // 3. Legacy archive / shared fallback
-    if (g_hcfg.archive_dir[0] != '\0') {
+    if (has_archive) {
         if (is_winr) {
             snprintf(out, out_sz, "%s/pc_jp/legeclox_cl/legeclox_cl_Data/resource/%s", g_hcfg.archive_dir, r);
             if (plat_file_exists(out)) return 1;
@@ -894,16 +984,16 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
     //    Mirrors offline_core/assets.go Step 4 so AssetBundle.LoadFromFileAsync never opens a missing
     //    banner path and deadlocks ResourceCache.Update() on the gacha screen.
     if (strncmp(r, "ui/gacha/banner/", 16) == 0) {
-        if (g_hcfg.assets_root[0] != '\0') {
+        if (has_assets) {
             snprintf(out, out_sz, "%s/%s/tw_overlay/%s", g_hcfg.assets_root, g_hcfg.platform, r);
             if (plat_file_exists(out)) return 1;
         }
-        if (g_hcfg.data_dir[0] != '\0') {
+        if (has_data) {
             snprintf(out, out_sz, "%s/generated/%s_overlay/tw_overlay/%s",
                      g_hcfg.data_dir, is_winr ? "winr" : "dgs", r);
             if (plat_file_exists(out)) return 1;
         }
-        if (!is_winr && g_hcfg.archive_dir[0] != '\0') {
+        if (!is_winr && has_archive) {
             snprintf(out, out_sz, "%s/tw_overlay/%s", g_hcfg.archive_dir, r);
             if (plat_file_exists(out)) return 1;
             snprintf(out, out_sz, "%s/android_tw_union/data/%s", g_hcfg.archive_dir, r);
@@ -911,6 +1001,85 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
         }
     }
     return 0;
+}
+
+static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
+    while (*r == '/') r++;
+    if (strchr(r, '/') == NULL) return 0;
+    {
+        char ov_id[128];
+        if (extract_adv_id_from_path(r, ov_id, sizeof(ov_id))) {
+            adv_id_note_overlay_path(ov_id);
+        }
+    }
+
+    char lang_buf[32];
+    copy_cfg_lang(lang_buf, sizeof(lang_buf));
+    uint64_t now_ms = hook_monotonic_ms();
+    size_t rlen = strlen(r);
+    int cacheable = (rlen > 0 && rlen < sizeof(g_ov_cache[0].rel));
+    uint64_t h = cacheable ? ov_fnv1a(r) : 0;
+
+    hook_mutex_lock(&g_ov_cache_mu);
+    if (strcmp(g_ov_last_lang, lang_buf) != 0) {
+        snprintf(g_ov_last_lang, sizeof(g_ov_last_lang), "%s", lang_buf);
+        __sync_add_and_fetch(&g_ov_cfg_gen, 1);
+    }
+    uint32_t cur_gen = __sync_fetch_and_add(&g_ov_cfg_gen, 0);
+    if (cacheable) {
+        uint32_t base = (uint32_t)(h & OV_CACHE_MASK);
+        for (uint32_t k = 0; k < OV_PROBE_STEPS; k++) {
+            OvCacheEntry* e = &g_ov_cache[(base + k) & OV_CACHE_MASK];
+            if (e->gen == cur_gen && e->state != 0 && e->hash == h && strcmp(e->rel, r) == 0) {
+                if (e->state == 1) {
+                    snprintf(out, out_sz, "%s", e->resolved);
+                    hook_mutex_unlock(&g_ov_cache_mu);
+                    return 1;
+                }
+                if (e->state == 2 && (now_ms - e->ts_ms) < OV_NEG_TTL_MS) {
+                    hook_mutex_unlock(&g_ov_cache_mu);
+                    return 0;
+                }
+                break;
+            }
+        }
+    }
+    hook_mutex_unlock(&g_ov_cache_mu);
+
+    int has_assets  = ov_root_dir_exists(0, g_hcfg.assets_root, cur_gen, now_ms);
+    int has_data    = ov_root_dir_exists(1, g_hcfg.data_dir, cur_gen, now_ms);
+    int has_archive = ov_root_dir_exists(2, g_hcfg.archive_dir, cur_gen, now_ms);
+    int found = resolve_overlay_buf_uncached(r, lang_buf, has_assets, has_data, has_archive, out, out_sz);
+
+    if (cacheable && (!found || strlen(out) < sizeof(g_ov_cache[0].resolved))) {
+        hook_mutex_lock(&g_ov_cache_mu);
+        if (__sync_fetch_and_add(&g_ov_cfg_gen, 0) == cur_gen) {
+            uint32_t base = (uint32_t)(h & OV_CACHE_MASK);
+            OvCacheEntry* dst = NULL;
+            for (uint32_t k = 0; k < OV_PROBE_STEPS; k++) {
+                OvCacheEntry* e = &g_ov_cache[(base + k) & OV_CACHE_MASK];
+                if (e->gen != cur_gen || e->state == 0 ||
+                    (e->hash == h && strcmp(e->rel, r) == 0)) {
+                    dst = e;
+                    break;
+                }
+            }
+            if (!dst) dst = &g_ov_cache[base];
+            dst->hash  = h;
+            dst->gen   = cur_gen;
+            dst->ts_ms = now_ms;
+            memcpy(dst->rel, r, rlen + 1);
+            if (found) {
+                dst->state = 1;
+                snprintf(dst->resolved, sizeof(dst->resolved), "%s", out);
+            } else {
+                dst->state = 2;
+                dst->resolved[0] = '\0';
+            }
+        }
+        hook_mutex_unlock(&g_ov_cache_mu);
+    }
+    return found;
 }
 
 static void ensure_local_res_dir(void) {
@@ -1004,8 +1173,15 @@ static fn_bool_0 p_tut_is_playing = NULL;
 static char g_slot_prefs_tag[96] = "s_slot_1_e1";
 static int g_slot_prefs_inited = 0;
 static int g_slot_prefs_dirty = 0;
+static volatile uint32_t g_slot_gen = 1;
 static volatile int g_slot_poller_started = 0;
 static volatile int g_slot_poller_wake = 0;
+static char g_pref_enum_cache[256][64];
+static volatile uint8_t g_pref_enum_cached[256];
+
+uint32_t hook_common_get_slot_gen(void) {
+    return __sync_fetch_and_add(&g_slot_gen, 0);
+}
 
 static int is_global_device_pref_key(int32_t t) {
     // Official PlayerPrefsHelperMethod.GetIgnoreKeyList() global device/UI preference keys
@@ -1087,10 +1263,12 @@ static void poll_active_slot_once(void) {
     if (!g_slot_prefs_inited) {
         snprintf(g_slot_prefs_tag, sizeof(g_slot_prefs_tag), "%s", next_tag);
         g_slot_prefs_inited = 1;
+        __sync_add_and_fetch(&g_slot_gen, 1);
         log_init = 1;
     } else if (strcmp(g_slot_prefs_tag, next_tag) != 0) {
         snprintf(g_slot_prefs_tag, sizeof(g_slot_prefs_tag), "%s", next_tag);
         g_slot_prefs_dirty = 1;
+        __sync_add_and_fetch(&g_slot_gen, 1);
         log_switch = 1;
     }
     hook_mutex_unlock(&g_slot_mu);
@@ -1191,17 +1369,26 @@ static void* hook_PlayerPrefsTypeExtend_GetKey(int32_t type, void* method) {
     (void)method;
     char base_key[96];
     base_key[0] = '\0';
-    if (g_cls_prefs_type && g_mi_enum_tostring && p_value_box && p_runtime_invoke) {
-        int32_t tv = type;
-        void* boxed = p_value_box(g_cls_prefs_type, &tv);
-        if (boxed) {
-            void* exc = NULL;
-            void* s = p_runtime_invoke(g_mi_enum_tostring, boxed, NULL, &exc);
-            if (!exc && s) il2cpp_str_to_utf8(s, base_key, sizeof(base_key));
+    if (type >= 0 && type < 256 && g_pref_enum_cached[type]) {
+        snprintf(base_key, sizeof(base_key), "%s", g_pref_enum_cache[type]);
+    } else {
+        if (g_cls_prefs_type && g_mi_enum_tostring && p_value_box && p_runtime_invoke) {
+            int32_t tv = type;
+            void* boxed = p_value_box(g_cls_prefs_type, &tv);
+            if (boxed) {
+                void* exc = NULL;
+                void* s = p_runtime_invoke(g_mi_enum_tostring, boxed, NULL, &exc);
+                if (!exc && s) il2cpp_str_to_utf8(s, base_key, sizeof(base_key));
+            }
         }
-    }
-    if (base_key[0] == '\0') {
-        snprintf(base_key, sizeof(base_key), "PrefKey_%d", (int)type);
+        if (base_key[0] == '\0') {
+            snprintf(base_key, sizeof(base_key), "PrefKey_%d", (int)type);
+        }
+        if (type >= 0 && type < 256) {
+            snprintf(g_pref_enum_cache[type], sizeof(g_pref_enum_cache[type]), "%s", base_key);
+            __sync_synchronize();
+            g_pref_enum_cached[type] = 1;
+        }
     }
     if (is_global_device_pref_key(type)) {
         return p_string_new(base_key);
@@ -1706,6 +1893,23 @@ static void hook_EventSystemUtility_Enable(void* method) {
     if (p_orig_es_enable) p_orig_es_enable(method);
 }
 
+// ---- 2h5. P0-2: Clamp BackgroundController.Open(5) transition duration to 0.15s ----
+// Reduces BackgroundController.IsRunProcess() input lockout during rapid page tab switches
+// from 500ms -> 150ms while preserving smooth cross-fade visuals. All callers of the 3-arg
+// overload delegate to this 5-arg overload; ADV and battle scenes do not use BackgroundController.
+typedef void (*fn_bg_open5)(void* self, void* resource_id, float duration, uint8_t has_blur,
+                            float blur_sampling, void* on_loaded, void* method);
+static fn_bg_open5 p_orig_bg_open5 = NULL;
+
+static void hook_BackgroundController_Open(void* self, void* resource_id, float duration,
+                                           uint8_t has_blur, float blur_sampling,
+                                           void* on_loaded, void* method) {
+    if (duration > 0.15f) duration = 0.15f;
+    if (p_orig_bg_open5) {
+        p_orig_bg_open5(self, resource_id, duration, has_blur, blur_sampling, on_loaded, method);
+    }
+}
+
 // ---- 3. Shared Synchronous Hook Installer ----
 void* hook_common_find_image(const char* target_name) {
     if (!p_domain_get || !p_domain_get_assemblies) return NULL;
@@ -2064,12 +2268,21 @@ void hook_common_install_all(void* il2cpp_lib) {
                 plat_log("[v6hook] Disabled Unity.Services.Analytics Dispatcher.Flush=%d/%d", ok1, ok2);
             }
         }
-        if (core_img && p_resolve_icall) {
+        if (core_img) {
             void* app_cls = p_class_from_name(core_img, "UnityEngine", "Application");
-            void* m_url = app_cls ? p_class_get_method_from_name(app_cls, "OpenURL", 1) : NULL;
-            if (m_url && *(void**)m_url) {
-                int ok = plat_patch_jmp(*(void**)m_url, (void*)hook_Application_OpenURL);
-                plat_log("[v6hook] Hooked UnityEngine.Application.OpenURL(1) (dead external URL guard) ok=%d", ok);
+            if (app_cls) {
+                if (p_resolve_icall) {
+                    void* m_url = p_class_get_method_from_name(app_cls, "OpenURL", 1);
+                    if (m_url && *(void**)m_url) {
+                        int ok = plat_patch_jmp(*(void**)m_url, (void*)hook_Application_OpenURL);
+                        plat_log("[v6hook] Hooked UnityEngine.Application.OpenURL(1) (dead external URL guard) ok=%d", ok);
+                    }
+                }
+                void* m_ver = p_class_get_method_from_name(app_cls, "get_version", 0);
+                if (m_ver && *(void**)m_ver) {
+                    int ok = plat_patch_jmp(*(void**)m_ver, (void*)hook_Application_get_version);
+                    plat_log("[v6hook] Hooked UnityEngine.Application.get_version(0) -> 6.0.0 ok=%d", ok);
+                }
             }
         }
     }
@@ -2477,6 +2690,20 @@ void hook_common_install_all(void* il2cpp_lib) {
                 if (ok_mn  && o_mn)  p_orig_ral_movenext = (fn_bool_self)o_mn;
                 plat_log("[v6hook] P0-7 Hooked ResolveApiList Finally1 guard ok=%d/%d/%d/%d",
                          ok_en, ok_dis, ok_fin, ok_mn);
+            }
+        }
+    }
+
+    // 5. P0-2: Clamp BackgroundController.Open(5) transition duration to 0.15s
+    {
+        void* bgc_cls = p_class_from_name(img, "Alter.UI", "BackgroundController");
+        if (bgc_cls) {
+            void* m_open5 = p_class_get_method_from_name(bgc_cls, "Open", 5);
+            if (m_open5 && *(void**)m_open5) {
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_open5, (void*)hook_BackgroundController_Open, &orig);
+                if (ok && orig) p_orig_bg_open5 = (fn_bg_open5)orig;
+                plat_log("[v6hook] P0-2 Hooked BackgroundController.Open(5) (duration clamp <=0.15s) ok=%d", ok);
             }
         }
     }
