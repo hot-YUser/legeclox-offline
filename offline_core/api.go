@@ -338,8 +338,6 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case strings.HasPrefix(p, "user/link_") ||
-		strings.HasPrefix(p, "user/create_player_account") ||
-		strings.HasPrefix(p, "user/create_dmm_") ||
 		p == "user/verify_app_account":
 		writeJSON(w, 200, map[string]any{"result": map[string]any{
 			"playerId":                "100001",
@@ -347,6 +345,11 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 			"session":                 "offline-session-v600",
 		}})
 		gs.addLog(r.Method, "/v1/"+p, 200)
+		return
+
+	case strings.HasPrefix(p, "user/create_player_account") ||
+		strings.HasPrefix(p, "user/create_dmm_"):
+		gs.handleCreatePlayerAccount(w, r, p)
 		return
 
 	case p == "master/load_master_data":
@@ -1866,6 +1869,57 @@ func hasNonEmptyMyPageID(v any) bool {
 	return provided && len(cleaned) > 0
 }
 
+func extractPlayerNameField(body map[string]any) (string, bool) {
+	keys := []string{"playerName", "player_name", "alterName", "name"}
+	for _, k := range keys {
+		if v, ok := body[k]; ok {
+			if s, okStr := v.(string); okStr {
+				if t := strings.TrimSpace(s); t != "" {
+					return t, true
+				}
+			}
+		}
+	}
+	for _, k := range keys {
+		if _, ok := body[k]; ok {
+			return "", true
+		}
+	}
+	return "", false
+}
+
+func (gs *GameState) handleCreatePlayerAccount(w http.ResponseWriter, r *http.Request, p string) {
+	body := readJSONBody(r)
+	trimmedName, nameProvided := extractPlayerNameField(body)
+	if nameProvided && trimmedName == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "EMPTY_PLAYER_NAME"})
+		gs.addLog(r.Method, "/v1/"+p, http.StatusBadRequest)
+		return
+	}
+	if trimmedName != "" {
+		gs.mu.Lock()
+		res := gs.resultMapLocked()
+		ud, _ := res["UserData"].(map[string]any)
+		if ud == nil {
+			ud = map[string]any{}
+			res["UserData"] = ud
+		}
+		ud["name"] = trimmedName
+		res["offline_custom_player_name"] = true
+		delete(res, "offline_needs_player_name")
+		gs.refreshActiveSlotSummaryLocked()
+		_ = gs.saveUserDataLocked()
+		_ = gs.saveSlotsIndexLocked()
+		gs.mu.Unlock()
+	}
+	writeJSON(w, 200, map[string]any{"result": map[string]any{
+		"playerId":                "100001",
+		"applicationUserPassword": "offline-password-v600",
+		"session":                 "offline-session-v600",
+	}})
+	gs.addLog(r.Method, "/v1/"+p, 200)
+}
+
 func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Request, p string) {
 	body := readJSONBody(r)
 	gs.mu.Lock()
@@ -1873,12 +1927,15 @@ func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Requ
 	ud, _ := res["UserData"].(map[string]any)
 	newName := ""
 	newMsg := ""
+	nameUpdated := false
 	if ud != nil {
 		switch p {
 		case "user/change_player_name", "user/change_name":
-			if n := strField(body, "alterName", "name", "player_name", "playerName"); n != "" {
+			if n := strings.TrimSpace(strField(body, "alterName", "name", "player_name", "playerName")); n != "" {
 				ud["name"] = n
 				res["offline_custom_player_name"] = true
+				delete(res, "offline_needs_player_name")
+				nameUpdated = true
 			}
 			newName = strField(ud, "name")
 		case "user/change_player_message":
@@ -1960,7 +2017,13 @@ func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Requ
 		gs.PendingTrials = nil
 		gs.PendingUnlocks = nil
 	}
+	if nameUpdated {
+		gs.refreshActiveSlotSummaryLocked()
+	}
 	_ = gs.saveUserDataLocked()
+	if nameUpdated {
+		_ = gs.saveSlotsIndexLocked()
+	}
 
 	var payload map[string]any
 	switch p {

@@ -197,6 +197,99 @@ int hook_common_str_to_utf8(void* il2cpp_str, char* out, size_t out_sz) {
     return il2cpp_str_to_utf8_impl(il2cpp_str, out, out_sz, 0, 0);
 }
 
+// Encodes an Il2CppString (UTF-16) into a JSON-escaped UTF-8 string.
+// Handles ASCII, BMP (CJK/JP 3-byte UTF-8), UTF-16 surrogate pairs (4-byte UTF-8),
+// replaces lone surrogates with U+FFFD, escapes JSON special/control characters,
+// and never truncates mid-character or mid-escape. Returns 0 if empty or whitespace-only.
+static int il2cpp_str_to_json_escaped_utf8(void* obj, char* out, size_t out_sz) {
+    if (!out || out_sz == 0) return -1;
+    out[0] = '\0';
+    if (!obj) return 0;
+
+    int32_t len = p_string_length ? p_string_length(obj) : ((Il2CppStringObj*)obj)->length;
+    const uint16_t* chars = p_string_chars ? p_string_chars(obj) : ((Il2CppStringObj*)obj)->chars;
+    if (len <= 0 || !chars) return 0;
+
+    size_t j = 0;
+    int has_non_ws = 0;
+    for (int32_t i = 0; i < len; i++) {
+        uint32_t cp = (uint32_t)chars[i];
+        if (cp >= 0xD800U && cp <= 0xDBFFU) {
+            if (i + 1 < len) {
+                uint32_t lo = (uint32_t)chars[i + 1];
+                if (lo >= 0xDC00U && lo <= 0xDFFFU) {
+                    cp = 0x10000U + (((cp - 0xD800U) << 10) | (lo - 0xDC00U));
+                    i++;
+                } else {
+                    cp = 0xFFFDU;
+                }
+            } else {
+                cp = 0xFFFDU;
+            }
+        } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+            cp = 0xFFFDU;
+        }
+
+        if (cp != ' ' && cp != '\t' && cp != '\r' && cp != '\n' &&
+            cp != '\v' && cp != '\f' && cp != 0x00A0U && cp != 0x3000U) {
+            has_non_ws = 1;
+        }
+
+        char tmp[8];
+        size_t tlen = 0;
+        if (cp == '"') {
+            tmp[0] = '\\'; tmp[1] = '"'; tlen = 2;
+        } else if (cp == '\\') {
+            tmp[0] = '\\'; tmp[1] = '\\'; tlen = 2;
+        } else if (cp == '\b') {
+            tmp[0] = '\\'; tmp[1] = 'b'; tlen = 2;
+        } else if (cp == '\f') {
+            tmp[0] = '\\'; tmp[1] = 'f'; tlen = 2;
+        } else if (cp == '\n') {
+            tmp[0] = '\\'; tmp[1] = 'n'; tlen = 2;
+        } else if (cp == '\r') {
+            tmp[0] = '\\'; tmp[1] = 'r'; tlen = 2;
+        } else if (cp == '\t') {
+            tmp[0] = '\\'; tmp[1] = 't'; tlen = 2;
+        } else if (cp < 0x20U) {
+            int n = snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)cp);
+            if (n <= 0 || (size_t)n >= sizeof(tmp)) continue;
+            tlen = (size_t)n;
+        } else if (cp < 0x80U) {
+            tmp[0] = (char)cp;
+            tlen = 1;
+        } else if (cp < 0x800U) {
+            tmp[0] = (char)(0xC0U | (cp >> 6));
+            tmp[1] = (char)(0x80U | (cp & 0x3FU));
+            tlen = 2;
+        } else if (cp < 0x10000U) {
+            tmp[0] = (char)(0xE0U | (cp >> 12));
+            tmp[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+            tmp[2] = (char)(0x80U | (cp & 0x3FU));
+            tlen = 3;
+        } else if (cp <= 0x10FFFFU) {
+            tmp[0] = (char)(0xF0U | (cp >> 18));
+            tmp[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+            tmp[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+            tmp[3] = (char)(0x80U | (cp & 0x3FU));
+            tlen = 4;
+        } else {
+            continue;
+        }
+
+        if (j + tlen >= out_sz) break;
+        memcpy(out + j, tmp, tlen);
+        j += tlen;
+    }
+
+    if (!has_non_ws) {
+        out[0] = '\0';
+        return 0;
+    }
+    out[j] = '\0';
+    return (int)j;
+}
+
 static int is_il2cpp_str_empty(void* obj) {
     if (!obj) return 1;
     int32_t len = *(int32_t*)((uint8_t*)obj + 16);
@@ -311,18 +404,92 @@ static void hook_PCI_Mob_Process(void* self, void* method) {
     if (self && g_pci_mob_status_off) *(int32_t*)((uint8_t*)self + g_pci_mob_status_off) = 2;
 }
 
-static void hook_LinkAccountSuccess(void* on_success, void* on_error, void* method) {
+static int parse_json_bool_field(const char* json, const char* key, int def_val);
+static void apply_active_slot_json(const char* resp);
+static void refresh_active_slot_tag(int force);
+
+static void invoke_action0(void* action, const char* tag) {
+    if (!action || !p_object_get_class || !p_runtime_invoke) return;
+    void* cls = p_object_get_class(action);
+    void* inv = cls ? p_class_get_method_from_name(cls, "Invoke", 0) : NULL;
+    if (inv) {
+        void* exc = NULL;
+        p_runtime_invoke(inv, action, NULL, &exc);
+        if (exc) plat_log("[v6hook] WARN %s Invoke(0) exc=%p", tag, exc);
+    } else {
+        plat_log("[v6hook] WARN %s missing Invoke(0) method", tag);
+    }
+}
+
+static void hook_GetDmmGamesMyProfileApi(void* on_success, void* on_error, void* method) {
     (void)on_error; (void)method;
-    plat_log("[v6hook] TitleUseCase.Link*Account bypassed -> invoking onSuccess");
-    if (on_success && p_object_get_class && p_runtime_invoke) {
-        void* cls = p_object_get_class(on_success);
-        void* inv = cls ? p_class_get_method_from_name(cls, "Invoke", 0) : NULL;
+    plat_log("[v6hook] UserProfileUseCase.GetDmmGamesMyProfileApi bypassed -> invoking onSuccess");
+    invoke_action0(on_success, "GetDmmGamesMyProfileApi onSuccess");
+}
+
+static void hook_LinkAccount(void* on_success, void* on_error, void* method) {
+    (void)method;
+    char resp[512];
+    resp[0] = '\0';
+    int n = plat_http_local("GET", "/offline/slot/active", NULL, resp, sizeof(resp));
+    int needs_name = 0;
+    if (n > 0 && resp[0] != '\0') {
+        apply_active_slot_json(resp);
+        needs_name = parse_json_bool_field(resp, "needs_player_name", 0);
+    }
+    refresh_active_slot_tag(1);
+
+    if (needs_name && on_error && p_object_get_class && p_runtime_invoke) {
+        void* cls = p_object_get_class(on_error);
+        void* inv = cls ? p_class_get_method_from_name(cls, "Invoke", 2) : NULL;
         if (inv) {
+            uint8_t arg_has_no = 1;
+            uint8_t arg_is_new = 1;
+            void* params[2] = { &arg_has_no, &arg_is_new };
             void* exc = NULL;
-            p_runtime_invoke(inv, on_success, NULL, &exc);
-            if (exc) plat_log("[v6hook] WARN Link*Account onSuccess exc=%p", exc);
+            plat_log("[v6hook] TitleUseCase.Link*Account -> needs_player_name=true, invoking onError(true, true)");
+            p_runtime_invoke(inv, on_error, params, &exc);
+            if (!exc) return;
+            plat_log("[v6hook] WARN Link*Account onError(true, true) exc=%p -> falling back to onSuccess", exc);
+        } else {
+            plat_log("[v6hook] WARN Link*Account onError missing Invoke(2) (cls=%p) -> falling back to onSuccess", cls);
         }
     }
+
+    plat_log("[v6hook] TitleUseCase.Link*Account -> invoking onSuccess (needs_player_name=%d)", needs_name);
+    invoke_action0(on_success, "Link*Account onSuccess");
+}
+
+static void hook_TitleUseCase_CreatePlayerAccount(void* user_name, void* on_success, void* on_error, void* method) {
+    (void)method;
+    char escaped_name[512];
+    int elen = il2cpp_str_to_json_escaped_utf8(user_name, escaped_name, sizeof(escaped_name));
+    if (elen <= 0 || escaped_name[0] == '\0') {
+        plat_log("[v6hook] WARN TitleUseCase.CreatePlayerAccount received empty userName -> invoking onError");
+        invoke_action0(on_error, "CreatePlayerAccount onError");
+        return;
+    }
+
+    char req_json[640];
+    int rlen = snprintf(req_json, sizeof(req_json), "{\"playerName\":\"%s\"}", escaped_name);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req_json)) {
+        plat_log("[v6hook] WARN TitleUseCase.CreatePlayerAccount request JSON overflow -> invoking onError");
+        invoke_action0(on_error, "CreatePlayerAccount onError");
+        return;
+    }
+
+    char resp[1024];
+    resp[0] = '\0';
+    int n = plat_http_local("POST", "/v1/user/create_player_account", req_json, resp, sizeof(resp));
+    if (n > 0 && strstr(resp, "\"playerId\"") != NULL) {
+        plat_log("[v6hook] TitleUseCase.CreatePlayerAccount succeeded -> invoking onSuccess");
+        invoke_action0(on_success, "CreatePlayerAccount onSuccess");
+        return;
+    }
+
+    plat_log("[v6hook] WARN TitleUseCase.CreatePlayerAccount failed (n=%d resp=%.128s) -> invoking onError",
+             n, resp);
+    invoke_action0(on_error, "CreatePlayerAccount onError");
 }
 
 static void hook_ReceiveDmmPremium(void* on_success, void* method) {
@@ -347,8 +514,6 @@ static size_t g_pim_off_pwd = 0;
 static size_t g_pim_off_idt = 0;
 static size_t g_pim_off_acc = 0;
 static int g_pim_logged = 0;
-
-static void refresh_active_slot_tag(int force);
 
 static void hook_PlayerIdentifierModel_ctor(void* self, void* pid, void* pwd, void* idt, void* acc, void* method) {
     if (!self) return;
@@ -1307,6 +1472,36 @@ static uint64_t parse_json_u64_field(const char* json, const char* key, uint64_t
     return v;
 }
 
+static int parse_json_bool_field(const char* json, const char* key, int def_val) {
+    if (!json || !key || key[0] == '\0') return def_val;
+    char pat[64];
+    int pat_len = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (pat_len <= 0 || (size_t)pat_len >= sizeof(pat)) return def_val;
+    const char* p = json;
+    while ((p = strstr(p, pat)) != NULL) {
+        p += (size_t)pat_len;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != ':') continue;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (strncmp(p, "true", 4) == 0) {
+            char c = p[4];
+            if (c == '\0' || c == ',' || c == '}' || c == ']' ||
+                c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                return 1;
+            }
+        } else if (strncmp(p, "false", 5) == 0) {
+            char c = p[5];
+            if (c == '\0' || c == ',' || c == '}' || c == ']' ||
+                c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                return 0;
+            }
+        }
+        return def_val;
+    }
+    return def_val;
+}
+
 static void flush_playerprefs_cache(const char* tag_for_log) {
     if (!g_fld_prefs_cache || !p_field_static_get_value || !p_object_get_class || !p_runtime_invoke) return;
     void* dict = NULL;
@@ -1322,11 +1517,8 @@ static void flush_playerprefs_cache(const char* tag_for_log) {
     }
 }
 
-// Performs HTTP GET /offline/slot/active off the UnityMain hot path (sync once at init, then bg thread).
-static void poll_active_slot_once(void) {
-    char resp[512];
-    int n = plat_http_local("GET", "/offline/slot/active", NULL, resp, sizeof(resp));
-    if (n <= 0 || resp[0] == '\0') return;
+static void apply_active_slot_json(const char* resp) {
+    if (!resp || resp[0] == '\0') return;
     char sid[48];
     parse_json_str_field(resp, "slot_id", sid, sizeof(sid));
     int ep = parse_json_int_field(resp, "prefs_epoch", 1);
@@ -1358,8 +1550,16 @@ static void poll_active_slot_once(void) {
     if (log_init) {
         plat_log("[v6hook] Slot PlayerPrefs isolation active: prefix=%s", next_tag);
     } else if (log_switch) {
-        plat_log("[v6hook] Slot switch detected on bg poller -> prefix=%s (queued cache flush)", next_tag);
+        plat_log("[v6hook] Slot switch detected -> prefix=%s (queued cache flush)", next_tag);
     }
+}
+
+// Performs HTTP GET /offline/slot/active off the UnityMain hot path (sync once at init, then bg thread).
+static void poll_active_slot_once(void) {
+    char resp[512];
+    int n = plat_http_local("GET", "/offline/slot/active", NULL, resp, sizeof(resp));
+    if (n <= 0 || resp[0] == '\0') return;
+    apply_active_slot_json(resp);
 }
 
 #ifdef _WIN32
@@ -2165,7 +2365,15 @@ void hook_common_install_all(void* il2cpp_lib) {
         const char* link_fns[2] = { "LinkPlayerAccountForDmmGamePlayer", "LinkDmmGamesPlayerAccount" };
         for (int i = 0; i < 2; i++) {
             void* lmi = p_class_get_method_from_name(title_cls, link_fns[i], 2);
-            if (lmi && *(void**)lmi) plat_patch_jmp(*(void**)lmi, (void*)hook_LinkAccountSuccess);
+            if (lmi && *(void**)lmi) {
+                int ok = plat_patch_jmp(*(void**)lmi, (void*)hook_LinkAccount);
+                plat_log("[v6hook] Hooked TitleUseCase.%s ok=%d", link_fns[i], ok);
+            }
+        }
+        void* cpa = p_class_get_method_from_name(title_cls, "CreatePlayerAccount", 3);
+        if (cpa && *(void**)cpa) {
+            int ok = plat_patch_jmp(*(void**)cpa, (void*)hook_TitleUseCase_CreatePlayerAccount);
+            plat_log("[v6hook] Hooked TitleUseCase.CreatePlayerAccount ok=%d", ok);
         }
         void* prm = p_class_get_method_from_name(title_cls, "ReceiveDmmPremium", 1);
         if (prm && *(void**)prm) plat_patch_jmp(*(void**)prm, (void*)hook_ReceiveDmmPremium);
@@ -2452,7 +2660,7 @@ void hook_common_install_all(void* il2cpp_lib) {
     void* up_cls = p_class_from_name(img, "Domains.UseCase.Profile", "UserProfileUseCase");
     if (up_cls) {
         void* dmp = p_class_get_method_from_name(up_cls, "GetDmmGamesMyProfileApi", 2);
-        if (dmp && *(void**)dmp) plat_patch_jmp(*(void**)dmp, (void*)hook_LinkAccountSuccess);
+        if (dmp && *(void**)dmp) plat_patch_jmp(*(void**)dmp, (void*)hook_GetDmmGamesMyProfileApi);
     }
     void* cli_cls = p_class_from_name(img, "Domains.UseCase.Client", "ClientUseCase");
     if (cli_cls) {

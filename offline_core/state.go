@@ -687,6 +687,8 @@ func (gs *GameState) loadSeedLocked(mode string) error {
 			return err
 		}
 	}
+	res := gs.resultMapLocked()
+	res["offline_needs_player_name"] = true
 	gs.enforceInfiniteCapsLocked()
 	return gs.saveUserDataLocked()
 }

@@ -124,7 +124,8 @@ func summarizeUserData(udRoot map[string]any, fallbackLang string) (playerName s
 		playerName = strField(ud, "name")
 		rank = toInt(ud["level"], 1)
 	}
-	if playerName == "" || isDefaultPlayerName(playerName) {
+	custom, _ := res["offline_custom_player_name"].(bool)
+	if playerName == "" || (!custom && isDefaultPlayerName(playerName)) {
 		playerName = defaultNameForLang(fallbackLang)
 	}
 	if cl, ok := res["CharacterList"].(map[string]any); ok {
@@ -199,10 +200,16 @@ func (gs *GameState) buildSeedObjectLocked(mode string) (map[string]any, []byte,
 		if err != nil {
 			return nil, nil, err
 		}
-		seedBytes, err = json.Marshal(seedObj)
-		if err != nil {
-			return nil, nil, err
-		}
+	}
+	res, _ := seedObj["result"].(map[string]any)
+	if res == nil {
+		res = map[string]any{}
+		seedObj["result"] = res
+	}
+	res["offline_needs_player_name"] = true
+	seedBytes, err = json.Marshal(seedObj)
+	if err != nil {
+		return nil, nil, err
 	}
 	return seedObj, seedBytes, nil
 }

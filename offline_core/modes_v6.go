@@ -379,11 +379,18 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 				}
 			}
 		}
+		needsPlayerName := false
+		if res := gs.resultMapReadLocked(); res != nil {
+			if v, ok := res["offline_needs_player_name"].(bool); ok && v {
+				needsPlayerName = true
+			}
+		}
 		raw, _ := marshalJSONLocked(map[string]any{
-			"slot_id":     slotID,
-			"prefs_epoch": epoch,
-			"mode":        mode,
-			"gacha_gen":   gs.GachaGen,
+			"slot_id":           slotID,
+			"prefs_epoch":       epoch,
+			"mode":              mode,
+			"gacha_gen":         gs.GachaGen,
+			"needs_player_name": needsPlayerName,
 		})
 		gs.mu.RUnlock()
 		writeRawJSON(w, 200, raw)
