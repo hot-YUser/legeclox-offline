@@ -4,10 +4,11 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -97,6 +98,42 @@ func detectArchiveDir(exeDir string, isPortable bool) string {
 	return ""
 }
 
+func setupLauncherLog(exeDir, saveDir string) *os.File {
+	cands := []string{
+		filepath.Join(exeDir, "legeclo_launcher.log"),
+		filepath.Join(saveDir, "logs", "launcher.log"),
+	}
+	for _, p := range cands {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			continue
+		}
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err == nil {
+			log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+			if runtime.GOOS == "windows" {
+				log.SetOutput(f)
+			} else {
+				log.SetOutput(io.MultiWriter(os.Stderr, f))
+			}
+			return f
+		}
+	}
+	return nil
+}
+
+func bindLocalListener(preferredPort int) (net.Listener, int, error) {
+	if preferredPort > 0 && preferredPort <= 65535 {
+		if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", preferredPort)); err == nil {
+			return ln, ln.Addr().(*net.TCPAddr).Port, nil
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, 0, err
+	}
+	return ln, ln.Addr().(*net.TCPAddr).Port, nil
+}
+
 func main() {
 	exePath, _ := os.Executable()
 	exeDir := filepath.Dir(exePath)
@@ -107,8 +144,17 @@ func main() {
 	archiveDir := flag.String("archive", "", "Optional read-only legacy archive directory")
 	saveDir := flag.String("save", "", "Writable save directory")
 	gameExe := flag.String("game", "", "Path to legeclox_cl.exe")
-	noBrowser := flag.Bool("no-browser", false, "Do not auto-open console browser")
+	noBrowser := flag.Bool("no-browser", false, "Do not open launcher window or browser")
 	flag.Parse()
+
+	// 1. Single-instance check BEFORE truncating log or binding port
+	releaseMutex, alreadyRunning := acquireSingleInstance(exeDir, *port)
+	if alreadyRunning {
+		os.Exit(0)
+	}
+	if releaseMutex != nil {
+		defer releaseMutex()
+	}
 
 	isPortable := false
 	if *baseDir == "" {
@@ -132,6 +178,16 @@ func main() {
 		}
 	}
 
+	if logFile := setupLauncherLog(exeDir, *saveDir); logFile != nil {
+		defer logFile.Close()
+	}
+
+	// 2. Bind local TCP listener (preferred port or dynamic fallback)
+	ln, actualPort, err := bindLocalListener(*port)
+	if err != nil {
+		log.Fatalf("listen failed: %v", err)
+	}
+
 	clientResDir := filepath.Join(exeDir, "legeclox_cl_Data", "resource")
 	if *gameExe != "" {
 		clientResDir = filepath.Join(filepath.Dir(*gameExe), "legeclox_cl_Data", "resource")
@@ -139,11 +195,12 @@ func main() {
 
 	sysGameLang, sysConsoleLang := detectWindowsSystemLocales()
 	wv2Ready := detectWebView2Ready()
+	ui := newLauncherUI()
 
-	var srv *http.Server
-	gs, err := offlinecore.NewGameState(offlinecore.Options{
+	var gs *offlinecore.GameState
+	gs, err = offlinecore.NewGameState(offlinecore.Options{
 		Platform:          "winr",
-		Port:              *port,
+		Port:              actualPort,
 		CoreDataSource:    *baseDir,
 		AssetsRoot:        *assetsRoot,
 		ArchiveDir:        *archiveDir,
@@ -151,36 +208,73 @@ func main() {
 		LocalResDir:       clientResDir,
 		ClientResourceDir: clientResDir,
 		GameExe:           *gameExe,
+		ExeDir:            exeDir,
 		SysGameLang:       sysGameLang,
 		SysConsoleLang:    sysConsoleLang,
 		WebView2Ready:     &wv2Ready,
 		OnOpenDir:         openDirInExplorer,
-		OnShutdown: func() {
-			if srv != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_ = srv.Shutdown(ctx)
+		OnFocus: func() {
+			ui.Focus()
+		},
+		OnFocusGame: func() bool {
+			if gs == nil {
+				return false
 			}
+			_, pid, _ := gs.GameProcessStatus()
+			return focusProcessWindow(pid)
+		},
+		OnGameStarted: func(pid int) {
+			if gs != nil && gs.IsGameRunning() {
+				ui.HideForGame()
+			}
+		},
+		OnGameExited: func() {
+			if gs != nil && !gs.IsGameRunning() {
+				ui.ShowAndWake()
+			}
+		},
+		OnShutdown: func() {
+			ui.RequestQuit()
 		},
 	})
 	if err != nil {
+		_ = ln.Close()
 		log.Fatalf("init state failed: %v", err)
 	}
 	defer gs.Close()
 
-	addr := fmt.Sprintf("127.0.0.1:%d", *port)
-	srv = &http.Server{
+	// Ensure legeclo_offline.ini reflects the actual bound port immediately
+	gs.EnsureHookIniSynced()
+
+	addr := fmt.Sprintf("127.0.0.1:%d", actualPort)
+	srv := &http.Server{
 		Addr:              addr,
 		Handler:           gs.NewHandler(),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	log.Printf("[LegecloOffline v6.0.0] listening on http://%s/ui (plat=%s lang=%s sys=%s/%s wv2=%v mode=%s core=%s assets=%s archive=%s)",
-		addr, gs.Platform, gs.Cfg.Language, sysGameLang, sysConsoleLang, wv2Ready, gs.Cfg.SaveMode, gs.BaseDir, gs.AssetsRoot, gs.ArchiveDir)
-	if !*noBrowser && runtime.GOOS == "windows" {
-		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", fmt.Sprintf("http://%s/ui", addr)).Start()
+	srvErrCh := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			srvErrCh <- err
+			ui.RequestQuit()
+		}
+		close(srvErrCh)
+	}()
+
+	uiURL := fmt.Sprintf("http://%s/ui", addr)
+	log.Printf("[LegecloOffline v6.0.0] listening on %s (plat=%s lang=%s sys=%s/%s wv2=%v mode=%s core=%s assets=%s archive=%s)",
+		uiURL, gs.Platform, gs.Cfg.Language, sysGameLang, sysConsoleLang, wv2Ready, gs.Cfg.SaveMode, gs.BaseDir, gs.AssetsRoot, gs.ArchiveDir)
+
+	userDataDir := defaultWebViewUserDataDir(*saveDir)
+	ui.Run(uiURL, gs, userDataDir, *noBrowser)
+
+	// Graceful HTTP shutdown after UI closes or /console/api/shutdown triggers
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	if srvErr := <-srvErrCh; srvErr != nil {
+		log.Fatalf("server error: %v", srvErr)
 	}
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("server error: %v", err)
-	}
+	log.Printf("[LegecloOffline v6.0.0] exited cleanly")
 }

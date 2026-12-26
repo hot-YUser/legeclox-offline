@@ -97,6 +97,7 @@ def _purge_win_dir_residuals(win_dir: Path):
     for stale in (
         win_dir / "legeclo_offline.ini",
         win_dir / "legeclo_hook.log",
+        win_dir / "legeclo_launcher.log",
         win_dir / "save_data",
         win_dir / "legeclox_cl.exe.WebView2",
         win_data / "resource",
@@ -108,6 +109,42 @@ def _purge_win_dir_residuals(win_dir: Path):
             shutil.rmtree(stale, ignore_errors=True)
         elif stale.is_file():
             stale.unlink()
+
+
+def _shutdown_launcher(proc, base: str):
+    if proc is None:
+        return
+    if base:
+        try:
+            url = f"{base}/console/api/shutdown"
+            if os.name == "posix" and WIN_CURL.is_file():
+                subprocess.run(
+                    [str(WIN_CURL), "-sS", "--max-time", "3", "-X", "POST", url],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            else:
+                req = urllib.request.Request(url, data=b"", method="POST")
+                with urllib.request.urlopen(req, timeout=3):
+                    pass
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=5)
+        return
+    except Exception:
+        pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
 
 
 def _ws_handshake_status(url: str) -> int:
@@ -290,6 +327,7 @@ def verify_assets_and_fonts():
     for forbidden_dirty in (
         win_dir / "legeclo_offline.ini",
         win_dir / "legeclo_hook.log",
+        win_dir / "legeclo_launcher.log",
         win_dir / "save_data",
         win_dir / "legeclox_cl.exe.WebView2",
         win_data / "resource",
@@ -715,11 +753,7 @@ def verify_live_http_api():
 
         print("  PASS: Live HTTP API suite passed (auth, 3x lang/master, 439 chars, 15 daily rewards, 10/10 SheetType=2 gacha, growth, sub-modes, 4.3.0 normalizer)")
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
+        _shutdown_launcher(proc, base)
         shutil.rmtree(tmp_save, ignore_errors=True)
         _purge_win_dir_residuals(REPO / "out" / "windows_v6.0.0")
 
@@ -731,6 +765,7 @@ def verify_standalone_zero_arg():
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
     proc = None
+    base = None
     try:
         shutil.copy2(src_win / "LegecloOffline.exe", stage / "LegecloOffline.exe")
         shutil.copy2(src_win / "core_data.zip", stage / "core_data.zip")
@@ -761,12 +796,7 @@ def verify_standalone_zero_arg():
         assert ws_st == 101, f"Standalone /graphql WebSocket handshake expected 101, got {ws_st}"
         print("  PASS: Standalone zero-arg launch (no false ready, /graphql WS 101)")
     finally:
-        if proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
+        _shutdown_launcher(proc, base)
         shutil.rmtree(stage, ignore_errors=True)
 
 

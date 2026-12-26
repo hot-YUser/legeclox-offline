@@ -77,6 +77,10 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		resolvedCL := gs.resolvedConsoleLangLocked(r.Header.Get("Accept-Language"))
 		gameRunning, gamePID, needsRestart := gs.GameProcessStatus()
 		wv2Ready := gs.WebView2Ready
+		embeddedWV := gs.embeddedWebView
+		if embeddedWV {
+			wv2Ready = true
+		}
 		if gs.Platform == "dgs" {
 			wv2Ready = true
 		}
@@ -110,6 +114,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			"game_running":          gameRunning,
 			"game_pid":              gamePID,
 			"webview2_ready":        wv2Ready,
+			"embedded_webview":      embeddedWV,
 			"needs_game_restart":    needsRestart,
 			"assets_base":           gs.IsBaseAssetsReady(),
 			"overlay_tw":            gs.hasOverlayDir("zh-TW"),
@@ -425,6 +430,73 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "path": targetDir})
+
+	case "/console/api/ping":
+		if r.Method != http.MethodGet {
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		gs.mu.RLock()
+		port := gs.Port
+		exeDir := gs.ExeDir
+		gs.mu.RUnlock()
+		gameRunning, gamePID, _ := gs.GameProcessStatus()
+		writeJSON(w, 200, map[string]any{
+			"ok":           true,
+			"app":          "legeclo_offline",
+			"version":      "6.0.0",
+			"port":         port,
+			"exe_dir":      exeDir,
+			"game_running": gameRunning,
+			"game_pid":     gamePID,
+		})
+
+	case "/console/api/focus":
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		gs.mu.RLock()
+		cb := gs.OnFocus
+		gs.mu.RUnlock()
+		if cb != nil {
+			cb()
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+
+	case "/console/api/focus_game":
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		running, _, _ := gs.GameProcessStatus()
+		gs.mu.RLock()
+		cb := gs.OnFocusGame
+		gs.mu.RUnlock()
+		if running && cb != nil && cb() {
+			writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "GAME_NOT_RUNNING"})
+
+	case "/console/api/launch_ticket/consume":
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Token string `json:"token"`
+			PID   int    `json:"pid"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+		}
+		ok, errCode := gs.ConsumeLaunchTicket(req.Token, req.PID)
+		if !ok {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": errCode})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
 
 	case "/console/api/shutdown":
 		if r.Method != http.MethodPost {

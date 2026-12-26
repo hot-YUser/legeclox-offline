@@ -3,10 +3,12 @@ package offlinecore
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -158,8 +161,14 @@ type Options struct {
 	SysGameLang       string // optional system default game language
 	SysConsoleLang    string // optional system default console language
 	WebView2Ready     *bool  // optional Windows WebView2 Runtime availability (Android always true)
+	EmbeddedWebView   bool   // true when hosted inside native desktop WebView2 window
+	ExeDir            string // directory containing LegecloOffline.exe (Windows)
 	OnOpenDir         func(dir string) error
 	OnShutdown        func()
+	OnGameStarted     func(pid int)
+	OnGameExited      func()
+	OnFocus           func()
+	OnFocusGame       func() bool
 	LaunchGameFn      func(exe string) (pid int, waitFn func(), killFn func() error, err error)
 }
 
@@ -175,18 +184,30 @@ type GameState struct {
 	LocalResDir       string // writable local resource dir for root manifest
 	ClientResourceDir string // writable local resource dir for stale overlay cache purge
 	GameExe           string // path to legeclox_cl.exe (Windows only)
+	ExeDir            string // directory containing LegecloOffline.exe (Windows only)
 	Port              int
 	SysConsoleLang    string // OS/device default console locale ("zh-TW", "ja", "en", "zh-CN")
 	WebView2Ready     bool
+	embeddedWebView   bool
 	OnOpenDir         func(dir string) error
 	OnShutdown        func()
+	OnGameStarted     func(pid int)
+	OnGameExited      func()
+	OnFocus           func()
+	OnFocusGame       func() bool
 	LaunchGameFn      func(exe string) (pid int, waitFn func(), killFn func() error, err error)
 
+	launchTickets   map[string]time.Time
+	launchTicketTTL time.Duration
+	nowFn           func() time.Time
+
+	launchMu         sync.Mutex
 	gameProcMu       sync.Mutex
 	gameRunning      bool
 	gamePID          int
 	gameKillFn       func() error
 	gameDoneCh       chan struct{}
+	gameSuppressExit *atomic.Bool
 	needsGameRestart bool
 
 	GachaGen      uint64 // monotonically bumped on gacha filter/pin/jump/lang/active-slot changes
@@ -260,6 +281,13 @@ func NewGameState(opts Options) (*GameState, error) {
 	if plat == "winr" && opts.WebView2Ready != nil {
 		wv2Ready = *opts.WebView2Ready
 	}
+	if opts.EmbeddedWebView {
+		wv2Ready = true
+	}
+	exeDir := opts.ExeDir
+	if exeDir == "" && opts.GameExe != "" {
+		exeDir = filepath.Dir(opts.GameExe)
+	}
 
 	sysCL := normalizeConsoleLang(opts.SysConsoleLang)
 	if sysCL == "" {
@@ -282,12 +310,21 @@ func NewGameState(opts Options) (*GameState, error) {
 		LocalResDir:       localResDir,
 		ClientResourceDir: clientResDir,
 		GameExe:           opts.GameExe,
+		ExeDir:            exeDir,
 		Port:              opts.Port,
 		SysConsoleLang:    sysCL,
 		WebView2Ready:     wv2Ready,
+		embeddedWebView:   opts.EmbeddedWebView,
 		OnOpenDir:         opts.OnOpenDir,
 		OnShutdown:        opts.OnShutdown,
+		OnGameStarted:     opts.OnGameStarted,
+		OnGameExited:      opts.OnGameExited,
+		OnFocus:           opts.OnFocus,
+		OnFocusGame:       opts.OnFocusGame,
 		LaunchGameFn:      opts.LaunchGameFn,
+		launchTickets:     map[string]time.Time{},
+		launchTicketTTL:   45 * time.Second,
+		nowFn:             time.Now,
 		Cfg:               DefaultConfig(opts.SysGameLang, opts.SysConsoleLang),
 		DgsOverlay:        map[string]map[string]bool{},
 		GachaHist:         []any{},
@@ -763,10 +800,16 @@ func (gs *GameState) validDataDir() string {
 }
 
 func (gs *GameState) writeHookIniLocked() {
-	if gs.GameExe == "" {
+	dir := ""
+	if gs.GameExe != "" {
+		dir = filepath.Dir(gs.GameExe)
+	} else if gs.ExeDir != "" {
+		dir = gs.ExeDir
+	}
+	if dir == "" {
 		return
 	}
-	iniPath := filepath.Join(filepath.Dir(gs.GameExe), "legeclo_offline.ini")
+	iniPath := filepath.Join(dir, "legeclo_offline.ini")
 	dataDir := gs.validDataDir()
 	content := fmt.Sprintf(
 		"port=%d\nlang=%s\nhide_red_dots=%d\nskip_opening_movie=%d\nassets_root=%s\narchive_dir=%s\ndata_dir=%s\n",
@@ -776,6 +819,93 @@ func (gs *GameState) writeHookIniLocked() {
 	if err := writeAtomic(iniPath, []byte(content)); err != nil {
 		log.Printf("[offline_core] WARN writeHookIni(%s) failed: %v", iniPath, err)
 	}
+}
+
+// EnsureHookIniSynced atomically writes the latest legeclo_offline.ini (including the bound port).
+func (gs *GameState) EnsureHookIniSynced() {
+	gs.mu.Lock()
+	gs.writeHookIniLocked()
+	gs.mu.Unlock()
+}
+
+// SetEmbeddedWebView updates whether the console is hosted inside the native WebView2 window.
+func (gs *GameState) SetEmbeddedWebView(v bool) {
+	gs.mu.Lock()
+	gs.embeddedWebView = v
+	if v {
+		gs.WebView2Ready = true
+	}
+	gs.mu.Unlock()
+}
+
+func (gs *GameState) nowTime() time.Time {
+	if gs.nowFn != nil {
+		return gs.nowFn()
+	}
+	return time.Now()
+}
+
+// IssueLaunchTicket mints a one-time 128-bit hex launch ticket valid for 45 seconds.
+func (gs *GameState) IssueLaunchTicket() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		h := sha256.Sum256([]byte(fmt.Sprintf("%d-%p", time.Now().UnixNano(), gs)))
+		copy(raw[:], h[:16])
+	}
+	token := hex.EncodeToString(raw[:])
+	now := gs.nowTime()
+	gs.mu.Lock()
+	ttl := gs.launchTicketTTL
+	if ttl <= 0 {
+		ttl = 45 * time.Second
+	}
+	if gs.launchTickets == nil {
+		gs.launchTickets = map[string]time.Time{}
+	}
+	for k, exp := range gs.launchTickets {
+		if now.After(exp) {
+			delete(gs.launchTickets, k)
+		}
+	}
+	gs.launchTickets[token] = now.Add(ttl)
+	gs.mu.Unlock()
+	return token
+}
+
+// ConsumeLaunchTicket atomically validates and deletes a one-time launch ticket,
+// verifies base assets are ready, and updates gamePID when pid > 0.
+func (gs *GameState) ConsumeLaunchTicket(token string, pid int) (bool, string) {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return false, "MISSING_TOKEN"
+	}
+	now := gs.nowTime()
+	gs.mu.Lock()
+	exp, ok := gs.launchTickets[tok]
+	if ok {
+		delete(gs.launchTickets, tok)
+	}
+	for k, e := range gs.launchTickets {
+		if now.After(e) {
+			delete(gs.launchTickets, k)
+		}
+	}
+	gs.mu.Unlock()
+	if !ok {
+		return false, "INVALID_TOKEN"
+	}
+	if now.After(exp) {
+		return false, "TOKEN_EXPIRED"
+	}
+	if !gs.IsBaseAssetsReady() {
+		return false, "ASSETS_NOT_READY"
+	}
+	if pid > 0 {
+		gs.gameProcMu.Lock()
+		gs.gamePID = pid
+		gs.gameProcMu.Unlock()
+	}
+	return true, ""
 }
 
 func fileSHA256(p string) ([32]byte, error) {
@@ -1144,14 +1274,37 @@ func (gs *GameState) StopGameProcess(timeout time.Duration) {
 		gs.gamePID = 0
 		gs.gameKillFn = nil
 		gs.gameDoneCh = nil
+		gs.gameSuppressExit = nil
 		gs.needsGameRestart = false
 	}
 	gs.gameProcMu.Unlock()
 }
 
-func defaultLaunchGameProcess(exe string) (int, func(), func() error, error) {
+func buildChildEnvWithLaunchTicket(base []string, token string, port int) []string {
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		eq := strings.IndexByte(kv, '=')
+		if eq > 0 {
+			key := kv[:eq]
+			if strings.EqualFold(key, "LEGECLO_LAUNCH_TOKEN") || strings.EqualFold(key, "LEGECLO_CONSOLE_PORT") {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	if token != "" {
+		out = append(out, "LEGECLO_LAUNCH_TOKEN="+token)
+	}
+	if port > 0 {
+		out = append(out, "LEGECLO_CONSOLE_PORT="+strconv.Itoa(port))
+	}
+	return out
+}
+
+func defaultLaunchGameProcess(exe, token string, port int) (int, func(), func() error, error) {
 	cmd := exec.Command(exe, "/open_id=100001", "/pf_access_token=offline-token")
 	cmd.Dir = filepath.Dir(exe)
+	cmd.Env = buildChildEnvWithLaunchTicket(os.Environ(), token, port)
 	if err := cmd.Start(); err != nil {
 		return 0, nil, nil, err
 	}
@@ -1179,9 +1332,15 @@ func defaultLaunchGameProcess(exe string) (int, func(), func() error, error) {
 // When restart=true and the game is already running, it gracefully stops the existing process,
 // rewrites legeclo_offline.ini, purges stale cached overlay files, and launches a fresh instance.
 func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool, alreadyRunning bool, err error) {
+	gs.launchMu.Lock()
+	defer gs.launchMu.Unlock()
+
 	gs.mu.RLock()
 	exe := gs.GameExe
+	port := gs.Port
 	launchFn := gs.LaunchGameFn
+	onStarted := gs.OnGameStarted
+	onExitedFallback := gs.OnGameExited
 	gs.mu.RUnlock()
 	if exe == "" {
 		return 0, false, false, errors.New("game executable not configured")
@@ -1192,6 +1351,12 @@ func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool,
 		if !restart {
 			return curPID, false, true, nil
 		}
+		// Suppress the outgoing process's OnGameExited popup during an intentional restart.
+		gs.gameProcMu.Lock()
+		if gs.gameSuppressExit != nil {
+			gs.gameSuppressExit.Store(true)
+		}
+		gs.gameProcMu.Unlock()
 		gs.StopGameProcess(5 * time.Second)
 		restarted = true
 	}
@@ -1201,22 +1366,50 @@ func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool,
 	gs.mu.Unlock()
 	gs.PurgeStaleCachedOverlayFiles("")
 
-	if launchFn == nil {
-		launchFn = defaultLaunchGameProcess
+	token := gs.IssueLaunchTicket()
+	var (
+		newPID int
+		waitFn func()
+		killFn func() error
+		lerr   error
+	)
+	if launchFn != nil {
+		newPID, waitFn, killFn, lerr = launchFn(exe)
+	} else {
+		newPID, waitFn, killFn, lerr = defaultLaunchGameProcess(exe, token, port)
 	}
-	newPID, waitFn, killFn, lerr := launchFn(exe)
 	if lerr != nil {
+		if restarted && onExitedFallback != nil {
+			onExitedFallback()
+		}
 		return 0, restarted, false, lerr
 	}
 
 	done := make(chan struct{})
+	suppressExit := &atomic.Bool{}
 	gs.gameProcMu.Lock()
 	gs.gameRunning = true
 	gs.gamePID = newPID
 	gs.gameKillFn = killFn
 	gs.gameDoneCh = done
+	gs.gameSuppressExit = suppressExit
 	gs.needsGameRestart = false
 	gs.gameProcMu.Unlock()
+
+	if onStarted != nil {
+		go func(p int, doneCh <-chan struct{}) {
+			delay := 180 * time.Millisecond
+			if testing.Testing() {
+				delay = 10 * time.Millisecond
+			}
+			select {
+			case <-doneCh:
+				return
+			case <-time.After(delay):
+			}
+			onStarted(p)
+		}(newPID, done)
+	}
 
 	go func() {
 		if waitFn != nil {
@@ -1228,10 +1421,23 @@ func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool,
 			gs.gamePID = 0
 			gs.gameKillFn = nil
 			gs.gameDoneCh = nil
+			gs.gameSuppressExit = nil
 			gs.needsGameRestart = false
 		}
 		gs.gameProcMu.Unlock()
+
+		gs.mu.Lock()
+		if gs.Slots != nil {
+			gs.refreshActiveSlotSummaryLocked()
+			_ = gs.saveSlotsIndexLocked()
+		}
+		onExited := gs.OnGameExited
+		gs.mu.Unlock()
+
 		close(done)
+		if onExited != nil && !suppressExit.Load() {
+			onExited()
+		}
 	}()
 
 	return newPID, restarted, false, nil

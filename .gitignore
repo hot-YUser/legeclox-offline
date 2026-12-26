@@ -19,5 +19,6 @@ save_data/
 user_data/
 *private*backup*/
 *.tmp
+cmd/win_launcher/rsrc_windows_amd64.syso
 .DS_Store
 Thumbs.db

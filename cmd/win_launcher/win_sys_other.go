@@ -5,7 +5,11 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+
+	offlinecore "legeclox_offline/offline_core"
 )
 
 func detectWindowsSystemLocales() (gameLang, consoleLang string) {
@@ -36,4 +40,36 @@ func detectWebView2Ready() bool {
 
 func openDirInExplorer(dir string) error {
 	return errors.New("explorer.exe is only available on Windows")
+}
+
+func acquireSingleInstance(exeDir string, defaultPort int) (release func(), alreadyRunning bool) {
+	return func() {}, false
+}
+
+func defaultWebViewUserDataDir(saveDir string) string {
+	return filepath.Join(saveDir, "webview2_data")
+}
+
+func focusProcessWindow(pid int) bool {
+	return false
+}
+
+type launcherUI struct {
+	quitCh   chan struct{}
+	quitOnce sync.Once
+}
+
+func newLauncherUI() *launcherUI {
+	return &launcherUI{quitCh: make(chan struct{})}
+}
+
+func (u *launcherUI) Focus()       {}
+func (u *launcherUI) HideForGame() {}
+func (u *launcherUI) ShowAndWake() {}
+func (u *launcherUI) RequestQuit() {
+	u.quitOnce.Do(func() { close(u.quitCh) })
+}
+
+func (u *launcherUI) Run(url string, gs *offlinecore.GameState, userDataDir string, noBrowser bool) {
+	<-u.quitCh
 }

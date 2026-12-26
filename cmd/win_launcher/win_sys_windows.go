@@ -150,6 +150,47 @@ func detectWebView2Ready() bool {
 	return false
 }
 
+func readRegDWORD(root syscall.Handle, subkey, valueName string) (uint32, bool) {
+	sk, err := syscall.UTF16PtrFromString(subkey)
+	if err != nil {
+		return 0, false
+	}
+	var h syscall.Handle
+	if err := syscall.RegOpenKeyEx(root, sk, 0, syscall.KEY_READ, &h); err != nil {
+		return 0, false
+	}
+	defer syscall.RegCloseKey(h)
+
+	vn, err := syscall.UTF16PtrFromString(valueName)
+	if err != nil {
+		return 0, false
+	}
+	var typ uint32
+	var val uint32
+	n := uint32(unsafe.Sizeof(val))
+	if err := syscall.RegQueryValueEx(h, vn, nil, &typ, (*byte)(unsafe.Pointer(&val)), &n); err != nil {
+		return 0, false
+	}
+	if typ != syscall.REG_DWORD {
+		return 0, false
+	}
+	return val, true
+}
+
+func isWindowsDarkMode() bool {
+	if v, ok := readRegDWORD(syscall.HKEY_CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, "AppsUseLightTheme"); ok {
+		return v == 0
+	}
+	return false
+}
+
+func defaultWebViewUserDataDir(saveDir string) string {
+	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+		return filepath.Join(localApp, "LegecloOffline", "WebView2")
+	}
+	return filepath.Join(saveDir, "webview2_data")
+}
+
 func openDirInExplorer(dir string) error {
 	return exec.Command("explorer.exe", dir).Start()
 }

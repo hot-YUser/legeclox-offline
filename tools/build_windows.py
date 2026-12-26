@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import os
 import shutil
+import struct
 import subprocess
 import zipfile
 from pathlib import Path
@@ -45,15 +46,202 @@ def build_version_dll():
     print(f"[win] Built {dll} ({dll.stat().st_size:,} B)", flush=True)
 
 
+def _extract_group_icon_to_ico(pe_path: Path, out_ico: Path, group_id: int = 103) -> int:
+    """Parse PE .rsrc directly and reconstruct a valid multi-size .ico from RT_GROUP_ICON."""
+    data = pe_path.read_bytes()
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise RuntimeError(f"Not a valid PE file: {pe_path}")
+    num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+    magic = struct.unpack_from("<H", data, pe_off + 24)[0]
+    dd_off = pe_off + 24 + (112 if magic == 0x20B else 96)
+    rsrc_rva, rsrc_sz = struct.unpack_from("<II", data, dd_off + 2 * 8)
+    if rsrc_rva == 0 or rsrc_sz == 0:
+        raise RuntimeError(f"PE has no .rsrc section: {pe_path}")
+
+    sec_off = pe_off + 24 + opt_sz
+    sections = []
+    for i in range(num_sec):
+        o = sec_off + i * 40
+        vsz, vrva, rsz, rptr = struct.unpack_from("<IIII", data, o + 8)
+        sections.append((vrva, vsz, rptr, rsz))
+
+    def rva_to_off(rva: int) -> int:
+        for vrva, vsz, rptr, rsz in sections:
+            if vrva <= rva < vrva + max(vsz, rsz):
+                return rptr + (rva - vrva)
+        raise RuntimeError(f"RVA 0x{rva:x} outside sections in {pe_path}")
+
+    rsrc_base = rva_to_off(rsrc_rva)
+
+    def parse_dir(off: int):
+        n_named, n_id = struct.unpack_from("<HH", data, off + 12)
+        entries = []
+        for i in range(n_named + n_id):
+            eid, eo = struct.unpack_from("<II", data, off + 16 + i * 8)
+            entries.append((eid, bool(eo & 0x80000000), eo & 0x7FFFFFFF))
+        return entries
+
+    resources = {}
+    for tid, is_dir, toff in parse_dir(rsrc_base):
+        if not is_dir:
+            continue
+        items = {}
+        for nid, is_dir2, noff in parse_dir(rsrc_base + toff):
+            if not is_dir2:
+                continue
+            for _, is_dir3, loff in parse_dir(rsrc_base + noff):
+                if is_dir3:
+                    continue
+                drva, dsz = struct.unpack_from("<II", data, rsrc_base + loff)
+                doff = rva_to_off(drva)
+                items[nid] = data[doff : doff + dsz]
+                break
+        resources[tid] = items
+
+    rt_icon = resources.get(3, {})
+    rt_group = resources.get(14, {})
+    if group_id not in rt_group:
+        if not rt_group:
+            raise RuntimeError(f"No RT_GROUP_ICON found in {pe_path}")
+        group_id = sorted(rt_group.keys())[0]
+
+    grp = rt_group[group_id]
+    _, ico_type, count = struct.unpack_from("<HHH", grp, 0)
+    if ico_type != 1 or count == 0:
+        raise RuntimeError(f"Invalid RT_GROUP_ICON[{group_id}] in {pe_path}")
+
+    entries = []
+    payloads = []
+    for i in range(count):
+        w, h, cc, rsv, planes, bit_count, bytes_in_res, icon_id = struct.unpack_from(
+            "<BBBBHHIH", grp, 6 + i * 14
+        )
+        raw = rt_icon.get(icon_id)
+        if not raw:
+            raise RuntimeError(f"Missing RT_ICON[{icon_id}] referenced by GROUP_ICON[{group_id}]")
+        entries.append((w, h, cc, rsv, planes, bit_count, len(raw)))
+        payloads.append(raw)
+
+    data_offset = 6 + 16 * len(entries)
+    out = bytearray(struct.pack("<HHH", 0, 1, len(entries)))
+    for w, h, cc, rsv, planes, bit_count, sz in entries:
+        out += struct.pack("<BBBBHHII", w, h, cc, rsv, planes, bit_count, sz, data_offset)
+        data_offset += sz
+    for raw in payloads:
+        out += raw
+
+    out_ico.parent.mkdir(parents=True, exist_ok=True)
+    out_ico.write_bytes(bytes(out))
+    return len(entries)
+
+
+def build_launcher_syso(out_dir: Path) -> Path:
+    """Extract official icon from legeclox_cl.exe and compile rsrc_windows_amd64.syso via windres."""
+    icon_src = None
+    for cand in (PC_SRC / "legeclox_cl.exe", out_dir / "legeclox_cl.exe", OUT_DIR / "legeclox_cl.exe"):
+        if cand.is_file():
+            icon_src = cand
+            break
+    if icon_src is None:
+        raise RuntimeError("Cannot find legeclox_cl.exe to extract official icon")
+
+    tmp_dir = REPO / "out" / ".win_rsrc_tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    syso_path = REPO / "cmd" / "win_launcher" / "rsrc_windows_amd64.syso"
+    try:
+        ico_path = tmp_dir / "legeclo.ico"
+        cnt = _extract_group_icon_to_ico(icon_src, ico_path, group_id=103)
+        print(f"[win] Extracted {cnt} icon image(s) from {icon_src} -> {ico_path} ({ico_path.stat().st_size:,} B)", flush=True)
+
+        manifest_path = tmp_dir / "launcher.manifest"
+        manifest_path.write_text(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\n'
+            '  <assemblyIdentity version="6.0.0.0" processorArchitecture="amd64" name="LegecloOffline" type="win32"/>\n'
+            '  <description>Legend Clover X Offline</description>\n'
+            '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">\n'
+            '    <security>\n'
+            '      <requestedPrivileges>\n'
+            '        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>\n'
+            '      </requestedPrivileges>\n'
+            '    </security>\n'
+            '  </trustInfo>\n'
+            '  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">\n'
+            '    <application>\n'
+            '      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>\n'
+            '    </application>\n'
+            '  </compatibility>\n'
+            '  <application xmlns="urn:schemas-microsoft-com:asm.v3">\n'
+            '    <windowsSettings>\n'
+            '      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>\n'
+            '      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>\n'
+            '      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>\n'
+            '    </windowsSettings>\n'
+            '  </application>\n'
+            '</assembly>\n',
+            encoding="utf-8",
+        )
+
+        rc_path = tmp_dir / "launcher.rc"
+        rc_path.write_text(
+            '1 ICON "legeclo.ico"\n'
+            '1 24 "launcher.manifest"\n'
+            '1 VERSIONINFO\n'
+            'FILEVERSION 6,0,0,0\n'
+            'PRODUCTVERSION 6,0,0,0\n'
+            'FILEOS 0x40004\n'
+            'FILETYPE 0x1\n'
+            'BEGIN\n'
+            '  BLOCK "StringFileInfo"\n'
+            '  BEGIN\n'
+            '    BLOCK "040904B0"\n'
+            '    BEGIN\n'
+            '      VALUE "CompanyName", "LegecloOffline"\n'
+            '      VALUE "FileDescription", "Legend Clover X Offline"\n'
+            '      VALUE "FileVersion", "6.0.0.0"\n'
+            '      VALUE "InternalName", "LegecloOffline"\n'
+            '      VALUE "OriginalFilename", "LegecloOffline.exe"\n'
+            '      VALUE "ProductName", "Legend Clover X Offline"\n'
+            '      VALUE "ProductVersion", "6.0.0.0"\n'
+            '    END\n'
+            '  END\n'
+            '  BLOCK "VarFileInfo"\n'
+            '  BEGIN\n'
+            '    VALUE "Translation", 0x0409, 1200\n'
+            '  END\n'
+            'END\n',
+            encoding="utf-8",
+        )
+
+        cmd = (
+            r"set PATH=C:\msys64\ucrt64\bin;%PATH% && "
+            r"cd /d $LEGECLO_OFFLINE_DIR && "
+            r"windres.exe -O coff -F pe-x86-64 -I out\.win_rsrc_tmp "
+            r"-i out\.win_rsrc_tmp\launcher.rc -o cmd\win_launcher\rsrc_windows_amd64.syso"
+        )
+        run(["cmd.exe", "/c", cmd], timeout=60)
+        assert syso_path.is_file() and syso_path.stat().st_size > 100_000, f"Invalid {syso_path}"
+        print(f"[win] Compiled {syso_path} ({syso_path.stat().st_size:,} B)", flush=True)
+        return syso_path
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def build_launcher_exe(out_exe: Path):
     out_exe.parent.mkdir(parents=True, exist_ok=True)
+    build_launcher_syso(out_exe.parent)
     env = os.environ.copy()
     env["CGO_ENABLED"] = "0"
     env["GOOS"] = "windows"
     env["GOARCH"] = "amd64"
     go_bin = str(LINUX_GO) if LINUX_GO.is_file() else "go.exe"
     run(
-        [go_bin, "build", "-ldflags=-s -w", "-o", str(out_exe), "./cmd/win_launcher"],
+        [go_bin, "build", "-ldflags=-H=windowsgui -s -w", "-o", str(out_exe), "./cmd/win_launcher"],
         cwd=REPO,
         env=env,
         timeout=120,
@@ -221,6 +409,7 @@ def sync_runtime_files(out_dir: Path):
         out_dir / "legeclox_cl.exe.WebView2",
         out_dir / "save_data",
         out_dir / "legeclo_hook.log",
+        out_dir / "legeclo_launcher.log",
         out_dir / "legeclo_offline.ini",
     ):
         if stale.is_dir():
@@ -239,10 +428,15 @@ def sync_runtime_files(out_dir: Path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-dll", action="store_true")
+    ap.add_argument("--launcher-only", action="store_true")
     ap.add_argument("--out", default=str(OUT_DIR))
     args = ap.parse_args()
 
     out_dir = Path(args.out)
+    if args.launcher_only:
+        build_launcher_exe(out_dir / "LegecloOffline.exe")
+        print(f"[win] Launcher ready at {out_dir / 'LegecloOffline.exe'}", flush=True)
+        return
     if not args.skip_dll:
         build_version_dll()
     build_launcher_exe(out_dir / "LegecloOffline.exe")

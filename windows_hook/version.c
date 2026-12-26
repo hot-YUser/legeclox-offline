@@ -103,6 +103,8 @@ void __attribute__((noinline, used)) legeclo_ensure_real_version(void) {
 
 // ---- 2. UTF-8 <-> Wide Helpers, Logging & Platform Primitives ----
 static char g_base_dir[1024] = {0};
+static wchar_t g_base_dir_w[1024] = {0};
+static HINSTANCE g_self_hinst = NULL;
 static FILE* g_log = NULL;
 static SRWLOCK g_log_lock = SRWLOCK_INIT;
 static SRWLOCK g_cfg_lock = SRWLOCK_INIT;
@@ -486,26 +488,21 @@ void plat_delete_file(const char* path) {
     DeleteFileW(wpath);
 }
 
-void plat_open_console(void) {
-    wchar_t wurl[128];
-    swprintf(wurl, 128, L"http://127.0.0.1:%d/", g_hcfg.port);
-    ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
-}
-
 static volatile LONG g_wsa_state = 0;
 
-static void ensure_winsock(void) {
-    if (g_wsa_state == 2) return;
+static int ensure_winsock(void) {
+    if (g_wsa_state == 2) return 1;
     if (InterlockedCompareExchange(&g_wsa_state, 1, 0) == 0) {
         WSADATA wd;
         if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) {
             InterlockedExchange(&g_wsa_state, 2);
-        } else {
-            InterlockedExchange(&g_wsa_state, 0);
+            return 1;
         }
-    } else {
-        while (g_wsa_state == 1) { SwitchToThread(); }
+        InterlockedExchange(&g_wsa_state, 0);
+        return 0;
     }
+    while (g_wsa_state == 1) { SwitchToThread(); }
+    return (g_wsa_state == 2);
 }
 
 static int send_all_win(SOCKET s, const uint8_t* data, size_t len) {
@@ -517,6 +514,49 @@ static int send_all_win(SOCKET s, const uint8_t* data, size_t len) {
         if (n <= 0) return 0;
         sent += (size_t)n;
     }
+    return 1;
+}
+
+static int connect_loopback_timeout(SOCKET s, int port, DWORD timeout_ms) {
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((u_short)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    u_long nb = 1;
+    if (ioctlsocket(s, FIONBIO, &nb) != 0) {
+        return connect(s, (struct sockaddr*)&addr, sizeof(addr)) == 0;
+    }
+
+    int rc = connect(s, (struct sockaddr*)&addr, sizeof(addr));
+    if (rc != 0) {
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            return 0;
+        }
+        fd_set wfds;
+        fd_set efds;
+        FD_ZERO(&wfds);
+        FD_SET(s, &wfds);
+        FD_ZERO(&efds);
+        FD_SET(s, &efds);
+        struct timeval tv;
+        tv.tv_sec = (long)(timeout_ms / 1000);
+        tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
+        int sel = select(0, NULL, &wfds, &efds, &tv);
+        if (sel <= 0 || FD_ISSET(s, &efds) || !FD_ISSET(s, &wfds)) {
+            return 0;
+        }
+        int so_err = 0;
+        int so_len = (int)sizeof(so_err);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&so_err, &so_len) != 0 || so_err != 0) {
+            return 0;
+        }
+    }
+
+    nb = 0;
+    ioctlsocket(s, FIONBIO, &nb);
     return 1;
 }
 
@@ -533,25 +573,23 @@ static int parse_http_status_code(const char* raw, size_t hdr_len) {
     return sc;
 }
 
-int plat_http_local(const char* method, const char* path, const char* body_json, char* resp_buf, size_t resp_cap) {
-    if (!method || !path || !resp_buf || resp_cap == 0) return -1;
-    resp_buf[0] = '\0';
-    ensure_winsock();
+static int http_local_request(
+    int port, DWORD timeout_ms,
+    const char* method, const char* path, const char* body_json,
+    char* resp_buf, size_t resp_cap, int* out_status) {
+    if (out_status) *out_status = -1;
+    if (resp_buf && resp_cap > 0) resp_buf[0] = '\0';
+    if (port <= 0 || port >= 65536 || !method || !path) return -1;
+    if (!ensure_winsock()) return -1;
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return -1;
     int nodelay = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
-    DWORD tv = 2000;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout_ms, sizeof(timeout_ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout_ms, sizeof(timeout_ms));
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((u_short)g_hcfg.port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(s, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+    if (!connect_loopback_timeout(s, port, timeout_ms)) {
         closesocket(s);
         return -1;
     }
@@ -559,7 +597,7 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     char req[2048];
     int n = snprintf(req, sizeof(req),
         "%s %s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        method, path, g_hcfg.port, blen);
+        method, path, port, blen);
     if (n <= 0 || (size_t)n >= sizeof(req) ||
         !send_all_win(s, (const uint8_t*)req, (size_t)n) ||
         (blen > 0 && !send_all_win(s, (const uint8_t*)body_json, blen))) {
@@ -567,7 +605,7 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
         return -1;
     }
 
-    size_t cap = resp_cap + 2048;
+    size_t cap = (resp_cap > 0 ? resp_cap : 256) + 2048;
     char* raw = (char*)malloc(cap);
     if (!raw) { closesocket(s); return -1; }
     size_t tot = 0;
@@ -582,17 +620,45 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
     char* body = strstr(raw, "\r\n\r\n");
     if (!body) { free(raw); return -1; }
     int status = parse_http_status_code(raw, (size_t)(body - raw));
-    if (status < 200 || status >= 300) {
-        free(raw);
-        return -1;
-    }
+    if (status <= 0) { free(raw); return -1; }
+    if (out_status) *out_status = status;
+
     body += 4;
     size_t out_len = tot - (size_t)(body - raw);
-    if (out_len >= resp_cap) out_len = resp_cap - 1;
-    memcpy(resp_buf, body, out_len);
-    resp_buf[out_len] = '\0';
+    if (resp_buf && resp_cap > 0) {
+        if (out_len >= resp_cap) out_len = resp_cap - 1;
+        memcpy(resp_buf, body, out_len);
+        resp_buf[out_len] = '\0';
+    } else {
+        out_len = 0;
+    }
     free(raw);
     return (int)out_len;
+}
+
+void plat_open_console(void) {
+    int port = g_hcfg.port;
+    if (port <= 0 || port >= 65536) port = 18590;
+    char resp[256];
+    int status = -1;
+    if (http_local_request(port, 800, "POST", "/console/api/focus", "{}", resp, sizeof(resp), &status) >= 0 &&
+        status == 200) {
+        return;
+    }
+    wchar_t wurl[128];
+    swprintf(wurl, 128, L"http://127.0.0.1:%d/ui", port);
+    ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+}
+
+int plat_http_local(const char* method, const char* path, const char* body_json, char* resp_buf, size_t resp_cap) {
+    if (!method || !path || !resp_buf || resp_cap == 0) return -1;
+    int status = -1;
+    int n = http_local_request(g_hcfg.port, 2000, method, path, body_json, resp_buf, resp_cap, &status);
+    if (n < 0 || status < 200 || status >= 300) {
+        resp_buf[0] = '\0';
+        return -1;
+    }
+    return n;
 }
 
 int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, uint8_t** out_body, size_t* out_len) {
@@ -808,22 +874,118 @@ static void resolve_pc_core_file(const char* folder, const char* filename, wchar
     plat_log("[v6hook] WARN localized PC core %s not found for %s (using JP 5.1.0)", filename, folder);
 }
 
-static void init_config(HMODULE self) {
+static void init_base_dir(HMODULE self) {
+    if (g_base_dir_w[0] != L'\0') return;
+    wchar_t wpath[1024];
+    DWORD wlen = GetModuleFileNameW(self, wpath, 1024);
+    if (wlen == 0 || wlen >= 1024) {
+        wlen = GetModuleFileNameW(NULL, wpath, 1024);
+    }
+    if (wlen > 0 && wlen < 1024) {
+        wchar_t* slash = wcsrchr(wpath, L'\\');
+        wchar_t* fslash = wcsrchr(wpath, L'/');
+        if (fslash && (!slash || fslash > slash)) slash = fslash;
+        if (slash) *(slash + 1) = L'\0';
+        size_t len = wcslen(wpath);
+        if (len < 1024) {
+            memcpy(g_base_dir_w, wpath, (len + 1) * sizeof(wchar_t));
+        }
+        wide_to_utf8(wpath, g_base_dir, (int)sizeof(g_base_dir));
+    }
+}
+
+static int parse_valid_port_ascii(const char* s) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s < '0' || *s > '9') return 0;
+    int val = 0;
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10 + (int)(*s - '0');
+        if (val > 65535) return 0;
+        s++;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (*s != '\0') return 0;
+    return (val >= 1 && val <= 65535) ? val : 0;
+}
+
+static int parse_valid_port_wide(const wchar_t* s) {
+    if (!s) return 0;
+    while (*s == L' ' || *s == L'\t') s++;
+    if (*s < L'0' || *s > L'9') return 0;
+    int val = 0;
+    while (*s >= L'0' && *s <= L'9') {
+        val = val * 10 + (int)(*s - L'0');
+        if (val > 65535) return 0;
+        s++;
+    }
+    while (*s == L' ' || *s == L'\t' || *s == L'\r' || *s == L'\n') s++;
+    if (*s != L'\0') return 0;
+    return (val >= 1 && val <= 65535) ? val : 0;
+}
+
+static int join_base_dir_w(const wchar_t* rel, wchar_t* out, size_t out_cnt) {
+    if (!out || out_cnt == 0) return 0;
+    out[0] = L'\0';
+    if (!rel) return 0;
+    size_t blen = wcslen(g_base_dir_w);
+    size_t rlen = wcslen(rel);
+    if (blen + rlen + 1 > out_cnt) return 0;
+    if (blen > 0) memcpy(out, g_base_dir_w, blen * sizeof(wchar_t));
+    memcpy(out + blen, rel, (rlen + 1) * sizeof(wchar_t));
+    return 1;
+}
+
+static int resolve_guard_port(int* out_from_env) {
+    if (out_from_env) *out_from_env = 0;
+    wchar_t wenv[32];
+    DWORD elen = GetEnvironmentVariableW(L"LEGECLO_CONSOLE_PORT", wenv, 32);
+    if (elen > 0 && elen < 32) {
+        int p = parse_valid_port_wide(wenv);
+        if (p > 0) {
+            if (out_from_env) *out_from_env = 1;
+            return p;
+        }
+    }
+
+    wchar_t wini[1024];
+    if (join_base_dir_w(L"legeclo_offline.ini", wini, 1024)) {
+        FILE* f = _wfopen(wini, L"r");
+        if (f) {
+            char line[1024];
+            int first = 1;
+            int found = 0;
+            while (fgets(line, sizeof(line), f)) {
+                const char* p = line;
+                if (first) {
+                    first = 0;
+                    if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+                        p += 3;
+                    }
+                }
+                if (strncmp(p, "port=", 5) == 0) {
+                    int port = parse_valid_port_ascii(p + 5);
+                    if (port > 0) {
+                        found = port;
+                        break;
+                    }
+                }
+            }
+            fclose(f);
+            if (found > 0) return found;
+        }
+    }
+    return 18590;
+}
+
+static void init_config(HMODULE self, int override_port) {
     snprintf(g_hcfg.platform, sizeof(g_hcfg.platform), "winr");
     g_hcfg.port = 18590;
     snprintf(g_hcfg.lang, sizeof(g_hcfg.lang), "ja");
     g_hcfg.hide_red_dots = 1;
     g_hcfg.skip_opening_movie = 0;
 
-    wchar_t wpath[1024];
-    DWORD wlen = GetModuleFileNameW(self, wpath, 1024);
-    if (wlen > 0 && wlen < 1024) {
-        wchar_t* slash = wcsrchr(wpath, L'\\');
-        wchar_t* fslash = wcsrchr(wpath, L'/');
-        if (fslash && (!slash || fslash > slash)) slash = fslash;
-        if (slash) *(slash + 1) = L'\0';
-        wide_to_utf8(wpath, g_base_dir, (int)sizeof(g_base_dir));
-    }
+    init_base_dir(self);
     char log_path[1280];
     snprintf(log_path, sizeof(log_path), "%slegeclo_hook.log", g_base_dir);
     AcquireSRWLockExclusive(&g_log_lock);
@@ -863,6 +1025,9 @@ static void init_config(HMODULE self) {
             }
         }
         fclose(f);
+    }
+    if (override_port > 0 && override_port < 65536) {
+        g_hcfg.port = override_port;
     }
     norm_slashes(g_hcfg.assets_root);
     norm_slashes(g_hcfg.archive_dir);
@@ -1030,6 +1195,234 @@ static int install_module_iat_hooks(HMODULE target_mod, int hook_gpa, int hook_f
     return patched;
 }
 
+// ---- 6. Loader-Lock-Safe UnityMain2 Entry Guard (Zero Flash Window) ----
+typedef int (WINAPI *fn_UnityMain)(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nShowCmd);
+typedef int (WINAPI *fn_MessageBoxW)(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType);
+
+static fn_UnityMain g_orig_UnityMain2 = NULL;
+static volatile LONG g_guard_entered = 0;
+
+static void show_guard_error_box(const wchar_t* msg) {
+    HMODULE u32 = LoadLibraryW(L"user32.dll");
+    if (!u32) return;
+    fn_MessageBoxW pMessageBoxW = (fn_MessageBoxW)(void*)GetProcAddress(u32, "MessageBoxW");
+    if (pMessageBoxW) {
+        pMessageBoxW(NULL, msg, L"Legend Clover X Offline", MB_OK | MB_ICONERROR);
+    }
+}
+
+static int is_safe_token_wchar(wchar_t c) {
+    return (c >= L'0' && c <= L'9') ||
+           (c >= L'A' && c <= L'Z') ||
+           (c >= L'a' && c <= L'z') ||
+           c == L'-' || c == L'_';
+}
+
+static int json_has_ok_true(const char* s) {
+    if (!s) return 0;
+    const char* p = s;
+    while ((p = strstr(p, "\"ok\"")) != NULL) {
+        p += 4;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p != ':') continue;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (strncmp(p, "true", 4) == 0) {
+            char next = p[4];
+            if (next == '\0' || next == ',' || next == '}' || next == ']' ||
+                next == ' ' || next == '\t' || next == '\r' || next == '\n') {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void activate_game_hooks(HMODULE self, int override_port) {
+    init_config(self, override_port);
+    HMODULE up = GetModuleHandleW(L"UnityPlayer.dll");
+    int need_fs = (g_w_data_u3d[0] != L'\0' || g_w_global_meta[0] != L'\0');
+    int slots = install_module_iat_hooks(up, 1, need_fs);
+    plat_log("[v6hook] activate_game_hooks pid=%lu port=%d UnityPlayer=%p iat_slots=%d need_fs=%d",
+             (unsigned long)GetCurrentProcessId(), g_hcfg.port, (void*)up, slots, need_fs);
+}
+
+static void handle_unauthorized_launch(int port) {
+    // Step A: Try focusing an already-running console launcher window (short 800ms timeout)
+    char resp[256];
+    int status = -1;
+    if (http_local_request(port, 800, "POST", "/console/api/focus", "{}", resp, sizeof(resp), &status) >= 0 &&
+        status == 200) {
+        ExitProcess(0);
+    }
+
+    // Step B: Launch <g_base_dir>\LegecloOffline.exe if present; otherwise show localized error
+    wchar_t launcher_exe[1024];
+    int has_path = join_base_dir_w(L"LegecloOffline.exe", launcher_exe, 1024);
+    DWORD attr = has_path ? GetFileAttributesW(launcher_exe) : INVALID_FILE_ATTRIBUTES;
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        wchar_t cmdline[1040];
+        size_t plen = wcslen(launcher_exe);
+        LPWSTR lp_cmd = NULL;
+        if (plen + 3 <= 1040) {
+            cmdline[0] = L'"';
+            memcpy(cmdline + 1, launcher_exe, plen * sizeof(wchar_t));
+            cmdline[plen + 1] = L'"';
+            cmdline[plen + 2] = L'\0';
+            lp_cmd = cmdline;
+        }
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        memset(&pi, 0, sizeof(pi));
+        si.cb = sizeof(si);
+        LPCWSTR work_dir = (g_base_dir_w[0] != L'\0') ? g_base_dir_w : NULL;
+        if (CreateProcessW(launcher_exe, lp_cmd, NULL, NULL, FALSE, 0, NULL, work_dir, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            ExitProcess(0);
+        }
+
+        DWORD err = GetLastError();
+        LANGID lid = GetUserDefaultUILanguage();
+        wchar_t err_msg[256];
+        if (PRIMARYLANGID(lid) == LANG_CHINESE) {
+            WORD sub = SUBLANGID(lid);
+            if (sub == SUBLANG_CHINESE_SIMPLIFIED || sub == SUBLANG_CHINESE_SINGAPORE) {
+                swprintf(err_msg, 256,
+                         L"\x65e0\x6cd5\x542f\x52a8 LegecloOffline.exe\xff0c\x8bf7\x624b\x52a8\x8fd0\x884c LegecloOffline.exe\xff08\x9519\x8bef\x7801\xff1a%lu\xff09\x3002",
+                         (unsigned long)err);
+            } else {
+                swprintf(err_msg, 256,
+                         L"\x7121\x6cd5\x555f\x52d5 LegecloOffline.exe\xff0c\x8acb\x624b\x52d5\x57f7\x884c LegecloOffline.exe\xff08\x932f\x8aa4\x78bc\xff1a%lu\xff09\x3002",
+                         (unsigned long)err);
+            }
+        } else {
+            swprintf(err_msg, 256,
+                     L"Failed to launch LegecloOffline.exe (error %lu). Please run LegecloOffline.exe directly.",
+                     (unsigned long)err);
+        }
+        show_guard_error_box(err_msg);
+        ExitProcess(1);
+    }
+
+    LANGID lid = GetUserDefaultUILanguage();
+    if (PRIMARYLANGID(lid) == LANG_CHINESE) {
+        WORD sub = SUBLANGID(lid);
+        if (sub == SUBLANG_CHINESE_SIMPLIFIED || sub == SUBLANG_CHINESE_SINGAPORE) {
+            show_guard_error_box(
+                L"\x627e\x4e0d\x5230 LegecloOffline.exe\xff0c\x8bf7\x786e\x8ba4\x5df2\x5b8c\x6574\x89e3\x538b\x79bb\x7ebf\x7248\x6587\x4ef6\x540e\xff0c\x518d\x4ece LegecloOffline.exe \x542f\x52a8\x6e38\x620f\x3002");
+        } else {
+            show_guard_error_box(
+                L"\x627e\x4e0d\x5230 LegecloOffline.exe\xff0c\x8acb\x78ba\x8a8d\x5df2\x5b8c\x6574\x89e3\x58d3\x7e2e\x96e2\x7dda\x7248\x6a94\x6848\x5f8c\xff0c\x518d\x5f9e LegecloOffline.exe \x555f\x52d5\x904a\x6232\x3002");
+        }
+    } else {
+        show_guard_error_box(
+            L"LegecloOffline.exe was not found. Please make sure the offline package is fully extracted and launch the game via LegecloOffline.exe.");
+    }
+    ExitProcess(1);
+}
+
+static int WINAPI hook_UnityMain2(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nShowCmd) {
+    if (InterlockedCompareExchange(&g_guard_entered, 1, 0) != 0) {
+        return g_orig_UnityMain2 ? g_orig_UnityMain2(hInst, hPrev, lpCmdLine, nShowCmd) : 0;
+    }
+
+    init_base_dir(g_self_hinst);
+    int port_from_env = 0;
+    int port = resolve_guard_port(&port_from_env);
+
+    // Read launch token and immediately scrub from environment to prevent child inheritance / replay
+    wchar_t wtoken[256];
+    wtoken[0] = L'\0';
+    DWORD tlen = GetEnvironmentVariableW(L"LEGECLO_LAUNCH_TOKEN", wtoken, 256);
+    SetEnvironmentVariableW(L"LEGECLO_LAUNCH_TOKEN", NULL);
+
+    int authorized = 0;
+    if (tlen > 0 && tlen < 256) {
+        char token_ascii[256];
+        int valid = 1;
+        for (DWORD i = 0; i < tlen; i++) {
+            if (!is_safe_token_wchar(wtoken[i])) {
+                valid = 0;
+                break;
+            }
+            token_ascii[i] = (char)wtoken[i];
+        }
+        token_ascii[tlen] = '\0';
+
+        if (valid) {
+            char req_body[384];
+            int rn = snprintf(req_body, sizeof(req_body),
+                              "{\"token\":\"%s\",\"pid\":%lu}",
+                              token_ascii, (unsigned long)GetCurrentProcessId());
+            if (rn > 0 && (size_t)rn < sizeof(req_body)) {
+                char resp[512];
+                int status = -1;
+                if (http_local_request(port, 2000, "POST", "/console/api/launch_ticket/consume",
+                                       req_body, resp, sizeof(resp), &status) >= 0 &&
+                    status == 200 && json_has_ok_true(resp)) {
+                    authorized = 1;
+                }
+            }
+        }
+    }
+
+    if (!authorized) {
+        handle_unauthorized_launch(port);
+    }
+
+    // Ticket verified: initialize config, log, and UnityPlayer IAT hooks before entering UnityMain2
+    activate_game_hooks(g_self_hinst, port_from_env ? port : 0);
+    return g_orig_UnityMain2 ? g_orig_UnityMain2(hInst, hPrev, lpCmdLine, nShowCmd) : 0;
+}
+
+static int install_unity_main_iat_hook(void) {
+    HMODULE exe_mod = GetModuleHandleW(NULL);
+    if (!exe_mod) return 0;
+    uint8_t* base = (uint8_t*)exe_mod;
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return 0;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0) return 0;
+
+    IMAGE_IMPORT_DESCRIPTOR* desc = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress);
+    IMAGE_THUNK_DATA* target_ft = NULL;
+    for (; desc->Name != 0; desc++) {
+        const char* dll_name = (const char*)(base + desc->Name);
+        if (_stricmp(dll_name, "UnityPlayer.dll") != 0) continue;
+        if (!desc->OriginalFirstThunk || !desc->FirstThunk) continue;
+        IMAGE_THUNK_DATA* oft = (IMAGE_THUNK_DATA*)(base + desc->OriginalFirstThunk);
+        IMAGE_THUNK_DATA* ft  = (IMAGE_THUNK_DATA*)(base + desc->FirstThunk);
+        for (; oft->u1.AddressOfData != 0; oft++, ft++) {
+            if (IMAGE_SNAP_BY_ORDINAL(oft->u1.Ordinal)) continue;
+            IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(base + oft->u1.AddressOfData);
+            const char* fn = (const char*)ibn->Name;
+            if (strcmp(fn, "UnityMain2") == 0) {
+                target_ft = ft;
+                break;
+            }
+            if (!target_ft && strcmp(fn, "UnityMain") == 0) {
+                target_ft = ft;
+            }
+        }
+        if (target_ft) break;
+    }
+
+    if (!target_ft || target_ft->u1.Function == 0) return 0;
+    g_orig_UnityMain2 = (fn_UnityMain)(uintptr_t)target_ft->u1.Function;
+    DWORD old_prot = 0;
+    if (!VirtualProtect(&target_ft->u1.Function, sizeof(target_ft->u1.Function), PAGE_READWRITE, &old_prot)) {
+        g_orig_UnityMain2 = NULL;
+        return 0;
+    }
+    target_ft->u1.Function = (ULONGLONG)(uintptr_t)hook_UnityMain2;
+    VirtualProtect(&target_ft->u1.Function, sizeof(target_ft->u1.Function), old_prot, &old_prot);
+    return 1;
+}
+
 static int is_game_process(void) {
     wchar_t wexe[1024];
     DWORD n = GetModuleFileNameW(NULL, wexe, 1024);
@@ -1044,13 +1437,13 @@ static int is_game_process(void) {
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        g_self_hinst = hinst;
         DisableThreadLibraryCalls(hinst);
         if (is_game_process()) {
-            init_config(hinst);
-            HMODULE up = GetModuleHandleW(L"UnityPlayer.dll");
-            int need_fs = (g_w_data_u3d[0] != L'\0' || g_w_global_meta[0] != L'\0');
-            int slots = install_module_iat_hooks(up, 1, need_fs);
-            plat_log("[v6hook] DllMain UnityPlayer=%p iat_slots=%d need_fs=%d", (void*)up, slots, need_fs);
+            if (!install_unity_main_iat_hook()) {
+                // Defensive fallback if UnityMain2/UnityMain is absent from main module IAT
+                activate_game_hooks(hinst, 0);
+            }
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         InterlockedExchange(&g_log_shutting_down, 1);

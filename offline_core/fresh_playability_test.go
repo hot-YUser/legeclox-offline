@@ -415,6 +415,11 @@ func TestLegeroku500RollMonteCarloNoDeadlock(t *testing.T) {
 			t.Fatalf("daily free roll %d/6 failed unexpectedly: %#v", i+1, freeResp)
 		}
 	}
+	// Clear any dice randomly awarded while passing Start/landing during the 6 free rolls
+	// so the 7th roll strictly tests 0 dice with daily free cap exhausted.
+	gs.mu.Lock()
+	gs.setItemAmountLocked("Item_Dice_Regular_202610", 0)
+	gs.mu.Unlock()
 	// 7th roll without dice MUST fail with error (2001).
 	errRoll := doJSONReq(t, h, "POST", "/v1/board_game/roll", map[string]any{
 		"master_board_game_id": "BoardGame_2026_10",
