@@ -18,8 +18,8 @@ from pathlib import Path
 ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_RELEASE_VERSION = "6.0.1"
-DEFAULT_VERSION_CODE = 186001
+DEFAULT_RELEASE_VERSION = "6.0.2"
+DEFAULT_VERSION_CODE = 186002
 
 
 def _resolve_archive_dir() -> Path | None:
@@ -238,8 +238,10 @@ def to_win_path(p: Path) -> str:
     return out
 
 
-def build_native_libs():
+def build_native_libs(release_version: str = DEFAULT_RELEASE_VERSION):
     """Compile unified Android ARM64 native libraries (libv6hook.so + liblegeclo_core.so), both 16KB aligned."""
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", release_version):
+        raise ValueError(f"Invalid release version {release_version!r}; expected X.Y.Z or X.Y.Z.W")
     ndk_clang = _find_ndk_clang()
     go_bin = _find_go_bin()
     repo_root_str = str(REPO.resolve())
@@ -254,6 +256,7 @@ def build_native_libs():
             str(ndk_clang),
             "-shared", "-fPIC", "-O2",
             "-Wall", "-Wextra", "-Werror",
+            f'-DLEGECLO_APP_VERSION="{release_version}"',
             *prefix_map_flags,
             "-Wl,-z,max-page-size=16384",
             "-o", str(hook_so),
@@ -1005,8 +1008,8 @@ def build_variant(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release versionName (default: 6.0.1)")
-    parser.add_argument("--version-code", type=int, default=DEFAULT_VERSION_CODE, help="Android versionCode (default: 186001)")
+    parser.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release versionName (default: 6.0.2)")
+    parser.add_argument("--version-code", type=int, default=DEFAULT_VERSION_CODE, help="Android versionCode (default: 186002)")
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--skip-gradle", action="store_true", help="Reuse existing android_console release APK")
     args = parser.parse_args()
@@ -1020,7 +1023,7 @@ def main():
     shutil.rmtree(WORK_ROOT, ignore_errors=True)
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
 
-    build_native_libs()
+    build_native_libs(release_version=release_version)
     console_apk = build_android_console_apk(
         skip_gradle=args.skip_gradle,
         release_version=release_version,

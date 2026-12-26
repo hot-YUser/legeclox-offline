@@ -58,12 +58,12 @@ python3 tools/extract_api_schema.py --out out/api_catalog.json
 `tools/build_windows.py` 會在 Go 建置階段加上 `-trimpath`，並在 C 編譯階段加上 `-ffile-prefix-map` 與 `-fmacro-prefix-map`，確保輸出二進位不夾帶本機建置路徑。
 
 ```bash
-python3 tools/build_windows.py --release-version 6.0.1
+python3 tools/build_windows.py --release-version 6.0.2
 ```
 
 產物位於 `out/`：
 
-- `out/windows_v6.0.1/`：執行期工作目錄
+- `out/windows_v6.0.2/`：執行期工作目錄
 - `out/legeclo-win64-portable.zip`：免安裝版壓縮包
 - `out/legeclo-win64-setup.exe`：Inno Setup 6 安裝程式
 
@@ -74,7 +74,7 @@ python3 tools/build_windows.py --release-version 6.0.1
 ```bash
 LEGECLO_KEYSTORE_PATH=/path/to/release.jks \
 LEGECLO_KEYSTORE_PASS_FILE=/path/to/keystore.pass \
-python3 tools/build_apk.py --release-version 6.0.1 --version-code 186001
+python3 tools/build_apk.py --release-version 6.0.2 --version-code 186002
 ```
 
 產物位於 `out/`：
@@ -86,11 +86,11 @@ python3 tools/build_apk.py --release-version 6.0.1 --version-code 186001
 
 ```bash
 # 執行 7 項回歸、產物完整性與隱私閘門驗證
-python3 tools/verify_release.py --release-version 6.0.1
+python3 tools/verify_release.py --release-version 6.0.2
 
 # 產出主程式 SHA256SUMS.txt 與繁體中文 Release Notes 草稿
-python3 tools/prepare_release.py --release-version 6.0.1 --out-dir out
+python3 tools/prepare_release.py --release-version 6.0.2 --out-dir out
 
 # 若同時備妥 22 包 .lcpack，可一併驗證並產出 SHA256SUMS-assets.txt
-python3 tools/prepare_release.py --release-version 6.0.1 --assets-dir /path/to/lcpacks --out-dir out
+python3 tools/prepare_release.py --release-version 6.0.2 --assets-dir /path/to/lcpacks --out-dir out
 ```

@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_RELEASE_VERSION = "6.0.1"
+DEFAULT_RELEASE_VERSION = "6.0.2"
 
 
 def _resolve_archive_dir() -> Path | None:
@@ -110,7 +110,8 @@ def _run_win_cmd_script(lines: list[str], timeout: int = 90):
         tmp_cmd.unlink(missing_ok=True)
 
 
-def build_version_dll():
+def build_version_dll(release_version: str = DEFAULT_RELEASE_VERSION):
+    _parse_pe_version(release_version)
     win_repo = _to_win_path(REPO)
     win_repo_fwd = win_repo.replace("\\", "/")
     posix_repo = str(REPO.resolve())
@@ -125,8 +126,9 @@ def build_version_dll():
             f'-fmacro-prefix-map="{posix_repo}=."',
         ]
     )
+    ver_macro = f'-DLEGECLO_APP_VERSION="\\"{release_version}\\""'
     gcc_line = (
-        f"gcc -shared -O2 -Wall -Wextra -Werror {prefix_flags} "
+        f"gcc -shared -O2 -Wall -Wextra -Werror {ver_macro} {prefix_flags} "
         r"-o windows_hook\version.dll "
         r"windows_hook\version.c hook_common\il2cpp_hooks.c hook_common\ingame_ui.c "
         r"windows_hook\version.def -lkernel32 -lshell32 -lws2_32 -s"
@@ -373,8 +375,9 @@ def build_launcher_exe(
     env["GOOS"] = "windows"
     env["GOARCH"] = "amd64"
     go_bin = _find_go_bin()
+    out_arg = _to_win_path(out_exe) if go_bin.lower().endswith(".exe") else str(out_exe)
     run(
-        [go_bin, "build", "-trimpath", "-ldflags=-H=windowsgui -s -w", "-o", str(out_exe), "./cmd/win_launcher"],
+        [go_bin, "build", "-trimpath", "-ldflags=-H=windowsgui -s -w", "-o", out_arg, "./cmd/win_launcher"],
         cwd=REPO,
         env=env,
         timeout=120,
@@ -728,7 +731,7 @@ def build_windows_installer(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.1)")
+    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.2)")
     ap.add_argument("--skip-dll", action="store_true")
     ap.add_argument("--launcher-only", action="store_true")
     ap.add_argument("--skip-zip", action="store_true")
@@ -762,7 +765,7 @@ def main():
             return
 
         if not args.skip_dll:
-            build_version_dll()
+            build_version_dll(release_version)
 
         extract_official_icon(out_dir, ico_path)
         build_launcher_exe(

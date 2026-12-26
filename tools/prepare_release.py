@@ -47,24 +47,57 @@ def _check_versions(release_version: str) -> list[str]:
     gradle_ktx = REPO / "android_console" / "app" / "build.gradle.kts"
     if gradle_ktx.is_file():
         gt = gradle_ktx.read_text(encoding="utf-8", errors="ignore")
-        m_vn = re.search(r'versionName\s*=\s*(?:providers\.gradleProperty\([^)]+\)\.orElse\("([^"]+)"\)\.get\(\)|"([^"]+)")', gt)
-        if m_vn:
-            vn = m_vn.group(1) or m_vn.group(2)
+        m_vn = re.search(
+            r'val\s+releaseVersionName\s*=\s*.*?\?:\s*"([^"]+)"',
+            gt,
+            re.DOTALL,
+        ) or re.search(
+            r'versionName\s*=\s*(?:providers\.gradleProperty\([^)]+\)\.orElse\("([^"]+)"\)\.get\(\)|"([^"]+)")',
+            gt,
+        )
+        if not m_vn:
+            issues.append("android_console/app/build.gradle.kts 缺少預設 releaseVersionName / versionName")
+        else:
+            vn = m_vn.group(1) or (m_vn.group(2) if m_vn.lastindex and m_vn.lastindex >= 2 else None)
             if vn != release_version:
                 issues.append(f"android_console/app/build.gradle.kts 預設 versionName={vn!r} != {release_version!r}")
+        m_vc = re.search(
+            r'val\s+releaseVersionCode\s*=\s*.*?\?:\s*(\S+)',
+            gt,
+            re.DOTALL,
+        ) or re.search(r'versionCode\s*=\s*(\S+)', gt)
+        if not m_vc:
+            issues.append("android_console/app/build.gradle.kts 缺少預設 releaseVersionCode / versionCode")
+        elif not re.fullmatch(r"\d+", m_vc.group(1)):
+            issues.append(f"android_console/app/build.gradle.kts 預設 versionCode={m_vc.group(1)!r} 不是整數")
 
     iss_file = REPO / "tools" / "windows_installer.iss"
     if iss_file.is_file():
         it = iss_file.read_text(encoding="utf-8-sig", errors="ignore")
         m_iss = re.search(r'#define\s+AppVersion\s+"([^"]+)"', it)
-        if m_iss and m_iss.group(1) != release_version:
+        if not m_iss:
+            issues.append("tools/windows_installer.iss 缺少 AppVersion 定義")
+        elif m_iss.group(1) != release_version:
             issues.append(f"tools/windows_installer.iss AppVersion={m_iss.group(1)!r} != {release_version!r}")
 
-    for py_name in ("build_windows.py", "build_apk.py"):
+    hooks_c = REPO / "hook_common" / "il2cpp_hooks.c"
+    if hooks_c.is_file():
+        m_hc = re.search(
+            r'#define\s+LEGECLO_APP_VERSION\s+"([^"]+)"',
+            hooks_c.read_text(encoding="utf-8", errors="ignore"),
+        )
+        if not m_hc:
+            issues.append("hook_common/il2cpp_hooks.c 缺少預設 LEGECLO_APP_VERSION 巨集")
+        elif m_hc.group(1) != release_version:
+            issues.append(f"hook_common/il2cpp_hooks.c 預設 LEGECLO_APP_VERSION={m_hc.group(1)!r} != {release_version!r}")
+
+    for py_name in ("build_windows.py", "build_apk.py", "verify_release.py"):
         py_path = REPO / "tools" / py_name
         if py_path.is_file():
             m_py = re.search(r'DEFAULT_RELEASE_VERSION\s*=\s*"([^"]+)"', py_path.read_text(encoding="utf-8"))
-            if m_py and m_py.group(1) != release_version:
+            if not m_py:
+                issues.append(f"tools/{py_name} 缺少 DEFAULT_RELEASE_VERSION 常數")
+            elif m_py.group(1) != release_version:
                 issues.append(f"tools/{py_name} DEFAULT_RELEASE_VERSION={m_py.group(1)!r} != {release_version!r}")
 
     lc_manifest = REPO / "generated" / "asset_union" / "lcpack_manifest.json"
@@ -244,7 +277,7 @@ def _render_release_notes(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Prepare release checksums, preflight checks, and release notes draft.")
-    ap.add_argument("--release-version", default="6.0.1", help="Release version (default: 6.0.1)")
+    ap.add_argument("--release-version", default="6.0.2", help="Release version (default: 6.0.2)")
     ap.add_argument("--assets-dir", default=None, help="Optional directory containing the 22 .lcpack files")
     ap.add_argument("--out-dir", default="out", help="Directory containing release artifacts (default: out)")
     ap.add_argument("--notes-out", default=None, help="Output path for Release Notes markdown draft")

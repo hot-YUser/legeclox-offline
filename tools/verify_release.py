@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PW = b"ajR%Lv3x-_6W$c@E"
-DEFAULT_RELEASE_VERSION = "6.0.1"
+DEFAULT_RELEASE_VERSION = "6.0.2"
 EXPECTED_ASSET_TAG = "v6.0-assets"
 
 
@@ -63,6 +63,7 @@ def _find_build_tools() -> Path:
 BUILD_TOOLS = _find_build_tools()
 APKSIGNER_JAR = BUILD_TOOLS / "lib" / "apksigner.jar"
 ZIPALIGN_EXE = BUILD_TOOLS / ("zipalign.exe" if (BUILD_TOOLS / "zipalign.exe").is_file() else "zipalign")
+AAPT2_EXE = BUILD_TOOLS / ("aapt2.exe" if (BUILD_TOOLS / "aapt2.exe").is_file() else "aapt2")
 
 
 WIN_CURL = Path("/mnt/c/Windows/System32/curl.exe")
@@ -115,6 +116,16 @@ def _md5_file(p: Path) -> str:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _assert_hook_binary_version(label: str, data: bytes, release_version: str):
+    ver_b = release_version.encode("ascii")
+    log_marker = f"-> {release_version}".encode("ascii")
+    cstr_marker = b"\x00" + ver_b + b"\x00"
+    assert log_marker in data, f"{label} missing version log marker {log_marker!r}"
+    assert cstr_marker in data, f"{label} missing null-terminated version string {cstr_marker!r}"
+    if release_version != "6.0.0":
+        assert b"-> 6.0.0" not in data, f"{label} still contains stale version log marker b'-> 6.0.0'"
 
 
 def _verify_gui_pe_with_icon(pe_path: Path):
@@ -447,6 +458,10 @@ def verify_assets_and_fonts(release_version: str):
     assert not (win_dir / "locales").exists(), "Legacy locales/ ui_prefabs.json dir must not exist in Windows bundle"
     assert list((win_data / "Plugins" / "x86_64").glob("*.dll")), "Missing Windows x86_64 native plugins"
     assert any((win_data / "StreamingAssets").rglob("*")), "Empty Windows StreamingAssets directory"
+    src_dll = REPO / "windows_hook" / "version.dll"
+    assert src_dll.is_file(), f"Missing source Windows hook DLL: {src_dll}"
+    _assert_hook_binary_version("windows_hook/version.dll", src_dll.read_bytes(), release_version)
+    _assert_hook_binary_version(f"out/windows_v{release_version}/version.dll", (win_dir / "version.dll").read_bytes(), release_version)
 
     # Verify isolated Windows release deliverables: portable ZIP + Inno Setup installer EXE
     portable_zip = REPO / "out" / "legeclo-win64-portable.zip"
@@ -920,6 +935,9 @@ def verify_standalone_zero_arg(release_version: str):
 
 def verify_apks(release_version: str):
     print("[5/7] Verifying dual-package Android APKs...")
+    src_hook_so = REPO / "android_hook" / "libv6hook.so"
+    assert src_hook_so.is_file(), f"Missing source Android hook library: {src_hook_so}"
+    _assert_hook_binary_version("android_hook/libv6hook.so", src_hook_so.read_bytes(), release_version)
     apks = [
         REPO / "out" / "legeclo-arm64.apk",
         REPO / "out" / "legeclo-offline-arm64.apk",
@@ -943,6 +961,18 @@ def verify_apks(release_version: str):
             timeout=60,
         )
         assert res_al.returncode == 0, f"zipalign 16KB check failed for {apk}: {res_al.stderr}"
+        res_bd = subprocess.run(
+            [str(AAPT2_EXE), "dump", "badging", win_apk],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res_bd.returncode == 0, f"aapt2 dump badging failed for {apk}: {res_bd.stderr}"
+        m_vn = re.search(r"versionName='([^']+)'", res_bd.stdout)
+        assert m_vn and m_vn.group(1) == release_version, (
+            f"{apk.name} versionName={m_vn.group(1) if m_vn else None!r} != expected {release_version!r}"
+        )
         with zipfile.ZipFile(apk, "r") as zf:
             names = set(zf.namelist())
             for req in (
@@ -966,9 +996,10 @@ def verify_apks(release_version: str):
                 "assets/offline_locales/zh-TW/console.json",
             ):
                 assert req in names, f"{apk.name} missing {req}"
+            _assert_hook_binary_version(f"{apk.name}:lib/arm64-v8a/libv6hook.so", zf.read("lib/arm64-v8a/libv6hook.so"), release_version)
             assert "assets/offline_locales/zh-TW/ui_prefabs.json" not in names, f"{apk.name} must not bundle ui_prefabs.json"
             assert "assets/offline_locales/en/ui_prefabs.json" not in names, f"{apk.name} must not bundle ui_prefabs.json"
-        print(f"  PASS: {apk.name} ({apk.stat().st_size:,} B) signed V1+V2+V3, 16KB aligned, all assets present")
+        print(f"  PASS: {apk.name} ({apk.stat().st_size:,} B, v{release_version}) signed V1+V2+V3, 16KB aligned, all assets & hook version present")
 
 
 def verify_no_secrets():
@@ -1072,7 +1103,7 @@ def verify_security_and_privacy_gate(release_version: str, skip_apks: bool = Fal
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.1)")
+    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.2)")
     ap.add_argument("--archive-dir", default=None, help="Optional archive directory for live HTTP test")
     ap.add_argument("--skip-apks", action="store_true")
     args = ap.parse_args()

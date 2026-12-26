@@ -14,6 +14,10 @@
 #include <string.h>
 #include <time.h>
 
+#ifndef LEGECLO_APP_VERSION
+#define LEGECLO_APP_VERSION "6.0.2"
+#endif
+
 // ---- 0. Cross-Platform Synchronization & Safe Config Copy ----
 #ifdef _WIN32
 typedef CRITICAL_SECTION HookMutex;
@@ -758,7 +762,7 @@ static void hook_Application_OpenURL(void* url_str, void* method) {
 
 static void* hook_Application_get_version(void* method) {
     (void)method;
-    return p_string_new("6.0.0");
+    return p_string_new(LEGECLO_APP_VERSION);
 }
 
 // ---- 2d. Localized Opening PV Movie Hook (Common.Resource.PathUtility.GetOpeningMoviePath) ----
@@ -2591,7 +2595,7 @@ void hook_common_install_all(void* il2cpp_lib) {
                 void* m_ver = p_class_get_method_from_name(app_cls, "get_version", 0);
                 if (m_ver && *(void**)m_ver) {
                     int ok = plat_patch_jmp(*(void**)m_ver, (void*)hook_Application_get_version);
-                    plat_log("[v6hook] Hooked UnityEngine.Application.get_version(0) -> 6.0.0 ok=%d", ok);
+                    plat_log("[v6hook] Hooked UnityEngine.Application.get_version(0) -> " LEGECLO_APP_VERSION " ok=%d", ok);
                 }
             }
         }
