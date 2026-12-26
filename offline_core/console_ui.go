@@ -107,22 +107,18 @@ body{
   line-height:1.45;
   min-height:100vh;
 }
-.app{max-width:780px;margin:0 auto;padding:16px 16px 96px}
+.app{max-width:880px;margin:0 auto;padding:14px 16px 96px}
 .topbar{
   position:sticky;top:0;z-index:20;
   display:flex;align-items:center;justify-content:space-between;gap:12px;
-  padding:14px 4px 12px;
+  padding:12px 4px;
   background:var(--surface);
 }
 .topbar-left{display:flex;align-items:center;gap:10px;min-width:0}
-.topbar h1{font-size:21px;font-weight:600;letter-spacing:-0.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ver-pill{
-  font-size:12px;font-weight:600;padding:3px 10px;border-radius:999px;
-  background:var(--secondary-container);color:var(--on-secondary-container);flex-shrink:0;
-}
+.topbar h1{font-size:20px;font-weight:600;letter-spacing:-0.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .icon-btn{
   border:none;background:var(--sc-high);color:var(--on-surface);
-  width:42px;height:42px;border-radius:999px;cursor:pointer;
+  width:40px;height:40px;border-radius:999px;cursor:pointer;
   display:inline-flex;align-items:center;justify-content:center;font-size:18px;
   transition:background .15s,transform .1s;flex-shrink:0;
 }
@@ -130,14 +126,14 @@ body{
 .icon-btn:active{transform:scale(.96)}
 :focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 
-/* MD3 Bottom Navigation Bar (3 destinations) */
+/* MD3 Bottom Navigation Bar (2 high-cohesion destinations) */
 .nav-bar{
   position:fixed;left:0;right:0;bottom:0;z-index:25;
   background:var(--sc);
   display:flex;justify-content:center;
   padding:8px 12px 10px;
 }
-.nav-inner{display:grid;grid-template-columns:repeat(3,1fr);max-width:560px;width:100%;gap:8px}
+.nav-inner{display:grid;grid-template-columns:repeat(2,1fr);max-width:380px;width:100%;gap:8px}
 .nav-item{
   border:none;background:transparent;color:var(--on-surface-variant);
   display:flex;flex-direction:column;align-items:center;gap:4px;
@@ -158,25 +154,190 @@ body{
   padding:18px 20px;
   margin-bottom:14px;
 }
-.card-hero{
-  background:var(--sc-high);
-  border-radius:24px;
-  padding:20px 22px;
-  margin-bottom:16px;
-}
 .card-warn{background:var(--error-container);color:var(--on-error-container)}
-.card-active{background:var(--primary-container);color:var(--on-primary-container)}
-.card-active .muted{color:var(--on-primary-container);opacity:.82}
+.card-info{background:var(--tertiary-container);color:var(--on-tertiary-container)}
+.card-info .muted{color:var(--on-tertiary-container);opacity:.86}
 .card-title{font-size:13px;font-weight:600;color:var(--on-surface-variant);letter-spacing:.02em;margin-bottom:12px}
 .muted{font-size:13px;color:var(--on-surface-variant)}
 .small{font-size:12px;color:var(--on-surface-variant)}
+.tnum{font-variant-numeric:tabular-nums}
+
+/* Compact Launcher Action Bar */
+.launcher-bar{
+  background:var(--sc-high);
+  border-radius:24px;
+  padding:18px 20px;
+  margin-bottom:20px;
+}
+.launcher-head{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  margin-bottom:14px;
+}
+.launcher-info{min-width:0;flex:1}
+.launcher-name{
+  font-size:20px;font-weight:700;line-height:1.25;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.launcher-sub{
+  font-size:13px;color:var(--on-surface-variant);margin-top:3px;
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.launcher-actions{
+  display:flex;flex-wrap:wrap;gap:10px;align-items:center;
+}
+.launcher-actions .btn-primary-grow{flex:1.4;min-width:140px}
+.launcher-actions .btn-secondary-grow{flex:1;min-width:116px}
+
+/* Save Grid Section */
+.section-head{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  margin:4px 2px 12px;
+}
+.section-title-wrap{display:flex;align-items:center;gap:8px;min-width:0}
+.section-title-wrap h2{font-size:16px;font-weight:600}
+.count-pill{
+  font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;
+  padding:2px 9px;border-radius:999px;
+  background:var(--sc-highest);color:var(--on-surface-variant);
+}
+
+/* Galgame Save Grid: 2 cols mobile (<600px), 3 cols desktop (>=600px) */
+.save-grid{
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:12px;
+}
+@media (min-width:600px){
+  .save-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+
+.save-card{
+  position:relative;
+  display:flex;flex-direction:column;justify-content:space-between;gap:10px;
+  min-height:148px;
+  padding:12px 14px;
+  border-radius:18px;
+  background:var(--sc-low);
+  color:var(--on-surface);
+  border:1px solid var(--outline-variant);
+  cursor:pointer;
+  text-align:left;
+  transition:background .15s,border-color .15s,transform .1s;
+  user-select:none;
+}
+.save-card:hover{background:var(--sc-high);border-color:var(--outline)}
+.save-card:active{transform:scale(.99)}
+.save-card.active{
+  background:var(--primary-container);
+  color:var(--on-primary-container);
+  border:1.5px solid var(--primary);
+  cursor:default;
+}
+.save-card.active:hover{background:var(--primary-container);border-color:var(--primary)}
+.save-card.active:active{transform:none}
+
+.save-card-top{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+}
+.save-no-wrap{display:flex;align-items:center;gap:6px;min-width:0}
+.save-no{
+  font-family:ui-monospace,Consolas,monospace;
+  font-size:11px;font-weight:700;letter-spacing:.04em;
+  font-variant-numeric:tabular-nums;
+  color:var(--on-surface-variant);
+}
+.save-card.active .save-no{color:var(--on-primary-container);opacity:.85}
+.save-check{width:16px;height:16px;fill:var(--primary);flex-shrink:0}
+.save-card.active .save-check{fill:var(--on-primary-container)}
+
+.slot-more-btn{
+  border:none;background:transparent;color:var(--on-surface-variant);
+  width:28px;height:28px;border-radius:999px;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;
+  margin:-4px -6px -4px 0;
+  transition:background .15s;flex-shrink:0;
+}
+.slot-more-btn:hover{background:rgba(128,128,128,.18)}
+.save-card.active .slot-more-btn{color:var(--on-primary-container)}
+
+.save-card-mid{display:flex;flex-direction:column;gap:6px;min-width:0}
+.save-anchor-row{display:flex;align-items:center;gap:8px;min-width:0}
+.mode-badge{
+  width:30px;height:30px;border-radius:10px;flex-shrink:0;
+  display:inline-flex;align-items:center;justify-content:center;
+}
+.mode-badge svg{width:17px;height:17px;fill:currentColor}
+.mode-fresh{background:var(--secondary-container);color:var(--on-secondary-container)}
+.mode-part1{background:var(--tertiary-container);color:var(--on-tertiary-container)}
+.mode-full{background:var(--primary-container);color:var(--on-primary-container)}
+.save-card.active .mode-badge{background:var(--primary);color:var(--on-primary)}
+
+.save-name{
+  font-size:14px;font-weight:700;line-height:1.3;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  min-width:0;flex:1;
+}
+.save-prog{
+  font-size:12px;color:var(--on-surface-variant);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.save-card.active .save-prog{color:var(--on-primary-container);opacity:.86}
+
+.save-card-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  padding-top:2px;
+}
+.eco-badge{
+  display:inline-flex;align-items:center;
+  padding:2px 8px;border-radius:999px;
+  font-size:11px;font-weight:600;
+  background:var(--sc-highest);color:var(--on-surface-variant);
+  white-space:nowrap;
+}
+.save-card.active .eco-badge{
+  background:var(--primary);color:var(--on-primary);
+}
+.save-time{
+  font-size:11px;color:var(--on-surface-variant);
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.save-card.active .save-time{color:var(--on-primary-container);opacity:.78}
+
+/* Trailing Dashed New Save Slot Card */
+.save-card-add{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;
+  min-height:148px;
+  padding:14px;
+  border-radius:18px;
+  background:transparent;
+  color:var(--on-surface-variant);
+  border:1.5px dashed var(--outline-variant);
+  cursor:pointer;
+  font-size:13px;font-weight:600;
+  transition:background .15s,border-color .15s,color .15s,transform .1s;
+}
+.save-card-add:hover{
+  background:var(--sc-low);
+  border-color:var(--primary);
+  color:var(--primary);
+}
+.save-card-add:active{transform:scale(.99)}
+.save-add-icon{
+  width:34px;height:34px;border-radius:999px;
+  background:var(--sc-high);
+  display:flex;align-items:center;justify-content:center;
+}
+.save-card-add:hover .save-add-icon{background:var(--secondary-container);color:var(--on-secondary-container)}
 
 /* Buttons: Filled / Tonal / Outlined / Text */
 .btn{
-  border:none;border-radius:999px;min-height:42px;padding:0 20px;
+  border:none;border-radius:999px;min-height:42px;padding:0 18px;
   font-size:14px;font-weight:600;cursor:pointer;
-  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;
   transition:filter .15s,background .15s,opacity .15s;
+  white-space:nowrap;
 }
 .btn:disabled{opacity:.42;cursor:not-allowed}
 .btn-filled{background:var(--primary);color:var(--on-primary)}
@@ -184,8 +345,11 @@ body{
 .btn-tonal{background:var(--secondary-container);color:var(--on-secondary-container)}
 .btn-tonal:hover:not(:disabled){filter:brightness(.97)}
 .btn-outlined{background:transparent;color:var(--primary);border:1px solid var(--outline)}
+.btn-outlined:hover:not(:disabled){background:var(--sc-high)}
 .btn-text{background:transparent;color:var(--primary);padding:0 12px;min-height:36px}
+.btn-text:hover:not(:disabled){background:var(--sc-high)}
 .btn-danger{background:var(--error-container);color:var(--on-error-container)}
+.btn-danger:hover:not(:disabled){filter:brightness(.97)}
 .btn-sm{min-height:34px;padding:0 14px;font-size:13px}
 .btn-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 .btn-row-grow{display:grid;grid-template-columns:1fr 1fr;gap:10px}
@@ -205,15 +369,18 @@ body{
 .seg-btn.active::before{content:"\2713  ";font-weight:700}
 .trans-wrap{margin-top:12px}
 .trans-cov{margin-top:8px;font-size:12px;color:var(--on-surface-variant);font-variant-numeric:tabular-nums}
-.ico{width:20px;height:20px;fill:currentColor;display:block}
+.ico{width:20px;height:20px;fill:currentColor;display:block;flex-shrink:0}
+.ico-sm{width:17px;height:17px;fill:currentColor;display:block;flex-shrink:0}
 
 /* Chips */
 .chip-row{display:flex;flex-wrap:wrap;gap:8px}
 .chip{
   border:1px solid var(--outline-variant);background:var(--sc-lowest);color:var(--on-surface);
-  min-height:34px;padding:0 14px;border-radius:8px;font-size:13px;font-weight:500;cursor:pointer;
+  min-height:34px;padding:0 13px;border-radius:8px;font-size:13px;font-weight:500;cursor:pointer;
   display:inline-flex;align-items:center;gap:6px;transition:background .15s,border-color .15s;
+  white-space:nowrap;
 }
+.chip:hover{background:var(--sc-low)}
 .chip.active{background:var(--secondary-container);border-color:transparent;color:var(--on-secondary-container);font-weight:600}
 .chip.locked{opacity:.58;border-style:dashed}
 .tag{
@@ -223,14 +390,6 @@ body{
 .tag-primary{background:var(--primary);color:var(--on-primary)}
 .tag-ok{background:var(--secondary-container);color:var(--on-secondary-container)}
 .tag-lock{background:var(--error-container);color:var(--on-error-container)}
-
-/* Hero Metrics */
-.hero-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:14px}
-.hero-name{font-size:20px;font-weight:700}
-.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
-.metric{background:var(--sc-low);border-radius:14px;padding:10px 12px}
-.metric .k{font-size:11px;color:var(--on-surface-variant)}
-.metric .v{font-size:16px;font-weight:700;margin-top:2px}
 
 /* ListItem */
 .list-item{
@@ -297,10 +456,12 @@ input[type=range]{width:100%;accent-color:var(--primary);height:6px;cursor:point
 .backdrop.open{display:flex}
 .sheet{
   background:var(--sc-high);color:var(--on-surface);
-  border-radius:28px;max-width:520px;width:100%;max-height:86vh;overflow:auto;padding:22px 24px;
+  border-radius:28px;max-width:500px;width:100%;max-height:86vh;overflow:auto;padding:22px 24px;
 }
-.sheet-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
-.sheet-head h2{font-size:20px;font-weight:600}
+.sheet-sm{max-width:400px}
+.sheet-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px}
+.sheet-head h2{font-size:19px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sheet-sub{font-size:12px;color:var(--on-surface-variant);margin-top:2px;font-variant-numeric:tabular-nums}
 .preset-opt{
   width:100%;text-align:left;border:none;border-radius:16px;padding:14px 16px;margin-bottom:10px;
   background:var(--sc-low);color:var(--on-surface);cursor:pointer;transition:background .15s;
@@ -308,6 +469,20 @@ input[type=range]{width:100%;accent-color:var(--primary);height:6px;cursor:point
 .preset-opt:hover{background:var(--secondary-container);color:var(--on-secondary-container)}
 .preset-opt .t{font-size:15px;font-weight:600}
 .preset-opt .d{font-size:12px;opacity:.82;margin-top:3px}
+
+/* Slot Actions Menu Items */
+.action-list{display:flex;flex-direction:column;gap:4px}
+.action-item{
+  width:100%;border:none;border-radius:14px;padding:11px 14px;
+  background:transparent;color:var(--on-surface);cursor:pointer;
+  display:flex;align-items:center;gap:12px;font-size:14px;font-weight:500;text-align:left;
+  transition:background .15s;
+}
+.action-item:hover{background:var(--sc-low)}
+.action-item.danger{color:var(--error)}
+.action-item.danger:hover{background:var(--error-container);color:var(--on-error-container)}
+.action-sep{height:1px;background:var(--outline-variant);margin:6px 0}
+.dialog-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
 
 /* Logs & Snackbar */
 .logbox{
@@ -329,19 +504,16 @@ details summary::marker{display:none}
 .trans-details summary::after{content:"\25BE";font-size:12px;transition:transform .15s}
 .trans-details[open] summary::after{transform:rotate(180deg)}
 .desktop-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
-.card-info{background:var(--tertiary-container);color:var(--on-tertiary-container)}
-.card-info .muted{color:var(--on-tertiary-container);opacity:.86}
+
 @media (max-width:480px){
   .app{padding:10px 12px 92px}
-  .card,.card-hero{padding:14px 16px}
+  .card,.launcher-bar{padding:14px 16px}
   .btn-row-grow{grid-template-columns:1fr}
-  .metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
-  .metric{padding:8px 8px}
-  .metric .v{font-size:14px}
   .seg-btn{padding:0 6px;font-size:12px}
   .list-item{flex-wrap:wrap;gap:8px}
-  .hero-head{flex-wrap:wrap}
+  .launcher-head{flex-wrap:wrap}
   .sheet{padding:18px 18px;border-radius:22px}
+  .save-card,.save-card-add{min-height:140px;padding:11px 12px}
 }
 </style>
 </head>
@@ -350,8 +522,7 @@ details summary::marker{display:none}
   <!-- Main Top Bar -->
   <div class="topbar" id="main-topbar">
     <div class="topbar-left">
-      <h1 data-i18n="app_title">傳奇四葉草 X Offline</h1>
-      <span class="ver-pill" data-i18n="version_label">v6.0.0</span>
+      <h1 id="topbar-title" data-i18n="app_title">傳奇四葉草 X Offline</h1>
     </div>
     <button class="icon-btn" id="btn-open-settings" onclick="openSettings()" title="設定" aria-label="設定" data-i18n-aria="settings_title"><svg class="ico" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.28 7.28 0 0 0-1.63-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.13.55-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32a.5.5 0 0 0 .6.22l2.39-.96c.5.39 1.05.71 1.63.94l.36 2.54c.04.24.25.42.49.42h3.84c.24 0 .45-.18.49-.42l.36-2.54c.58-.23 1.13-.55 1.63-.94l2.39.96a.5.5 0 0 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg></button>
   </div>
@@ -368,11 +539,21 @@ details summary::marker{display:none}
     <button class="btn btn-tonal btn-sm" id="btn-undo" onclick="undoLastEdit()" disabled data-i18n="btn_undo">復原上一步</button>
   </div>
 
+  <!-- Global Conditional Banners -->
   <div class="card card-warn" id="offline-banner" style="display:none" role="alert">
     <div class="list-title" id="offline-banner-txt" data-i18n="msg_server_offline">離線服務已離線或無法連線</div>
   </div>
 
-  <!-- VIEW 1: HOME -->
+  <div class="card" id="dl-banner" style="display:none">
+    <div class="slider-head">
+      <strong id="dl-title" data-i18n="dl_downloading">下載中...</strong>
+      <button class="btn btn-danger btn-sm" onclick="cancelDownload()" data-i18n="btn_cancel_download">取消下載</button>
+    </div>
+    <div class="prog-track"><div class="prog-fill" id="dl-bar"></div></div>
+    <div class="slider-head small tnum"><span id="dl-pack">-</span><span id="dl-pct">0%</span></div>
+  </div>
+
+  <!-- VIEW 1: HOME (Launcher Action Bar + Galgame Save Grid) -->
   <div id="view-home" class="view active">
     <div class="card card-warn" id="webview2-banner" style="display:none" role="alert">
       <div class="list-title" data-i18n="webview2_missing_title">未偵測到 WebView2 Runtime</div>
@@ -398,37 +579,51 @@ details summary::marker{display:none}
       </div>
     </div>
 
-    <div class="card" id="dl-banner" style="display:none">
-      <div class="slider-head">
-        <strong id="dl-title" data-i18n="dl_downloading">下載中...</strong>
-        <button class="btn btn-danger btn-sm" onclick="cancelDownload()" data-i18n="btn_cancel_download">取消下載</button>
-      </div>
-      <div class="prog-track"><div class="prog-fill" id="dl-bar"></div></div>
-      <div class="slider-head small"><span id="dl-pack">-</span><span id="dl-pct">0%</span></div>
-    </div>
-
-    <div class="card-hero">
-      <div class="hero-head">
-        <div>
-          <div class="hero-name" id="hero-slot-name">-</div>
-          <div class="small" id="hero-player-sub" style="margin-top:3px">-</div>
+    <!-- Compact Focus Launcher Action Bar -->
+    <div class="launcher-bar">
+      <div class="launcher-head">
+        <div class="launcher-info">
+          <div class="launcher-name" id="hero-slot-name">-</div>
+          <div class="launcher-sub" id="hero-prog-line">-</div>
         </div>
-        <button class="chip" id="hero-eco-tag" onclick="toggleActiveEconomy()" style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">
-          <svg class="ico" style="width:16px;height:16px" viewBox="0 0 24 24"><path d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>
+        <button class="chip" id="hero-eco-tag" onclick="toggleActiveEconomy()">
+          <svg class="ico-sm" viewBox="0 0 24 24"><path d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>
           <span id="hero-eco-lbl">-</span>
         </button>
       </div>
-      <div class="metrics">
-        <div class="metric"><div class="k" data-i18n="label_rank">Rank</div><div class="v" id="hero-rank">-</div></div>
-        <div class="metric"><div class="k" data-i18n="label_main_story">主線</div><div class="v" id="hero-main">-</div></div>
-        <div class="metric"><div class="k" data-i18n="label_characters">角色</div><div class="v" id="hero-chars">-</div></div>
-      </div>
-      <div class="btn-row-grow">
-        <button class="btn btn-filled" id="btn-hero-launch" onclick="onHeroLaunchClick()" data-i18n="btn_launch">啟動遊戲</button>
-        <button class="btn btn-tonal" onclick="openEditor()" data-i18n="btn_edit_progress">調整進度</button>
+      <div class="launcher-actions">
+        <button class="btn btn-filled btn-primary-grow" id="btn-hero-launch" onclick="onHeroLaunchClick()">
+          <svg class="ico-sm" id="ico-hero-launch" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+          <span id="lbl-hero-launch" data-i18n="btn_launch">啟動遊戲</span>
+        </button>
+        <button class="btn btn-outlined btn-secondary-grow" id="btn-hero-restart" onclick="launchGame(true)" style="display:none">
+          <svg class="ico-sm" viewBox="0 0 24 24"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+          <span data-i18n="btn_restart_short">重啟遊戲</span>
+        </button>
+        <button class="btn btn-tonal btn-secondary-grow" id="btn-hero-edit" onclick="openEditor()">
+          <svg class="ico-sm" viewBox="0 0 24 24"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>
+          <span data-i18n="btn_edit_progress">調整進度</span>
+        </button>
       </div>
     </div>
 
+    <!-- Galgame Save Grid (Option A + Visual Route 1) -->
+    <div class="section-head">
+      <div class="section-title-wrap">
+        <h2 data-i18n="tab_save">存檔</h2>
+        <span class="count-pill" id="save-count">0</span>
+      </div>
+      <button class="btn btn-text btn-sm" id="btn-home-import" onclick="triggerImportActiveSlot()">
+        <svg class="ico-sm" viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+        <span data-i18n="btn_import_save">匯入存檔</span>
+      </button>
+    </div>
+    <div class="save-grid" id="save-grid"></div>
+    <input type="file" id="importFile" accept=".json" style="display:none" onchange="doImportFile(event)">
+  </div>
+
+  <!-- VIEW 2: ASSETS (Game Language, Translations & Resource Packs) -->
+  <div id="view-assets" class="view">
     <div class="card">
       <div class="card-title" data-i18n="section_language">遊戲顯示語言</div>
       <div class="seg-row" id="lang-seg">
@@ -445,50 +640,6 @@ details summary::marker{display:none}
         <div class="trans-cov" id="trans-cov-line" style="display:none"></div>
       </div>
       <div class="small" style="margin-top:10px" data-i18n="btn_restart_notice"></div>
-    </div>
-
-    <div class="card">
-      <div class="card-title" data-i18n="section_quick_slots">快速切換存檔</div>
-      <div class="chip-row" id="quick-slot-chips"></div>
-    </div>
-  </div>
-
-  <!-- VIEW 2: SAVES -->
-  <div id="view-save" class="view">
-    <div class="slider-head" style="margin-bottom:14px">
-      <h2 style="font-size:18px;font-weight:600" data-i18n="section_slots">存檔管理</h2>
-      <button class="btn btn-filled btn-sm" onclick="openNewSlotModal()">+ <span data-i18n="btn_new_slot">新增存檔</span></button>
-    </div>
-    <div id="slots-list"></div>
-    <input type="file" id="importFile" accept=".json" style="display:none" onchange="doImportFile(event)">
-  </div>
-
-  <!-- VIEW 3: ASSETS -->
-  <div id="view-assets" class="view">
-    <div class="card">
-      <div class="list-item">
-        <div class="list-main">
-          <div class="list-title" data-i18n="label_assets_base">JP 5.1.0 基底資源</div>
-          <div class="list-sub mono" id="st-assets-root">-</div>
-        </div>
-        <span class="tag" id="st-base">-</span>
-      </div>
-      <div class="list-item">
-        <div class="list-main">
-          <div class="list-title" data-i18n="label_assets_overlay">多語覆蓋層</div>
-        </div>
-        <span class="tag" id="st-ov">-</span>
-      </div>
-      <div class="list-item">
-        <div class="list-main">
-          <div class="list-title" data-i18n="toggle_auto_download">缺檔時按需自動補載語音／影片</div>
-          <div class="list-sub" data-i18n="toggle_auto_download_desc"></div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="opt-auto-dl" onchange="saveConfig({auto_download:this.checked})">
-          <span class="switch-track"></span>
-        </label>
-      </div>
     </div>
 
     <div class="card" id="trans-packs-card">
@@ -518,7 +669,6 @@ details summary::marker{display:none}
         <button class="btn btn-outlined btn-sm" id="btn-trans-import-ai" onclick="triggerImportTrans('ai')" data-i18n="btn_trans_import_ai">匯入本機 AI 機翻包</button>
         <button class="btn btn-danger btn-sm" id="btn-trans-clear" onclick="openTransClearModal()" data-i18n="btn_trans_clear">清除自訂翻譯包</button>
       </div>
-      <div class="trans-cov" id="trans-card-cov" style="display:none"></div>
       <details class="trans-details" id="trans-url-details">
         <summary data-i18n="label_trans_community_url">社群翻譯來源網址</summary>
         <div class="btn-row" style="margin-top:8px">
@@ -529,6 +679,32 @@ details summary::marker{display:none}
       </details>
       <input type="file" id="importTransFile" accept=".gz,.json" style="display:none" onchange="doImportTransFile(event)">
       <input type="file" id="importTransAiFile" accept=".gz" style="display:none" onchange="doImportTransAiFile(event)">
+    </div>
+
+    <div class="card">
+      <div class="list-item">
+        <div class="list-main">
+          <div class="list-title" data-i18n="label_assets_base">JP 5.1.0 基底資源</div>
+          <div class="list-sub mono" id="st-assets-root">-</div>
+        </div>
+        <span class="tag" id="st-base">-</span>
+      </div>
+      <div class="list-item">
+        <div class="list-main">
+          <div class="list-title" data-i18n="label_assets_overlay">多語覆蓋層</div>
+        </div>
+        <span class="tag" id="st-ov">-</span>
+      </div>
+      <div class="list-item">
+        <div class="list-main">
+          <div class="list-title" data-i18n="toggle_auto_download">缺檔時按需自動補載語音／影片</div>
+          <div class="list-sub" data-i18n="toggle_auto_download_desc"></div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="opt-auto-dl" onchange="saveConfig({auto_download:this.checked})">
+          <span class="switch-track"></span>
+        </label>
+      </div>
     </div>
 
     <div class="card">
@@ -543,7 +719,7 @@ details summary::marker{display:none}
     </div>
   </div>
 
-  <!-- VIEW 4: SAVE PROGRESS EDITOR -->
+  <!-- VIEW 3: SAVE PROGRESS EDITOR -->
   <div id="view-editor" class="view">
     <div class="card card-warn" id="ed-tutorial-card" style="display:none">
       <div class="list-title" data-i18n="editor_tutorial_title">此存檔尚處於序章教學階段</div>
@@ -753,16 +929,12 @@ details summary::marker{display:none}
   </div>
 </div>
 
-<!-- Bottom Navigation Bar (3 Primary Destinations) -->
+<!-- Bottom Navigation Bar (2 High-Cohesion Destinations) -->
 <nav class="nav-bar" id="bottom-nav">
   <div class="nav-inner">
     <button class="nav-item active" data-view="home" onclick="switchView('home')">
       <span class="nav-pill"><svg class="ico" viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg></span>
       <span data-i18n="tab_home">首頁</span>
-    </button>
-    <button class="nav-item" data-view="save" onclick="switchView('save')">
-      <span class="nav-pill"><svg class="ico" viewBox="0 0 24 24"><path d="M20 2H4c-1 0-2 .9-2 2v3.01c0 .72.43 1.34 1 1.69V20c0 1.1 1.1 2 2 2h14c.9 0 2-.9 2-2V8.7c.57-.35 1-.97 1-1.69V4c0-1.1-1-2-2-2zm-5 12H9v-2h6v2zm5-7H4V4h16v3z"/></svg></span>
-      <span data-i18n="tab_save">存檔</span>
     </button>
     <button class="nav-item" data-view="assets" onclick="switchView('assets')">
       <span class="nav-pill"><svg class="ico" viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/></svg></span>
@@ -823,6 +995,49 @@ details summary::marker{display:none}
   </div>
 </div>
 
+<!-- MODAL: SLOT ACTIONS MENU (M3 Sheet for Save Card "...") -->
+<div class="backdrop" id="modal-slot-actions" onclick="if(event.target===this)closeModal('modal-slot-actions')">
+  <div class="sheet sheet-sm" role="dialog" aria-modal="true" aria-labelledby="slot-actions-title">
+    <div class="sheet-head">
+      <div style="min-width:0;flex:1">
+        <h2 id="slot-actions-title">-</h2>
+        <div class="sheet-sub" id="slot-actions-sub"></div>
+      </div>
+      <button class="icon-btn" onclick="closeModal('modal-slot-actions')" aria-label="關閉" data-i18n-aria="btn_cancel">&#10005;</button>
+    </div>
+    <div class="action-list" id="slot-actions-list"></div>
+  </div>
+</div>
+
+<!-- MODAL: RENAME SLOT (M3 Dialog) -->
+<div class="backdrop" id="modal-rename" onclick="if(event.target===this)closeModal('modal-rename')">
+  <div class="sheet sheet-sm" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
+    <div class="sheet-head">
+      <h2 id="rename-modal-title" data-i18n="btn_rename">重新命名</h2>
+      <button class="icon-btn" onclick="closeModal('modal-rename')" aria-label="關閉" data-i18n-aria="btn_cancel">&#10005;</button>
+    </div>
+    <input class="field" id="rename-slot-input" placeholder="存檔名稱" onkeydown="if(event.key==='Enter'){event.preventDefault();submitRenameSlot();}">
+    <div class="dialog-actions">
+      <button class="btn btn-text" onclick="closeModal('modal-rename')" data-i18n="btn_cancel">取消</button>
+      <button class="btn btn-filled" onclick="submitRenameSlot()" data-i18n="btn_confirm">確定</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: GENERIC CONFIRM DIALOG (M3 Dialog, replaces window.confirm) -->
+<div class="backdrop" id="modal-confirm" onclick="if(event.target===this)closeModal('modal-confirm')">
+  <div class="sheet sheet-sm" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="sheet-head">
+      <h2 id="confirm-modal-title">-</h2>
+    </div>
+    <div class="muted" id="confirm-modal-msg" style="line-height:1.55"></div>
+    <div class="dialog-actions">
+      <button class="btn btn-text" onclick="closeModal('modal-confirm')" data-i18n="btn_cancel">取消</button>
+      <button class="btn btn-danger" id="confirm-modal-ok" onclick="runConfirmAction()" data-i18n="btn_confirm">確定</button>
+    </div>
+  </div>
+</div>
+
 <!-- MODAL: NEW SLOT / RESET PRESET PICKER (3 Presets) -->
 <div class="backdrop" id="modal-preset" onclick="if(event.target===this)closeModal('modal-preset')">
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="preset-modal-title">
@@ -831,7 +1046,7 @@ details summary::marker{display:none}
       <button class="icon-btn" onclick="closeModal('modal-preset')" aria-label="關閉" data-i18n-aria="btn_cancel">&#10005;</button>
     </div>
     <div id="preset-name-wrap" style="margin-bottom:14px">
-      <input class="field" id="preset-slot-name" placeholder="存檔名稱（可留空自動命名）" onkeydown="if(event.key==='Enter'){event.preventDefault();const first=document.querySelector('#modal-preset .preset-opt');if(first)first.focus();}">
+      <input class="field" id="preset-slot-name" placeholder="存檔名稱" onkeydown="if(event.key==='Enter'){event.preventDefault();const first=document.querySelector('#modal-preset .preset-opt');if(first)first.focus();}">
     </div>
     <button class="preset-opt" onclick="confirmPreset('fresh')">
       <div class="t" data-i18n="mode_fresh">從零開荒</div>
@@ -884,13 +1099,13 @@ details summary::marker{display:none}
       <button class="icon-btn" onclick="closeModal('modal-trans-clear')" aria-label="關閉" data-i18n-aria="btn_cancel">&#10005;</button>
     </div>
     <div class="small" style="margin-bottom:14px" data-i18n="confirm_trans_clear">確定清除所選的自訂翻譯包？此操作無法復原。</div>
-    <button class="preset-opt" onclick="clearTranslations('ai')">
+    <button class="preset-opt" onclick="requestClearTranslations('ai')">
       <div class="t" data-i18n="btn_trans_clear_ai">清除 AI 機翻包</div>
     </button>
-    <button class="preset-opt" onclick="clearTranslations('community')">
+    <button class="preset-opt" onclick="requestClearTranslations('community')">
       <div class="t" data-i18n="btn_trans_clear_community">清除社群人工包</div>
     </button>
-    <button class="preset-opt" onclick="clearTranslations('all')" style="background:var(--error-container);color:var(--on-error-container)">
+    <button class="preset-opt" onclick="requestClearTranslations('all')" style="background:var(--error-container);color:var(--on-error-container)">
       <div class="t" data-i18n="btn_trans_clear_all">清除全部自訂翻譯包</div>
     </button>
   </div>
@@ -903,6 +1118,8 @@ let ST = null, I18N = {}, INSP = null, CAT = null, TR = null;
 let ACTIVE_VIEW = 'home';
 let ED_SLOT_ID = '', ED_PART = 1, ED_ITEM_GROUP = 'all';
 let IMPORT_TARGET_SLOT = '', PRESET_MODE_ACTION = 'create', PRESET_TARGET_SLOT = '';
+let RENAME_TARGET_SLOT = '', MENU_TARGET_SLOT = '';
+let PENDING_CONFIRM_FN = null;
 let EDIT_CHAR_ID = '', EDIT_ITEM_ID = '';
 let dlTimer = null, SERVER_OFFLINE = false, INITIAL_VIEW_HANDLED = false;
 let LAST_CAP_SLOT = '';
@@ -922,6 +1139,21 @@ function setServerOffline(off){
   const el = document.getElementById('offline-banner');
   if (el) el.style.display = SERVER_OFFLINE ? 'block' : 'none';
   if (SERVER_OFFLINE) stopDlTimer();
+}
+
+function openConfirmDialog(title, message, onConfirm, isDanger){
+  PENDING_CONFIRM_FN = onConfirm;
+  document.getElementById('confirm-modal-title').textContent = title;
+  document.getElementById('confirm-modal-msg').textContent = message;
+  const okBtn = document.getElementById('confirm-modal-ok');
+  okBtn.className = 'btn ' + (isDanger === false ? 'btn-filled' : 'btn-danger');
+  openModal('modal-confirm');
+}
+function runConfirmAction(){
+  const fn = PENDING_CONFIRM_FN;
+  PENDING_CONFIRM_FN = null;
+  closeModal('modal-confirm');
+  if (typeof fn === 'function') fn();
 }
 
 document.addEventListener('keydown', ev => {
@@ -965,20 +1197,32 @@ function applyI18n(){
   document.getElementById('ed-item-q').placeholder = t('editor_item_search');
   document.getElementById('ed-char-q').placeholder = t('editor_char_search');
   document.getElementById('preset-slot-name').placeholder = t('slot_name_hint');
+  document.getElementById('rename-slot-input').placeholder = t('slot_name_hint');
   document.getElementById('opt-social-url').placeholder = t('hint_private_server_empty');
   const cu = document.getElementById('trans-comm-url');
   if (cu) cu.placeholder = t('hint_trans_community_url');
+  updateTopbarTitle();
+}
+
+function updateTopbarTitle(){
+  const el = document.getElementById('topbar-title');
+  if (!el) return;
+  el.textContent = ACTIVE_VIEW === 'assets' ? t('tab_assets') : t('app_title');
 }
 
 function switchView(name){
+  if (name === 'save') name = 'home';
+  const target = document.getElementById('view-' + name);
+  if (!target) return;
   ACTIVE_VIEW = name;
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-  document.getElementById('view-' + name).classList.add('active');
+  target.classList.add('active');
   const isEd = (name === 'editor');
   document.getElementById('main-topbar').style.display = isEd ? 'none' : 'flex';
   document.getElementById('editor-topbar').style.display = isEd ? 'flex' : 'none';
   document.getElementById('bottom-nav').style.display = isEd ? 'none' : 'flex';
   document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === name));
+  updateTopbarTitle();
 }
 
 function showEditorSub(name, btn){
@@ -1021,7 +1265,7 @@ async function fetchTranslationsSafe(){
   }
 }
 
-async function loadAll(){
+async function loadAll(silent){
   try {
     const st = await apiGet('/console/api/status');
     if (!st) throw new Error('empty status');
@@ -1042,9 +1286,36 @@ async function loadAll(){
     return true;
   } catch (_e) {
     setServerOffline(true);
-    snack(t('err_network'));
+    if (!silent) snack(t('err_network'));
     return false;
   }
+}
+
+async function loadStatus(silent){ return loadAll(silent); }
+window.__legecloOnLauncherWake = () => { loadStatus(true); };
+
+function formatSlotProgress(rank, mr, mp, mc, chars){
+  const r = 'Lv.' + (rank || 1) + (mr > 0 ? ('+' + mr) : '');
+  const m = mp > 0 ? ('P' + mp + '-' + mc) : '0';
+  return r + ' · ' + m + ' · ' + (chars || 0);
+}
+
+function formatSlotTimestamp(unixSec){
+  if (!unixSec || unixSec <= 0) return '';
+  const d = new Date(unixSec * 1000);
+  if (isNaN(d.getTime())) return '';
+  const pad = n => (n < 10 ? '0' + n : '' + n);
+  return pad(d.getMonth() + 1) + '/' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function modeBadgeHtml(mode){
+  if (mode === 'fresh'){
+    return '<span class="mode-badge mode-fresh"><svg viewBox="0 0 24 24"><path d="M14.4 6L14 4H5v17h2v-7h5.6l.4 2h7V6z"/></svg></span>';
+  }
+  if (mode === 'part1_clear'){
+    return '<span class="mode-badge mode-part1"><svg viewBox="0 0 24 24"><path d="M12 2L9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2zm0 4.24l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4V6.24z"/></svg></span>';
+  }
+  return '<span class="mode-badge mode-full"><svg viewBox="0 0 24 24"><path d="M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"/></svg></span>';
 }
 
 function renderStatus(){
@@ -1055,46 +1326,45 @@ function renderStatus(){
   document.getElementById('opt-console-lang').value = c.console_lang || 'auto';
   document.getElementById('opt-social-url').value = c.social_server_url || '';
 
-  // Runtime banners (WebView2 & game restart)
+  // Conditional banners (WebView2 banner suppressed inside embedded WebView2 launcher)
   const wvBanner = document.getElementById('webview2-banner');
-  if (wvBanner) wvBanner.style.display = (ST.webview2_ready === false) ? 'block' : 'none';
+  if (wvBanner) wvBanner.style.display = (!ST.embedded_webview && ST.webview2_ready === false) ? 'block' : 'none';
   const rsBanner = document.getElementById('restart-banner');
   if (rsBanner) rsBanner.style.display = (ST.needs_game_restart === true) ? 'block' : 'none';
+  document.getElementById('missing-banner').style.display = ST.assets_base ? 'none' : 'block';
 
-  // Launch button reflects running state
-  const launchBtn = document.getElementById('btn-hero-launch');
-  if (launchBtn) {
-    launchBtn.textContent = ST.game_running ? t('btn_game_running') : t('btn_launch');
+  // Launch / Focus / Restart buttons reflect running state
+  const running = !!ST.game_running;
+  const launchLbl = document.getElementById('lbl-hero-launch');
+  const launchIco = document.getElementById('ico-hero-launch');
+  const restartBtn = document.getElementById('btn-hero-restart');
+  if (launchLbl) launchLbl.textContent = running ? t('btn_focus_game') : t('btn_launch');
+  if (launchIco) {
+    launchIco.innerHTML = running
+      ? '<path d="M19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/>'
+      : '<path d="M8 5v14l11-7z"/>';
   }
+  if (restartBtn) restartBtn.style.display = running ? 'inline-flex' : 'none';
 
-  // Active slot hero
+  // Compact Launcher Action Bar
   const slots = ST.slots || [];
   const active = slots.find(s => s.active) || slots[0] || {};
   document.getElementById('hero-slot-name').textContent = active.name || 'Slot 1';
-  document.getElementById('hero-player-sub').textContent = (active.player_name || '') + ' · ' + modeLabel(active.mode);
+  const totalChars = (ST.main_chars || 0) + (ST.supp_chars || 0);
+  document.getElementById('hero-prog-line').textContent = formatSlotProgress(
+    ST.rank || 1, ST.master_rank || 0, ST.main_part || 0, ST.main_chapter || 0, totalChars
+  );
   const eco = active.economy_mode || ST.economy_mode || 'sandbox';
   document.getElementById('hero-eco-lbl').textContent = eco === 'normal' ? t('eco_normal') : t('eco_sandbox');
   document.getElementById('hero-eco-tag').title = t('btn_switch_economy');
-  const mr = ST.master_rank || 0;
-  document.getElementById('hero-rank').textContent = 'Lv.' + (ST.rank || 1) + (mr > 0 ? (' +' + mr) : '');
-  const mp = ST.main_part || 0, mc = ST.main_chapter || 0;
-  document.getElementById('hero-main').textContent = mp > 0 ? ('P' + mp + '-' + mc) : '0';
-  document.getElementById('hero-chars').textContent = ((ST.main_chars||0) + (ST.supp_chars||0)) + ' / 439';
 
+  // Game Language segmented buttons (in Assets tab)
   document.querySelectorAll('#lang-seg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.lang === c.language));
 
-  // Quick slot chips (safe data attributes + delegated listener)
-  const qEl = document.getElementById('quick-slot-chips');
-  qEl.innerHTML = slots.map(s =>
-    '<button class="chip ' + (s.active ? 'active' : '') + '" data-action="select" data-slot-id="' + esc(s.id) + '">' +
-    esc(s.name) + ' · R' + (s.rank||1) + '</button>'
-  ).join('') + '<button class="chip" data-action="new-slot">+ ' + esc(t('btn_new_slot')) + '</button>';
-
-  // Saves list
-  renderSlots(slots);
+  // Galgame Save Grid
+  renderSaveGrid(slots);
 
   // Assets & Diagnostics
-  document.getElementById('missing-banner').style.display = ST.assets_base ? 'none' : 'block';
   document.getElementById('st-base').textContent = ST.assets_base ? t('status_ready') : t('status_missing');
   document.getElementById('st-base').className = 'tag ' + (ST.assets_base ? 'tag-ok' : 'tag-lock');
   document.getElementById('st-ov').textContent = ((ST.overlay_tw ? 'TW ' : '') + (ST.overlay_en ? 'EN' : '')).trim() || t('status_missing');
@@ -1107,6 +1377,128 @@ function renderStatus(){
   renderTranslations();
   renderPacks(ST.packs);
 }
+
+function renderSaveGrid(slots){
+  const countEl = document.getElementById('save-count');
+  if (countEl) countEl.textContent = String(slots.length);
+  const el = document.getElementById('save-grid');
+  if (!el) return;
+  const checkSvg = '<svg class="save-check" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>';
+  const moreSvg = '<svg class="ico-sm" viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/></svg>';
+  const plusSvg = '<svg class="ico" viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>';
+
+  const cardsHtml = slots.map((s, idx) => {
+    const num = 'NO.' + (idx + 1 < 10 ? '0' + (idx + 1) : '' + (idx + 1));
+    const eco = s.economy_mode || (s.mode === 'full_max' ? 'sandbox' : 'normal');
+    const ecoShort = eco === 'normal' ? t('eco_normal_short') : t('eco_sandbox_short');
+    const prog = formatSlotProgress(s.rank || 1, s.master_rank || 0, s.main_part || 0, s.main_chapter || 0, (s.main_chars || 0) + (s.supp_chars || 0));
+    const ts = formatSlotTimestamp(s.updated_at);
+    const sid = esc(s.id);
+    return '<div class="save-card' + (s.active ? ' active' : '') + '" role="button" tabindex="0" data-action="card" data-slot-id="' + sid + '" data-active="' + (s.active ? '1' : '0') + '">' +
+      '<div class="save-card-top">' +
+        '<div class="save-no-wrap"><span class="save-no">' + num + '</span>' + (s.active ? checkSvg : '') + '</div>' +
+        '<button type="button" class="slot-more-btn" data-action="more" data-slot-id="' + sid + '" data-slot-no="' + num + '" aria-label="' + esc(t('slot_more_actions')) + '" title="' + esc(t('slot_more_actions')) + '">' + moreSvg + '</button>' +
+      '</div>' +
+      '<div class="save-card-mid">' +
+        '<div class="save-anchor-row">' + modeBadgeHtml(s.mode) + '<div class="save-name">' + esc(s.name || num) + '</div></div>' +
+        '<div class="save-prog">' + esc(prog) + '</div>' +
+      '</div>' +
+      '<div class="save-card-foot">' +
+        '<span class="eco-badge">' + esc(ecoShort) + '</span>' +
+        '<span class="save-time">' + esc(ts) + '</span>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+
+  const addHtml = '<button type="button" class="save-card-add" data-action="new-slot">' +
+    '<span class="save-add-icon">' + plusSvg + '</span>' +
+    '<span>' + esc(t('btn_new_slot')) + '</span>' +
+  '</button>';
+
+  el.innerHTML = cardsHtml + addHtml;
+}
+
+// Delegated click & keyboard handler for Galgame Save Grid
+document.getElementById('save-grid').addEventListener('click', ev => {
+  const moreBtn = ev.target.closest('button[data-action="more"]');
+  if (moreBtn) {
+    ev.stopPropagation();
+    openSlotActionsModal(moreBtn.dataset.slotId, moreBtn.dataset.slotNo || '');
+    return;
+  }
+  const addBtn = ev.target.closest('button[data-action="new-slot"]');
+  if (addBtn) {
+    openNewSlotModal();
+    return;
+  }
+  const card = ev.target.closest('.save-card[data-slot-id]');
+  if (card && card.dataset.active !== '1') {
+    selectSlot(card.dataset.slotId);
+  }
+});
+document.getElementById('save-grid').addEventListener('keydown', ev => {
+  if (ev.key !== 'Enter' && ev.key !== ' ') return;
+  const card = ev.target.closest('.save-card[data-slot-id]');
+  if (!card || ev.target.closest('button')) return;
+  ev.preventDefault();
+  if (card.dataset.active !== '1') selectSlot(card.dataset.slotId);
+});
+
+function openSlotActionsModal(slotId, slotNo){
+  const slots = (ST && ST.slots) || [];
+  const slot = slots.find(s => s.id === slotId);
+  if (!slot) return;
+  MENU_TARGET_SLOT = slot.id;
+  const eco = slot.economy_mode || (slot.mode === 'full_max' ? 'sandbox' : 'normal');
+  const nextEco = eco === 'normal' ? 'sandbox' : 'normal';
+  const nextEcoLbl = nextEco === 'normal' ? t('eco_normal') : t('eco_sandbox');
+  const switchEcoTxt = t('btn_switch_economy_to', '切換經濟模式 → {mode}').replace('{mode}', nextEcoLbl);
+  const prog = formatSlotProgress(slot.rank || 1, slot.master_rank || 0, slot.main_part || 0, slot.main_chapter || 0, (slot.main_chars || 0) + (slot.supp_chars || 0));
+
+  document.getElementById('slot-actions-title').textContent = slot.name || slotNo;
+  document.getElementById('slot-actions-sub').textContent = (slotNo ? (slotNo + ' · ') : '') + prog;
+
+  const item = (act, iconPath, label, cls, extra) =>
+    '<button type="button" class="action-item' + (cls ? (' ' + cls) : '') + '" data-menu-action="' + act + '"' + (extra || '') + '>' +
+      '<svg class="ico" viewBox="0 0 24 24"><path d="' + iconPath + '"/></svg>' +
+      '<span>' + esc(label) + '</span>' +
+    '</button>';
+
+  let html = '';
+  html += item('edit', 'M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z', t('btn_edit_progress'));
+  html += item('economy', 'M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z', switchEcoTxt, '', ' data-next-eco="' + nextEco + '"');
+  html += item('duplicate', 'M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z', t('btn_duplicate'));
+  html += item('rename', 'M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a.996.996 0 0 0 0-1.41l-2.34-2.34a.996.996 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z', t('btn_rename'));
+  html += item('export', 'M9 16h6v-6h4l-7-7-7 7h4v6zm-4 2h14v2H5v-2z', t('btn_export_save'));
+  html += item('import', 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z', t('btn_import_save'));
+  html += item('reset', 'M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z', t('btn_reset_save'));
+  if (slots.length > 1) {
+    html += '<div class="action-sep"></div>';
+    html += item('delete', 'M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z', t('btn_delete'), 'danger');
+  }
+  document.getElementById('slot-actions-list').innerHTML = html;
+  openModal('modal-slot-actions');
+}
+
+document.getElementById('slot-actions-list').addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-menu-action]');
+  if (!btn) return;
+  const sid = MENU_TARGET_SLOT;
+  const slots = (ST && ST.slots) || [];
+  const slot = slots.find(s => s.id === sid);
+  closeModal('modal-slot-actions');
+  if (!sid) return;
+  switch (btn.dataset.menuAction) {
+    case 'edit': openEditor(sid); break;
+    case 'economy': toggleSlotEconomy(sid, btn.dataset.nextEco); break;
+    case 'duplicate': duplicateSlot(sid); break;
+    case 'rename': openRenameSlotModal(sid, (slot && slot.name) || ''); break;
+    case 'export': exportSlot(sid); break;
+    case 'import': triggerImportSlot(sid); break;
+    case 'reset': openResetSlotModal(sid); break;
+    case 'delete': requestDeleteSlot(sid); break;
+  }
+});
 
 function packTotalEntries(p){
   if (!p) return 0;
@@ -1152,11 +1544,6 @@ function renderTranslations(){
   if (covEl) {
     covEl.textContent = covText;
     covEl.style.display = covText ? 'block' : 'none';
-  }
-  const cardCovEl = document.getElementById('trans-card-cov');
-  if (cardCovEl) {
-    cardCovEl.textContent = covText;
-    cardCovEl.style.display = covText ? 'block' : 'none';
   }
   const langTag = document.getElementById('trans-lang-tag');
   if (langTag) {
@@ -1290,9 +1677,11 @@ function doImportTransFile(ev){ return uploadTransPackFile(ev, '/console/api/tra
 function doImportTransAiFile(ev){ return uploadTransPackFile(ev, '/console/api/translations/import_ai', 'btn-trans-import-ai', 'msg_trans_import_ai_ok'); }
 
 function openTransClearModal(){ openModal('modal-trans-clear'); }
-async function clearTranslations(layer){
+function requestClearTranslations(layer){
   closeModal('modal-trans-clear');
-  if (!confirm(t('confirm_trans_clear'))) return;
+  openConfirmDialog(t('btn_trans_clear'), t('confirm_trans_clear'), () => clearTranslations(layer), true);
+}
+async function clearTranslations(layer){
   const {status, data, networkError} = await apiPost('/console/api/translations/clear', {layer});
   if (status === 200) {
     const tr = unwrapTransResponse(data);
@@ -1304,71 +1693,6 @@ async function clearTranslations(layer){
     snack(networkError ? t('err_network') : (t('msg_trans_clear_err') + ': ' + localizeError(data && data.error, 'Error ' + status)));
   }
 }
-
-function modeLabel(m){
-  if (m === 'fresh') return t('mode_fresh');
-  if (m === 'part1_clear') return t('mode_part1_clear');
-  return t('mode_full_max');
-}
-
-function renderSlots(slots){
-  const el = document.getElementById('slots-list');
-  el.innerHTML = slots.map(s => {
-    const eco = s.economy_mode || (s.mode === 'full_max' ? 'sandbox' : 'normal');
-    const mp = s.main_part || 0, mc = s.main_chapter || 0;
-    const prog = 'Rank ' + (s.rank||1) + (s.master_rank > 0 ? ('+' + s.master_rank) : '') +
-      ' · ' + t('label_main_story') + ' ' + (mp > 0 ? ('P' + mp + '-' + mc) : '0') +
-      ' · ' + ((s.main_chars||0) + (s.supp_chars||0)) + '/439';
-    const nextEco = eco === 'normal' ? 'sandbox' : 'normal';
-    const nextEcoLbl = nextEco === 'normal' ? t('eco_normal') : t('eco_sandbox');
-    const switchEcoTxt = t('btn_switch_economy_to', '切換經濟模式 → {mode}').replace('{mode}', nextEcoLbl);
-    const sid = esc(s.id);
-    const sname = esc(s.name);
-    return '<div class="card ' + (s.active ? 'card-active' : '') + '">' +
-      '<div class="hero-head" style="margin-bottom:6px">' +
-        '<div><div class="list-title">' + sname + '</div><div class="muted">' + esc(prog) + '</div></div>' +
-        '<div class="btn-row">' +
-          '<span class="tag ' + (s.active ? 'tag-primary' : '') + '">' + esc(eco === 'normal' ? t('eco_normal') : t('eco_sandbox')) + '</span>' +
-          (s.active ? '<span class="tag tag-primary">' + esc(t('slot_active')) + '</span>' : '') +
-        '</div>' +
-      '</div>' +
-      '<div class="btn-row" style="margin-top:12px">' +
-        (!s.active ? '<button class="btn btn-filled btn-sm" data-action="select" data-slot-id="' + sid + '">' + esc(t('btn_use_slot')) + '</button>' : '') +
-        '<button class="btn btn-tonal btn-sm" data-action="edit" data-slot-id="' + sid + '">' + esc(t('btn_edit_progress')) + '</button>' +
-        '<button class="btn btn-outlined btn-sm" data-action="economy" data-slot-id="' + sid + '" data-next-eco="' + nextEco + '">' + esc(switchEcoTxt) + '</button>' +
-        '<button class="btn btn-text btn-sm" data-action="duplicate" data-slot-id="' + sid + '">' + esc(t('btn_duplicate')) + '</button>' +
-        '<button class="btn btn-text btn-sm" data-action="rename" data-slot-id="' + sid + '" data-slot-name="' + sname + '">' + esc(t('btn_rename')) + '</button>' +
-        '<button class="btn btn-text btn-sm" data-action="export" data-slot-id="' + sid + '">' + esc(t('btn_export_save')) + '</button>' +
-        '<button class="btn btn-text btn-sm" data-action="import" data-slot-id="' + sid + '">' + esc(t('btn_import_save')) + '</button>' +
-        '<button class="btn btn-text btn-sm" data-action="reset" data-slot-id="' + sid + '">' + esc(t('btn_reset_save')) + '</button>' +
-        (slots.length > 1 ? '<button class="btn btn-danger btn-sm" data-action="delete" data-slot-id="' + sid + '">' + esc(t('btn_delete')) + '</button>' : '') +
-      '</div></div>';
-  }).join('');
-}
-
-// Delegated listeners for slot lists (prevents single-quote breaks & XSS)
-document.getElementById('quick-slot-chips').addEventListener('click', ev => {
-  const btn = ev.target.closest('button[data-action]');
-  if (!btn) return;
-  if (btn.dataset.action === 'select') selectSlot(btn.dataset.slotId);
-  else if (btn.dataset.action === 'new-slot') openNewSlotModal();
-});
-document.getElementById('slots-list').addEventListener('click', ev => {
-  const btn = ev.target.closest('button[data-action]');
-  if (!btn) return;
-  const sid = btn.dataset.slotId;
-  switch (btn.dataset.action) {
-    case 'select': selectSlot(sid); break;
-    case 'edit': openEditor(sid); break;
-    case 'economy': toggleSlotEconomy(sid, btn.dataset.nextEco); break;
-    case 'duplicate': duplicateSlot(sid); break;
-    case 'rename': renameSlot(sid, btn.dataset.slotName || ''); break;
-    case 'export': exportSlot(sid); break;
-    case 'import': triggerImportSlot(sid); break;
-    case 'reset': openResetSlotModal(sid); break;
-    case 'delete': deleteSlot(sid); break;
-  }
-});
 
 function renderPacks(pk){
   const el = document.getElementById('packs-list');
@@ -1437,14 +1761,19 @@ async function saveConfig(patch){
     snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
   }
 }
-async function setGameLang(lang){
-  await saveConfig({language: lang});
-}
+async function setGameLang(lang){ await saveConfig({language: lang}); }
 async function switchConsoleLang(lang){ await saveConfig({console_lang: lang}); }
 function openSettings(){ openModal('modal-settings'); }
 
 function onHeroLaunchClick(){
-  launchGame(!!(ST && ST.game_running));
+  if (ST && ST.game_running) focusGame();
+  else launchGame(false);
+}
+async function focusGame(){
+  const {status, networkError} = await apiPost('/console/api/focus_game', {});
+  if (status === 200) return;
+  snack(networkError ? t('err_network') : t('msg_focus_game_err'));
+  await loadAll(true);
 }
 async function launchGame(restart){
   const body = restart ? {restart: true} : {};
@@ -1467,16 +1796,17 @@ async function openDesktopDir(target){
   else snack(networkError ? t('err_network') : (t('msg_open_dir_err') + (data && data.error ? (': ' + data.error) : '')));
 }
 
-async function shutdownServer(){
-  if (!confirm(t('confirm_shutdown_server'))) return;
-  const {status, data, networkError} = await apiPost('/console/api/shutdown', {});
-  if (status === 200){
-    closeModal('modal-settings');
-    setServerOffline(true);
-    snack(t('msg_server_shutdown'));
-  } else {
-    snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
-  }
+function shutdownServer(){
+  openConfirmDialog(t('btn_shutdown_server'), t('confirm_shutdown_server'), async () => {
+    const {status, data, networkError} = await apiPost('/console/api/shutdown', {});
+    if (status === 200){
+      closeModal('modal-settings');
+      setServerOffline(true);
+      snack(t('msg_server_shutdown'));
+    } else {
+      snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
+    }
+  }, true);
 }
 
 /* Slot Operations */
@@ -1501,10 +1831,12 @@ async function confirmPreset(mode){
     if (status === 200){ snack(t('msg_slot_created')); await loadAll(); }
     else snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
   } else {
-    if (!confirm(t('confirm_reset'))) return;
-    const {status, data, networkError} = await apiPost('/console/api/slots/reset', {slot_id:PRESET_TARGET_SLOT, mode});
-    if (status === 200){ snack(t('msg_reset_done')); await loadAll(); }
-    else snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
+    const targetSlot = PRESET_TARGET_SLOT;
+    openConfirmDialog(t('btn_reset_save'), t('confirm_reset'), async () => {
+      const {status, data, networkError} = await apiPost('/console/api/slots/reset', {slot_id:targetSlot, mode});
+      if (status === 200){ snack(t('msg_reset_done')); await loadAll(); }
+      else snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
+    }, true);
   }
 }
 async function selectSlot(id){
@@ -1542,15 +1874,31 @@ async function toggleSlotEconomy(id, eco){
     snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
   }
 }
-async function renameSlot(id, cur){
-  const nm = prompt(t('slot_name_hint'), cur);
-  if (!nm || !nm.trim()) return;
-  const {status, data, networkError} = await apiPost('/console/api/slots/rename', {slot_id:id, name:nm.trim()});
+function openRenameSlotModal(id, cur){
+  RENAME_TARGET_SLOT = id;
+  const inp = document.getElementById('rename-slot-input');
+  inp.value = cur || '';
+  openModal('modal-rename');
+  setTimeout(() => { inp.focus(); inp.select(); }, 30);
+}
+async function submitRenameSlot(){
+  const nm = (document.getElementById('rename-slot-input').value || '').trim();
+  const sid = RENAME_TARGET_SLOT;
+  closeModal('modal-rename');
+  if (!sid || !nm) return;
+  const {status, data, networkError} = await apiPost('/console/api/slots/rename', {slot_id:sid, name:nm});
   if (status === 200){ snack(t('msg_saved')); await loadAll(); }
   else snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
 }
 function exportSlot(id){ window.location.href = '/console/api/slots/export?slot_id=' + encodeURIComponent(id); }
 function triggerImportSlot(id){ IMPORT_TARGET_SLOT = id; document.getElementById('importFile').click(); }
+function triggerImportActiveSlot(){
+  const slots = (ST && ST.slots) || [];
+  const active = slots.find(s => s.active) || slots[0];
+  const sid = (active && active.id) || (ST && ST.active_slot_id) || '';
+  if (!sid) return;
+  triggerImportSlot(sid);
+}
 async function doImportFile(ev){
   const f = ev.target.files[0]; ev.target.value = '';
   if (!f) return;
@@ -1566,11 +1914,12 @@ async function doImportFile(ev){
     snack(t('err_network'));
   }
 }
-async function deleteSlot(id){
-  if (!confirm(t('confirm_delete_slot'))) return;
-  const {status, data, networkError} = await apiPost('/console/api/slots/delete', {slot_id:id});
-  if (status === 200){ snack(t('msg_slot_deleted')); await loadAll(); }
-  else snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
+function requestDeleteSlot(id){
+  openConfirmDialog(t('btn_delete'), t('confirm_delete_slot'), async () => {
+    const {status, data, networkError} = await apiPost('/console/api/slots/delete', {slot_id:id});
+    if (status === 200){ snack(t('msg_slot_deleted')); await loadAll(); }
+    else snack(networkError ? t('err_network') : localizeError(data && data.error, 'Error ' + status));
+  }, true);
 }
 
 /* ==================== SAVE PROGRESS EDITOR ==================== */
@@ -1663,7 +2012,6 @@ function renderEditor(){
   ED_PART = INSP.main_part === 2 ? 2 : 1;
   selectMainPart(ED_PART, INSP.main_chapter);
 
-  // Official unlock milestone quick chips (i18n labels)
   const milestones = [
     {p:1,c:3,k:'ms_1_3'}, {p:1,c:7,k:'ms_1_7'}, {p:1,c:12,k:'ms_1_12'},
     {p:1,c:33,k:'ms_1_33'}, {p:1,c:49,k:'ms_1_49'}, {p:1,c:54,k:'ms_1_54'},
@@ -1675,7 +2023,6 @@ function renderEditor(){
     return '<button class="chip ' + (active ? 'active' : '') + '" onclick="mutateSave(\'set_account_progress\',{main_part:' + m.p + ',main_chapter:' + m.c + '},true)">' + esc(t(m.k)) + '</button>';
   }).join('');
 
-  // Content clears with lock gates
   const clears = [
     {key:'sub_quests', gate:'sub_quest', label:t('editor_sub_quests'), cur:C.sub_quests||0},
     {key:'sp_quests', gate:'sp_quest', label:t('editor_sp_quests'), cur:C.sp_quests||0},
@@ -1960,21 +2307,26 @@ function renderSystemsTab(U, C){
     '</div>';
 }
 
-loadAll().then(ok => {
-  if (!ok || INITIAL_VIEW_HANDLED) return;
-  INITIAL_VIEW_HANDLED = true;
+(function initConsole(){
   const p = new URLSearchParams(location.search);
   const v = p.get('view');
   const sub = p.get('sub');
-  if (v || sub){
-    p.delete('view'); p.delete('sub');
-    const qs = p.toString();
-    try { history.replaceState(null, '', location.pathname + (qs ? ('?' + qs) : '') + location.hash); } catch (_e) {}
-  }
-  if (v === 'save' || v === 'assets') switchView(v);
-  else if (v === 'editor') openEditor().then(() => { if (sub) showEditorSub(sub); });
-  else if (v === 'settings') openSettings();
-});
+  if (v === 'save') switchView('home');
+  else if (v === 'assets') switchView('assets');
+  loadAll().then(ok => {
+    if (!ok || INITIAL_VIEW_HANDLED) return;
+    INITIAL_VIEW_HANDLED = true;
+    if (v || sub){
+      p.delete('view'); p.delete('sub');
+      const qs = p.toString();
+      try { history.replaceState(null, '', location.pathname + (qs ? ('?' + qs) : '') + location.hash); } catch (_e) {}
+    }
+    if (v === 'save') switchView('home');
+    else if (v === 'assets') switchView('assets');
+    else if (v === 'editor') openEditor().then(() => { if (sub) showEditorSub(sub); });
+    else if (v === 'settings') openSettings();
+  });
+})();
 </script>
 </body>
 </html>

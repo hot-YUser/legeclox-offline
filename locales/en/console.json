@@ -245,5 +245,11 @@
   "err_trans_sha256_mismatch": "Translation pack SHA-256 mismatch",
   "err_tutorial_active": "Prologue tutorial is active; complete it before editing progress",
   "err_prereq_locked": "Prerequisite is locked; advance story/rank or use Unlock & Apply",
-  "err_network": "Connection failed; ensure the local service is running"
+  "err_network": "Connection failed; ensure the local service is running",
+  "btn_focus_game": "Switch to Game",
+  "btn_restart_short": "Restart",
+  "eco_normal_short": "Normal",
+  "eco_sandbox_short": "Unlimited",
+  "slot_more_actions": "Slot Actions",
+  "msg_focus_game_err": "Game window not found; please restart"
 }

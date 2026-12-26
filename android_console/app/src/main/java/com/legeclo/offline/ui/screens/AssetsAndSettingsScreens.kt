@@ -43,6 +43,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.legeclo.offline.ui.model.ConsoleAction
+import com.legeclo.offline.ui.model.ConsoleHostCallbacks
 import com.legeclo.offline.ui.model.ConsoleStatus
 import com.legeclo.offline.ui.model.ConsoleUiState
 import com.legeclo.offline.ui.model.OfflineConfigData
@@ -63,51 +65,61 @@ private const val SAMPLE_AI_GACHA_FIELDS = 484
 @Composable
 fun AssetsScreen(
     uiState: ConsoleUiState,
-    onToggleAutoDownload: (Boolean) -> Unit,
-    onDownloadPacks: (String) -> Unit,
-    onSyncTranslations: () -> Unit,
-    onSaveCommunityTransUrl: (String) -> Unit,
-    onImportTranslation: () -> Unit,
-    onImportAiTranslation: () -> Unit,
-    onClearTranslations: (String) -> Unit,
+    onAction: (ConsoleAction) -> Unit,
+    host: ConsoleHostCallbacks,
     modifier: Modifier = Modifier,
 ) {
     val st = uiState.status
     val readyText = uiState.t("status_ready", "就緒")
     val missingText = uiState.t("status_missing", "未配置")
+    val isDownloading = st.packs.state == "downloading" || st.packs.state == "extracting"
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item(key = "status_card") {
-            AssetsOverviewCard(
+        if (isDownloading) {
+            item(key = "dl") {
+                DownloadProgressCard(
+                    packs = st.packs,
+                    cancelLabel = uiState.t("btn_cancel_download", "取消下載"),
+                    onCancel = { onAction(ConsoleAction.CancelPackDownload) },
+                )
+            }
+        }
+        item(key = "game_language") {
+            GameLanguageCard(
                 uiState = uiState,
-                readyText = readyText,
-                missingText = missingText,
-                onToggleAutoDownload = onToggleAutoDownload,
+                onSelectLang = host.onGameLanguageChanged,
+                onSelectTranslationMode = { onAction(ConsoleAction.SetTranslationMode(it)) },
             )
         }
         item(key = "translation_packs") {
             TranslationPacksCard(
                 uiState = uiState,
-                onSync = onSyncTranslations,
-                onSaveCommunityUrl = onSaveCommunityTransUrl,
-                onImport = onImportTranslation,
-                onImportAi = onImportAiTranslation,
-                onClear = onClearTranslations,
+                onSync = { onAction(ConsoleAction.SyncTranslations) },
+                onSaveCommunityUrl = { onAction(ConsoleAction.SaveCommunityTransUrl(it)) },
+                onImport = host.onImportTranslation,
+                onImportAi = host.onImportAiTranslation,
+                onClear = { onAction(ConsoleAction.ClearTranslations(it)) },
+            )
+        }
+        item(key = "status_card") {
+            AssetsOverviewCard(
+                uiState = uiState,
+                readyText = readyText,
+                missingText = missingText,
+                onToggleAutoDownload = { enabled ->
+                    onAction(ConsoleAction.UpdateConfig { put("auto_download", enabled) })
+                },
             )
         }
         item(key = "pack_actions") {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                FilledTonalButton(onClick = { onDownloadPacks("required") }, modifier = Modifier.weight(1f)) {
-                    Text(uiState.t("btn_download_required", "下載必要資源"))
-                }
-                OutlinedButton(onClick = { onDownloadPacks("all") }, modifier = Modifier.weight(1f)) {
-                    Text(uiState.t("btn_download_all", "下載全部資源"))
-                }
-            }
+            PackDownloadActionsRow(
+                uiState = uiState,
+                onDownload = { onAction(ConsoleAction.StartPackDownload(it)) },
+            )
         }
         items(st.packs.packs, key = { it.id }) { pack ->
             PackStatusCard(pack = pack, readyText = readyText, missingText = missingText)
@@ -160,6 +172,18 @@ private fun AssetsOverviewCard(
                     Switch(checked = st.config.autoDownload, onCheckedChange = onToggleAutoDownload)
                 },
             ) { Text(uiState.t("toggle_auto_download", "缺檔時按需自動補載語音／影片")) }
+        }
+    }
+}
+
+@Composable
+private fun PackDownloadActionsRow(uiState: ConsoleUiState, onDownload: (String) -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        FilledTonalButton(onClick = { onDownload("required") }, modifier = Modifier.weight(1f)) {
+            Text(uiState.t("btn_download_required", "下載必要資源"))
+        }
+        OutlinedButton(onClick = { onDownload("all") }, modifier = Modifier.weight(1f)) {
+            Text(uiState.t("btn_download_all", "下載全部資源"))
         }
     }
 }
@@ -361,12 +385,14 @@ private fun AdvancedDiagnosticsCard(
 @Preview(name = "Assets Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
 @Composable
 private fun AssetsScreenPreview() {
+    val dummyHost = ConsoleHostCallbacks({}, {}, {}, {}, {}, {}, {})
     LegecloOfflineTheme(dynamicColor = false) {
         Surface {
             AssetsScreen(
                 uiState = ConsoleUiState(
                     loading = false,
                     status = ConsoleStatus(
+                        config = OfflineConfigData(language = "zh-TW"),
                         assetsBaseReady = true,
                         overlayTw = true,
                         overlayEn = true,
@@ -388,13 +414,8 @@ private fun AssetsScreenPreview() {
                         packs = PacksStatus(packs = listOf(PackEntry("dgs-core", SAMPLE_PACK_SIZE_BYTES, true))),
                     ),
                 ),
-                onToggleAutoDownload = {},
-                onDownloadPacks = {},
-                onSyncTranslations = {},
-                onSaveCommunityTransUrl = {},
-                onImportTranslation = {},
-                onImportAiTranslation = {},
-                onClearTranslations = {},
+                onAction = {},
+                host = dummyHost,
             )
         }
     }

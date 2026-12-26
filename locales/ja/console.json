@@ -245,5 +245,11 @@
   "err_trans_sha256_mismatch": "翻訳パックの SHA-256 が一致しません",
   "err_tutorial_active": "チュートリアル進行中のため編集できません。先にチュートリアルを完了してください",
   "err_prereq_locked": "解放条件を満たしていません。先に進行するか自動解放を使用してください",
-  "err_network": "接続に失敗しました。ローカルサービスが起動しているか確認してください"
+  "err_network": "接続に失敗しました。ローカルサービスが起動しているか確認してください",
+  "btn_focus_game": "ゲームに戻る",
+  "btn_restart_short": "再起動",
+  "eco_normal_short": "通常",
+  "eco_sandbox_short": "無限",
+  "slot_more_actions": "スロット操作",
+  "msg_focus_game_err": "ゲームウィンドウが見つかりません。再起動してください"
 }

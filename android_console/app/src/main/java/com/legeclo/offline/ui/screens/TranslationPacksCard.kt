@@ -21,6 +21,9 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -37,6 +40,90 @@ import com.legeclo.offline.ui.model.TranslationPackInfo
 import com.legeclo.offline.ui.model.TranslationsStatus
 import java.text.NumberFormat
 import java.util.Locale
+
+private val GameLanguages = listOf(
+    "ja" to "日本語",
+    "zh-TW" to "繁體中文",
+    "en" to "English",
+)
+
+private val TranslationModes = listOf(
+    Triple("official", "trans_mode_official", "僅官方"),
+    Triple("community", "trans_mode_community", "官方＋人工"),
+    Triple("ai", "trans_mode_ai", "＋AI機翻"),
+)
+
+@Composable
+internal fun GameLanguageCard(
+    uiState: ConsoleUiState,
+    onSelectLang: (String) -> Unit,
+    onSelectTranslationMode: (String) -> Unit,
+) {
+    val st = uiState.status
+    val currentLang = st.config.language
+    val showTranslationSource = currentLang == "zh-TW" || currentLang == "en"
+    val tr = st.translations
+    val activeMode = tr.mode.ifEmpty { tr.configuredMode.ifEmpty { st.translationMode.ifEmpty { "official" } } }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(
+                text = uiState.t("section_language", "遊戲顯示語言"),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                GameLanguages.forEachIndexed { idx, (code, label) ->
+                    SegmentedButton(
+                        selected = currentLang == code,
+                        onClick = { onSelectLang(code) },
+                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = GameLanguages.size),
+                    ) {
+                        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            if (showTranslationSource) {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    TranslationModes.forEachIndexed { idx, (modeCode, labelKey, fallback) ->
+                        SegmentedButton(
+                            selected = activeMode == modeCode,
+                            enabled = !uiState.busy,
+                            onClick = { if (activeMode != modeCode) onSelectTranslationMode(modeCode) },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = TranslationModes.size),
+                        ) {
+                            Text(uiState.t(labelKey, fallback), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                if (tr.loaded) {
+                    Text(
+                        text = formatCoverageSummary(uiState, tr),
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Text(
+                text = uiState.t("btn_restart_notice", "切換語言後請重新啟動遊戲"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+private fun formatCoverageSummary(uiState: ConsoleUiState, tr: TranslationsStatus): String {
+    val intFmt = NumberFormat.getIntegerInstance(Locale.US)
+    val eff = String.format(Locale.US, "%.1f", tr.coverage.effectivePct)
+    val baseCov = uiState.t("trans_coverage_line", "官方 {official}% · 人工 {human} · AI {ai}")
+        .replace("{official}", String.format(Locale.US, "%.1f", tr.coverage.officialPct))
+        .replace("{human}", intFmt.format(tr.coverage.humanEntries))
+        .replace("{ai}", intFmt.format(tr.coverage.aiEntries))
+    val effCov = uiState.t("trans_coverage_effective", "有效覆蓋 {pct}%").replace("{pct}", eff)
+    return "$baseCov · $effCov"
+}
 
 @Composable
 internal fun TranslationPacksCard(
@@ -103,15 +190,6 @@ private fun TranslationPackHeader(uiState: ConsoleUiState, tr: TranslationsStatu
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (tr.loaded && tr.supported) {
-            val eff = String.format(Locale.US, "%.1f", tr.coverage.effectivePct)
-            Text(
-                text = uiState.t("trans_coverage_effective", "有效覆蓋 {pct}%").replace("{pct}", eff),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp),
-            )
-        }
     }
 }
 

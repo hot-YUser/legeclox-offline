@@ -37,6 +37,7 @@ data class SlotSummary(
     val mainChars: Int,
     val suppChars: Int,
     val active: Boolean,
+    val updatedAt: Long = 0L,
 )
 
 @Immutable
@@ -244,7 +245,7 @@ data class EditorCatalogData(
     val items: List<EditorItemMeta> = emptyList(),
 )
 
-enum class PrimaryTab { HOME, SAVES, ASSETS }
+enum class PrimaryTab { HOME, ASSETS }
 
 enum class ConsoleRoute { MAIN, SETTINGS, SAVE_EDITOR }
 
@@ -393,6 +394,7 @@ internal object ConsoleJsonParser {
                         mainChars = s.optInt("main_chars", 0),
                         suppChars = s.optInt("supp_chars", 0),
                         active = s.optBoolean("active", false),
+                        updatedAt = s.optLong("updated_at", 0L),
                     )
                 )
             }

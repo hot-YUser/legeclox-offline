@@ -245,5 +245,11 @@
   "err_trans_sha256_mismatch": "翻译包 SHA-256 校验不符",
   "err_tutorial_active": "序章教学尚未完成，请先一键完成序章教学再编辑进度",
   "err_prereq_locked": "尚未解锁前置条件，请先推进主线／等级或点击自动解锁前置",
-  "err_network": "连接失败，请确认本机服务仍在运行"
+  "err_network": "连接失败，请确认本机服务仍在运行",
+  "btn_focus_game": "切换回游戏",
+  "btn_restart_short": "重启游戏",
+  "eco_normal_short": "正常",
+  "eco_sandbox_short": "无限",
+  "slot_more_actions": "存档操作",
+  "msg_focus_game_err": "找不到游戏窗口，请重新启动"
 }
