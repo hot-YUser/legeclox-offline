@@ -16,17 +16,23 @@ import (
 	offlinecore "legeclox_offline/offline_core"
 )
 
-func detectCoreDataSource(exeDir string) (string, bool) {
-	// 1. Prefer portable sibling core_data.zip when running standalone
-	zp := filepath.Join(exeDir, "core_data.zip")
-	if _, err := os.Stat(zp); err == nil {
-		return zp, true
+func detectCoreDataSource(gameRoot, offlineDir string) (string, bool) {
+	// 1. Prefer portable core_data.zip in offlineDir, then fallback to gameRoot
+	zipCands := []string{filepath.Join(offlineDir, "core_data.zip")}
+	if filepath.Clean(gameRoot) != filepath.Clean(offlineDir) {
+		zipCands = append(zipCands, filepath.Join(gameRoot, "core_data.zip"))
+	}
+	for _, zp := range zipCands {
+		if fileExists(zp) {
+			return zp, true
+		}
 	}
 	// 2. Fallback to dev/repo directory containing generated/master/master_meta.json
 	cands := []string{
-		exeDir,
-		filepath.Dir(exeDir),
-		filepath.Dir(filepath.Dir(exeDir)),
+		gameRoot,
+		offlineDir,
+		filepath.Dir(gameRoot),
+		filepath.Dir(filepath.Dir(gameRoot)),
 		os.Getenv("LEGECLO_DATA"),
 		`$LEGECLO_OFFLINE_DIR`,
 	}
@@ -38,7 +44,7 @@ func detectCoreDataSource(exeDir string) (string, bool) {
 			return c, false
 		}
 	}
-	return exeDir, false
+	return gameRoot, false
 }
 
 func hasLegacyJPBase(dir string) bool {
@@ -98,9 +104,9 @@ func detectArchiveDir(exeDir string, isPortable bool) string {
 	return ""
 }
 
-func setupLauncherLog(exeDir, saveDir string) *os.File {
+func setupLauncherLog(offlineDir, saveDir string) *os.File {
 	cands := []string{
-		filepath.Join(exeDir, "legeclo_launcher.log"),
+		filepath.Join(offlineDir, "legeclo_launcher.log"),
 		filepath.Join(saveDir, "logs", "launcher.log"),
 	}
 	for _, p := range cands {
@@ -136,7 +142,7 @@ func bindLocalListener(preferredPort int) (net.Listener, int, error) {
 
 func main() {
 	exePath, _ := os.Executable()
-	exeDir := filepath.Dir(exePath)
+	gameRoot, offlineDir := resolveLayoutDirs(exePath)
 
 	port := flag.Int("port", 18590, "Local HTTP server port")
 	baseDir := flag.String("data", "", "Offline core data root (dir or core_data.zip)")
@@ -148,7 +154,7 @@ func main() {
 	flag.Parse()
 
 	// 1. Single-instance check BEFORE truncating log or binding port
-	releaseMutex, alreadyRunning := acquireSingleInstance(exeDir, *port)
+	releaseMutex, alreadyRunning := acquireSingleInstance(gameRoot, offlineDir, *port)
 	if alreadyRunning {
 		os.Exit(0)
 	}
@@ -158,27 +164,27 @@ func main() {
 
 	isPortable := false
 	if *baseDir == "" {
-		*baseDir, isPortable = detectCoreDataSource(exeDir)
+		*baseDir, isPortable = detectCoreDataSource(gameRoot, offlineDir)
 	} else if st, err := os.Stat(*baseDir); err == nil && !st.IsDir() {
 		isPortable = true
 	}
 	if *archiveDir == "" {
-		*archiveDir = detectArchiveDir(exeDir, isPortable)
+		*archiveDir = detectArchiveDir(gameRoot, isPortable)
 	}
 	if *assetsRoot == "" {
-		*assetsRoot = filepath.Join(exeDir, "assets")
+		*assetsRoot = filepath.Join(gameRoot, "assets")
 	}
 	if *saveDir == "" {
-		*saveDir = filepath.Join(exeDir, "save_data")
+		*saveDir = filepath.Join(gameRoot, "save_data")
 	}
 	if *gameExe == "" {
-		cand := filepath.Join(exeDir, "legeclox_cl.exe")
+		cand := filepath.Join(gameRoot, "legeclox_cl.exe")
 		if _, err := os.Stat(cand); err == nil {
 			*gameExe = cand
 		}
 	}
 
-	if logFile := setupLauncherLog(exeDir, *saveDir); logFile != nil {
+	if logFile := setupLauncherLog(offlineDir, *saveDir); logFile != nil {
 		defer logFile.Close()
 	}
 
@@ -188,7 +194,7 @@ func main() {
 		log.Fatalf("listen failed: %v", err)
 	}
 
-	clientResDir := filepath.Join(exeDir, "legeclox_cl_Data", "resource")
+	clientResDir := filepath.Join(gameRoot, "legeclox_cl_Data", "resource")
 	if *gameExe != "" {
 		clientResDir = filepath.Join(filepath.Dir(*gameExe), "legeclox_cl_Data", "resource")
 	}
@@ -208,7 +214,8 @@ func main() {
 		LocalResDir:       clientResDir,
 		ClientResourceDir: clientResDir,
 		GameExe:           *gameExe,
-		ExeDir:            exeDir,
+		ExeDir:            gameRoot,
+		OfflineDir:        offlineDir,
 		SysGameLang:       sysGameLang,
 		SysConsoleLang:    sysConsoleLang,
 		WebView2Ready:     &wv2Ready,
@@ -263,8 +270,8 @@ func main() {
 	}()
 
 	uiURL := fmt.Sprintf("http://%s/ui", addr)
-	log.Printf("[LegecloOffline v6.0.0] listening on %s (plat=%s lang=%s sys=%s/%s wv2=%v mode=%s core=%s assets=%s archive=%s)",
-		uiURL, gs.Platform, gs.Cfg.Language, sysGameLang, sysConsoleLang, wv2Ready, gs.Cfg.SaveMode, gs.BaseDir, gs.AssetsRoot, gs.ArchiveDir)
+	log.Printf("[LegecloOffline v6.0.0] listening on %s (plat=%s lang=%s sys=%s/%s wv2=%v mode=%s root=%s offline=%s core=%s assets=%s archive=%s)",
+		uiURL, gs.Platform, gs.Cfg.Language, sysGameLang, sysConsoleLang, wv2Ready, gs.Cfg.SaveMode, gameRoot, offlineDir, gs.BaseDir, gs.AssetsRoot, gs.ArchiveDir)
 
 	userDataDir := defaultWebViewUserDataDir(*saveDir)
 	ui.Run(uiURL, gs, userDataDir, *noBrowser)

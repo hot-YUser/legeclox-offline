@@ -406,3 +406,99 @@ func TestWinLauncherGuardRestartAndConcurrencyRaces(t *testing.T) {
 		t.Fatalf("expected OnGameStarted NOT to fire after instant exit, delta=%d", startedEvents.Load()-startedBefore)
 	}
 }
+
+func TestWinLauncherGuardOfflineDirIniLayout(t *testing.T) {
+	coreDir := createMinimalCoreDir(t)
+	tmp := t.TempDir()
+	gameRoot := filepath.Join(tmp, "game")
+	offlineDir := filepath.Join(gameRoot, "offline")
+	if err := os.MkdirAll(gameRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeExe := filepath.Join(gameRoot, "legeclox_cl.exe")
+	if err := os.WriteFile(fakeExe, []byte("exe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Subdir layout: OfflineDir set (even if not yet created on disk) -> writes offline/legeclo_offline.ini with zero root residue
+	gs, err := NewGameState(Options{
+		Platform:       "winr",
+		Port:           19234,
+		CoreDataSource: coreDir,
+		AssetsRoot:     filepath.Join(gameRoot, "assets"),
+		SaveDir:        filepath.Join(gameRoot, "save_data"),
+		GameExe:        fakeExe,
+		ExeDir:         gameRoot,
+		OfflineDir:     offlineDir,
+		LaunchGameFn: func(exe string) (int, func(), func() error, error) {
+			if exe != fakeExe {
+				t.Errorf("expected exe=%s, got %s", fakeExe, exe)
+			}
+			return 6201, func() {}, func() error { return nil }, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gs.Close()
+
+	expectedIni := filepath.Join(offlineDir, "legeclo_offline.ini")
+	if got := gs.HookIniPath(); got != expectedIni {
+		t.Fatalf("HookIniPath()=%q, want %q", got, expectedIni)
+	}
+	gs.EnsureHookIniSynced()
+
+	iniBytes, err := os.ReadFile(expectedIni)
+	if err != nil {
+		t.Fatalf("read offline/legeclo_offline.ini: %v", err)
+	}
+	if !strings.Contains(string(iniBytes), "port=19234\n") {
+		t.Fatalf("expected port=19234 in offline ini, got:\n%s", string(iniBytes))
+	}
+	rootIni := filepath.Join(gameRoot, "legeclo_offline.ini")
+	if _, err := os.Stat(rootIni); !os.IsNotExist(err) {
+		t.Fatalf("expected zero legeclo_offline.ini residue in game root, stat err=%v", err)
+	}
+
+	// LaunchOrRestartGame also rewrites hook ini without leaving any residue in gameRoot
+	if _, _, _, err := gs.LaunchOrRestartGame(false); err != nil {
+		t.Fatalf("LaunchOrRestartGame err: %v", err)
+	}
+	if _, err := os.Stat(rootIni); !os.IsNotExist(err) {
+		t.Fatalf("expected zero legeclo_offline.ini residue in game root after launch, stat err=%v", err)
+	}
+
+	// 2. Flat layout fallback: OfflineDir empty -> writes gameRoot/legeclo_offline.ini
+	flatRoot := filepath.Join(tmp, "flat_game")
+	if err := os.MkdirAll(flatRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	flatExe := filepath.Join(flatRoot, "legeclox_cl.exe")
+	if err := os.WriteFile(flatExe, []byte("exe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gsFlat, err := NewGameState(Options{
+		Platform:       "winr",
+		Port:           19235,
+		CoreDataSource: coreDir,
+		SaveDir:        filepath.Join(flatRoot, "save_data"),
+		GameExe:        flatExe,
+		ExeDir:         flatRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gsFlat.Close()
+
+	wantFlatIni := filepath.Join(flatRoot, "legeclo_offline.ini")
+	if got := gsFlat.HookIniPath(); got != wantFlatIni {
+		t.Fatalf("flat HookIniPath()=%q, want %q", got, wantFlatIni)
+	}
+	flatBytes, err := os.ReadFile(wantFlatIni)
+	if err != nil {
+		t.Fatalf("read flat legeclo_offline.ini: %v", err)
+	}
+	if !strings.Contains(string(flatBytes), "port=19235\n") {
+		t.Fatalf("expected port=19235 in flat ini, got:\n%s", string(flatBytes))
+	}
+}

@@ -3,13 +3,8 @@
 package main
 
 import (
-	"bufio"
-	"crypto/sha256"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,39 +18,11 @@ var (
 	procCreateMutexW = modKernel32SI.NewProc("CreateMutexW")
 )
 
-func singleInstanceMutexName(exeDir string) string {
-	norm := strings.ToLower(filepath.Clean(exeDir))
-	sum := sha256.Sum256([]byte(norm))
-	return fmt.Sprintf("Local\\LegecloOffline_%x", sum[:8])
-}
-
-func parsePortFromIni(iniPath string, fallback int) int {
-	if fallback <= 0 {
-		fallback = 18590
-	}
-	f, err := os.Open(iniPath)
-	if err != nil {
-		return fallback
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(strings.ToLower(line), "port=") {
-			val := strings.TrimSpace(line[5:])
-			if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
-				return p
-			}
-		}
-	}
-	return fallback
-}
-
-// acquireSingleInstance creates a per-directory Named Mutex.
-// If an instance is already running for exeDir, it wakes the existing launcher
+// acquireSingleInstance creates a per-gameRoot Named Mutex.
+// If an instance is already running for gameRoot, it wakes the existing launcher
 // via POST /console/api/focus (retrying up to 2s) and returns alreadyRunning=true.
-func acquireSingleInstance(exeDir string, defaultPort int) (release func(), alreadyRunning bool) {
-	name := singleInstanceMutexName(exeDir)
+func acquireSingleInstance(gameRoot, offlineDir string, defaultPort int) (release func(), alreadyRunning bool) {
+	name := singleInstanceMutexName(gameRoot)
 	namePtr, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
 		return func() {}, false
@@ -66,11 +33,10 @@ func acquireSingleInstance(exeDir string, defaultPort int) (release func(), alre
 	}
 	if lastErr == errAlreadyExists {
 		_ = syscall.CloseHandle(syscall.Handle(h))
-		iniPath := filepath.Join(exeDir, "legeclo_offline.ini")
 		client := &http.Client{Timeout: 450 * time.Millisecond}
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			port := parsePortFromIni(iniPath, defaultPort)
+			port := resolveRunningInstancePort(gameRoot, offlineDir, defaultPort)
 			url := fmt.Sprintf("http://127.0.0.1:%d/console/api/focus", port)
 			resp, reqErr := client.Post(url, "application/json", strings.NewReader("{}"))
 			if reqErr == nil {

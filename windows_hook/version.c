@@ -158,12 +158,6 @@ static int wide_to_utf8(const wchar_t* src, char* dst, int dst_cnt) {
     return n - 1;
 }
 
-static FILE* fopen_utf8(const char* path, const wchar_t* mode) {
-    wchar_t wpath[1024];
-    if (!utf8_to_wide_path(path, wpath, 1024)) return NULL;
-    return _wfopen(wpath, mode);
-}
-
 void plat_log(const char* fmt, ...) {
     if (InterlockedCompareExchange(&g_log_shutting_down, 0, 0) != 0) return;
     AcquireSRWLockExclusive(&g_log_lock);
@@ -927,13 +921,41 @@ static int parse_valid_port_wide(const wchar_t* s) {
 static int join_base_dir_w(const wchar_t* rel, wchar_t* out, size_t out_cnt) {
     if (!out || out_cnt == 0) return 0;
     out[0] = L'\0';
-    if (!rel) return 0;
+    if (!rel || g_base_dir_w[0] == L'\0') return 0;
     size_t blen = wcslen(g_base_dir_w);
     size_t rlen = wcslen(rel);
     if (blen + rlen + 1 > out_cnt) return 0;
-    if (blen > 0) memcpy(out, g_base_dir_w, blen * sizeof(wchar_t));
+    memcpy(out, g_base_dir_w, blen * sizeof(wchar_t));
     memcpy(out + blen, rel, (rlen + 1) * sizeof(wchar_t));
     return 1;
+}
+
+static int is_regular_file_w(const wchar_t* path) {
+    if (!path || path[0] == L'\0') return 0;
+    DWORD attr = GetFileAttributesW(path);
+    return (attr != INVALID_FILE_ATTRIBUTES) && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static int has_offline_dir(void) {
+    wchar_t wdir[1024];
+    if (!join_base_dir_w(L"offline", wdir, 1024)) return 0;
+    DWORD attr = GetFileAttributesW(wdir);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+}
+
+static FILE* open_offline_ini_read(void) {
+    static const wchar_t* const cands[2] = {
+        L"offline\\legeclo_offline.ini",
+        L"legeclo_offline.ini"
+    };
+    wchar_t wini[1024];
+    for (int i = 0; i < 2; i++) {
+        if (join_base_dir_w(cands[i], wini, 1024) && is_regular_file_w(wini)) {
+            FILE* f = _wfopen(wini, L"r");
+            if (f) return f;
+        }
+    }
+    return NULL;
 }
 
 static int resolve_guard_port(int* out_from_env) {
@@ -948,32 +970,29 @@ static int resolve_guard_port(int* out_from_env) {
         }
     }
 
-    wchar_t wini[1024];
-    if (join_base_dir_w(L"legeclo_offline.ini", wini, 1024)) {
-        FILE* f = _wfopen(wini, L"r");
-        if (f) {
-            char line[1024];
-            int first = 1;
-            int found = 0;
-            while (fgets(line, sizeof(line), f)) {
-                const char* p = line;
-                if (first) {
-                    first = 0;
-                    if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
-                        p += 3;
-                    }
-                }
-                if (strncmp(p, "port=", 5) == 0) {
-                    int port = parse_valid_port_ascii(p + 5);
-                    if (port > 0) {
-                        found = port;
-                        break;
-                    }
+    FILE* f = open_offline_ini_read();
+    if (f) {
+        char line[1024];
+        int first = 1;
+        int found = 0;
+        while (fgets(line, sizeof(line), f)) {
+            const char* p = line;
+            if (first) {
+                first = 0;
+                if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+                    p += 3;
                 }
             }
-            fclose(f);
-            if (found > 0) return found;
+            if (strncmp(p, "port=", 5) == 0) {
+                int port = parse_valid_port_ascii(p + 5);
+                if (port > 0) {
+                    found = port;
+                    break;
+                }
+            }
         }
+        fclose(f);
+        if (found > 0) return found;
     }
     return 18590;
 }
@@ -986,42 +1005,50 @@ static void init_config(HMODULE self, int override_port) {
     g_hcfg.skip_opening_movie = 0;
 
     init_base_dir(self);
-    char log_path[1280];
-    snprintf(log_path, sizeof(log_path), "%slegeclo_hook.log", g_base_dir);
-    AcquireSRWLockExclusive(&g_log_lock);
-    if (!g_log_shutting_down) {
-        if (g_log) fclose(g_log);
-        g_log = fopen_utf8(log_path, L"w");
+    wchar_t wlog_path[1024];
+    const wchar_t* log_rel = has_offline_dir() ? L"offline\\legeclo_hook.log" : L"legeclo_hook.log";
+    if (join_base_dir_w(log_rel, wlog_path, 1024)) {
+        AcquireSRWLockExclusive(&g_log_lock);
+        if (!g_log_shutting_down) {
+            if (g_log) fclose(g_log);
+            g_log = _wfopen(wlog_path, L"w");
+        }
+        ReleaseSRWLockExclusive(&g_log_lock);
     }
-    ReleaseSRWLockExclusive(&g_log_lock);
 
     snprintf(g_hcfg.assets_root, sizeof(g_hcfg.assets_root), "%.500sassets", g_base_dir);
     snprintf(g_hcfg.archive_dir, sizeof(g_hcfg.archive_dir), "$LEGECLO_ARCHIVE_DIR");
     snprintf(g_hcfg.data_dir, sizeof(g_hcfg.data_dir), "$LEGECLO_OFFLINE_DIR");
 
-    char ini_path[1280];
-    snprintf(ini_path, sizeof(ini_path), "%slegeclo_offline.ini", g_base_dir);
-    FILE* f = fopen_utf8(ini_path, L"r");
+    FILE* f = open_offline_ini_read();
     if (f) {
         char line[1024];
+        int first = 1;
         while (fgets(line, sizeof(line), f)) {
-            char* nl = strpbrk(line, "\r\n");
+            char* p = line;
+            if (first) {
+                first = 0;
+                if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+                    p += 3;
+                }
+            }
+            char* nl = strpbrk(p, "\r\n");
             if (nl) *nl = '\0';
-            if (strncmp(line, "port=", 5) == 0) {
-                int p = atoi(line + 5);
-                if (p > 0 && p < 65536) g_hcfg.port = p;
-            } else if (strncmp(line, "lang=", 5) == 0) {
-                snprintf(g_hcfg.lang, sizeof(g_hcfg.lang), "%.31s", line + 5);
-            } else if (strncmp(line, "hide_red_dots=", 14) == 0) {
-                g_hcfg.hide_red_dots = atoi(line + 14);
-            } else if (strncmp(line, "skip_opening_movie=", 19) == 0) {
-                g_hcfg.skip_opening_movie = atoi(line + 19) ? 1 : 0;
-            } else if (strncmp(line, "assets_root=", 12) == 0) {
-                snprintf(g_hcfg.assets_root, sizeof(g_hcfg.assets_root), "%.511s", line + 12);
-            } else if (strncmp(line, "archive_dir=", 12) == 0) {
-                snprintf(g_hcfg.archive_dir, sizeof(g_hcfg.archive_dir), "%.511s", line + 12);
-            } else if (strncmp(line, "data_dir=", 9) == 0) {
-                snprintf(g_hcfg.data_dir, sizeof(g_hcfg.data_dir), "%.511s", line + 9);
+            if (strncmp(p, "port=", 5) == 0) {
+                int port_val = atoi(p + 5);
+                if (port_val > 0 && port_val < 65536) g_hcfg.port = port_val;
+            } else if (strncmp(p, "lang=", 5) == 0) {
+                snprintf(g_hcfg.lang, sizeof(g_hcfg.lang), "%.31s", p + 5);
+            } else if (strncmp(p, "hide_red_dots=", 14) == 0) {
+                g_hcfg.hide_red_dots = atoi(p + 14);
+            } else if (strncmp(p, "skip_opening_movie=", 19) == 0) {
+                g_hcfg.skip_opening_movie = atoi(p + 19) ? 1 : 0;
+            } else if (strncmp(p, "assets_root=", 12) == 0) {
+                snprintf(g_hcfg.assets_root, sizeof(g_hcfg.assets_root), "%.511s", p + 12);
+            } else if (strncmp(p, "archive_dir=", 12) == 0) {
+                snprintf(g_hcfg.archive_dir, sizeof(g_hcfg.archive_dir), "%.511s", p + 12);
+            } else if (strncmp(p, "data_dir=", 9) == 0) {
+                snprintf(g_hcfg.data_dir, sizeof(g_hcfg.data_dir), "%.511s", p + 9);
             }
         }
         fclose(f);
@@ -1256,11 +1283,24 @@ static void handle_unauthorized_launch(int port) {
         ExitProcess(0);
     }
 
-    // Step B: Launch <g_base_dir>\LegecloOffline.exe if present; otherwise show localized error
+    // Step B: Launch <g_base_dir>\offline\LegecloOffline.exe (fallback: <g_base_dir>\LegecloOffline.exe);
+    // otherwise show localized error
+    static const wchar_t* const launcher_cands[2] = {
+        L"offline\\LegecloOffline.exe",
+        L"LegecloOffline.exe"
+    };
     wchar_t launcher_exe[1024];
-    int has_path = join_base_dir_w(L"LegecloOffline.exe", launcher_exe, 1024);
-    DWORD attr = has_path ? GetFileAttributesW(launcher_exe) : INVALID_FILE_ATTRIBUTES;
-    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    launcher_exe[0] = L'\0';
+    const wchar_t* launcher_label = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (join_base_dir_w(launcher_cands[i], launcher_exe, 1024) && is_regular_file_w(launcher_exe)) {
+            launcher_label = launcher_cands[i];
+            break;
+        }
+        launcher_exe[0] = L'\0';
+    }
+
+    if (launcher_label) {
         wchar_t cmdline[1040];
         size_t plen = wcslen(launcher_exe);
         LPWSTR lp_cmd = NULL;
@@ -1290,17 +1330,17 @@ static void handle_unauthorized_launch(int port) {
             WORD sub = SUBLANGID(lid);
             if (sub == SUBLANG_CHINESE_SIMPLIFIED || sub == SUBLANG_CHINESE_SINGAPORE) {
                 swprintf(err_msg, 256,
-                         L"\x65e0\x6cd5\x542f\x52a8 LegecloOffline.exe\xff0c\x8bf7\x624b\x52a8\x8fd0\x884c LegecloOffline.exe\xff08\x9519\x8bef\x7801\xff1a%lu\xff09\x3002",
-                         (unsigned long)err);
+                         L"\x65e0\x6cd5\x542f\x52a8 %ls\xff0c\x8bf7\x624b\x52a8\x8fd0\x884c %ls\xff08\x9519\x8bef\x7801\xff1a%lu\xff09\x3002",
+                         launcher_label, launcher_label, (unsigned long)err);
             } else {
                 swprintf(err_msg, 256,
-                         L"\x7121\x6cd5\x555f\x52d5 LegecloOffline.exe\xff0c\x8acb\x624b\x52d5\x57f7\x884c LegecloOffline.exe\xff08\x932f\x8aa4\x78bc\xff1a%lu\xff09\x3002",
-                         (unsigned long)err);
+                         L"\x7121\x6cd5\x555f\x52d5 %ls\xff0c\x8acb\x624b\x52d5\x57f7\x884c %ls\xff08\x932f\x8aa4\x78bc\xff1a%lu\xff09\x3002",
+                         launcher_label, launcher_label, (unsigned long)err);
             }
         } else {
             swprintf(err_msg, 256,
-                     L"Failed to launch LegecloOffline.exe (error %lu). Please run LegecloOffline.exe directly.",
-                     (unsigned long)err);
+                     L"Failed to launch %ls (error %lu). Please run %ls directly.",
+                     launcher_label, (unsigned long)err, launcher_label);
         }
         show_guard_error_box(err_msg);
         ExitProcess(1);
@@ -1311,14 +1351,14 @@ static void handle_unauthorized_launch(int port) {
         WORD sub = SUBLANGID(lid);
         if (sub == SUBLANG_CHINESE_SIMPLIFIED || sub == SUBLANG_CHINESE_SINGAPORE) {
             show_guard_error_box(
-                L"\x627e\x4e0d\x5230 LegecloOffline.exe\xff0c\x8bf7\x786e\x8ba4\x5df2\x5b8c\x6574\x89e3\x538b\x79bb\x7ebf\x7248\x6587\x4ef6\x540e\xff0c\x518d\x4ece LegecloOffline.exe \x542f\x52a8\x6e38\x620f\x3002");
+                L"\x627e\x4e0d\x5230 offline\\LegecloOffline.exe\xff0c\x8bf7\x786e\x8ba4\x5df2\x5b8c\x6574\x89e3\x538b\x79bb\x7ebf\x7248\x6587\x4ef6\x540e\xff0c\x518d\x4ece offline\\LegecloOffline.exe \x542f\x52a8\x6e38\x620f\x3002");
         } else {
             show_guard_error_box(
-                L"\x627e\x4e0d\x5230 LegecloOffline.exe\xff0c\x8acb\x78ba\x8a8d\x5df2\x5b8c\x6574\x89e3\x58d3\x7e2e\x96e2\x7dda\x7248\x6a94\x6848\x5f8c\xff0c\x518d\x5f9e LegecloOffline.exe \x555f\x52d5\x904a\x6232\x3002");
+                L"\x627e\x4e0d\x5230 offline\\LegecloOffline.exe\xff0c\x8acb\x78ba\x8a8d\x5df2\x5b8c\x6574\x89e3\x58d3\x7e2e\x96e2\x7dda\x7248\x6a94\x6848\x5f8c\xff0c\x518d\x5f9e offline\\LegecloOffline.exe \x555f\x52d5\x904a\x6232\x3002");
         }
     } else {
         show_guard_error_box(
-            L"LegecloOffline.exe was not found. Please make sure the offline package is fully extracted and launch the game via LegecloOffline.exe.");
+            L"offline\\LegecloOffline.exe was not found. Please make sure the offline package is fully extracted and launch the game via offline\\LegecloOffline.exe.");
     }
     ExitProcess(1);
 }

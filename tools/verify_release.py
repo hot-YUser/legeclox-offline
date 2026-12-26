@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -92,14 +93,60 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _verify_gui_pe_with_icon(pe_path: Path):
+    """Verify pe_path is a valid Windows GUI PE (Subsystem == 2) containing RT_GROUP_ICON."""
+    data = pe_path.read_bytes()
+    assert len(data) > 0x100 and data[:2] == b"MZ", f"Invalid MZ header in {pe_path}"
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    assert pe_off + 24 < len(data) and data[pe_off : pe_off + 4] == b"PE\x00\x00", f"Invalid PE signature in {pe_path}"
+    num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    assert magic in (0x10B, 0x20B), f"Unsupported PE optional magic 0x{magic:x} in {pe_path}"
+    subsys = struct.unpack_from("<H", data, opt_off + 68)[0]
+    assert subsys == 2, f"Expected Windows GUI subsystem (2) in {pe_path}, got {subsys}"
+
+    dd_off = opt_off + (112 if magic == 0x20B else 96)
+    rsrc_rva, rsrc_sz = struct.unpack_from("<II", data, dd_off + 2 * 8)
+    assert rsrc_rva != 0 and rsrc_sz != 0, f"Missing .rsrc directory in {pe_path}"
+
+    sec_off = opt_off + opt_sz
+    sections = []
+    for i in range(num_sec):
+        o = sec_off + i * 40
+        vsz, vrva, rsz, rptr = struct.unpack_from("<IIII", data, o + 8)
+        sections.append((vrva, vsz, rptr, rsz))
+
+    def rva_to_off(rva: int) -> int:
+        for vrva, vsz, rptr, rsz in sections:
+            if vrva <= rva < vrva + max(vsz, rsz):
+                return rptr + (rva - vrva)
+        raise AssertionError(f"RVA 0x{rva:x} outside sections in {pe_path}")
+
+    rsrc_base = rva_to_off(rsrc_rva)
+    n_named, n_id = struct.unpack_from("<HH", data, rsrc_base + 12)
+    has_group_icon = False
+    for i in range(n_named + n_id):
+        eid, eo = struct.unpack_from("<II", data, rsrc_base + 16 + i * 8)
+        if eid == 14 and bool(eo & 0x80000000):
+            has_group_icon = True
+            break
+    assert has_group_icon, f"Missing RT_GROUP_ICON resource in {pe_path}"
+
+
 def _purge_win_dir_residuals(win_dir: Path):
     win_data = win_dir / "legeclox_cl_Data"
+    offline_dir = win_dir / "offline"
     for stale in (
         win_dir / "legeclo_offline.ini",
         win_dir / "legeclo_hook.log",
         win_dir / "legeclo_launcher.log",
         win_dir / "save_data",
         win_dir / "legeclox_cl.exe.WebView2",
+        offline_dir / "legeclo_offline.ini",
+        offline_dir / "legeclo_launcher.log",
+        offline_dir / "legeclo_hook.log",
         win_data / "resource",
         win_data / "cache",
         win_data / "PlayerPrefs",
@@ -324,23 +371,34 @@ def verify_assets_and_fonts():
             p = Path(root) / name
             assert not p.is_symlink(), f"Symlink/NTFS Junction forbidden in portable Windows bundle: {p}"
     win_data = win_dir / "legeclox_cl_Data"
+    offline_dir = win_dir / "offline"
     for forbidden_dirty in (
+        win_dir / "LegecloOffline.exe",
+        win_dir / "core_data.zip",
         win_dir / "legeclo_offline.ini",
         win_dir / "legeclo_hook.log",
         win_dir / "legeclo_launcher.log",
         win_dir / "save_data",
+        win_dir / "assets",
+        win_dir / "user_data",
         win_dir / "legeclox_cl.exe.WebView2",
+        offline_dir / "legeclo_offline.ini",
+        offline_dir / "legeclo_launcher.log",
+        offline_dir / "legeclo_hook.log",
         win_data / "resource",
         win_data / "cache",
         win_data / "PlayerPrefs",
         win_data / "user_data",
     ):
         assert not forbidden_dirty.exists(), f"Dirty residual artifact forbidden in Windows release dir: {forbidden_dirty}"
+    for p in win_dir.iterdir():
+        if p.is_file() and p.name.lower().endswith(".exe") and "setup" in p.name.lower():
+            raise AssertionError(f"Setup executable forbidden in Windows release dir root: {p}")
     for req_file in (
-        win_dir / "LegecloOffline.exe",
+        offline_dir / "LegecloOffline.exe",
+        offline_dir / "core_data.zip",
         win_dir / "legeclox_cl.exe",
         win_dir / "version.dll",
-        win_dir / "core_data.zip",
         win_data / "data.unity3d",
         win_data / "il2cpp_data" / "Metadata" / "global-metadata.dat",
         win_data / "Resources" / "unity default resources",
@@ -366,10 +424,42 @@ def verify_assets_and_fonts():
     assert list((win_data / "Plugins" / "x86_64").glob("*.dll")), "Missing Windows x86_64 native plugins"
     assert any((win_data / "StreamingAssets").rglob("*")), "Empty Windows StreamingAssets directory"
 
+    # Verify isolated Windows release deliverables: portable ZIP + Inno Setup installer EXE
+    portable_zip = REPO / "out" / "legeclo-v6.0.0-win64-portable.zip"
+    assert portable_zip.is_file() and portable_zip.stat().st_size > 50_000_000, f"Missing/invalid portable ZIP: {portable_zip}"
+    with zipfile.ZipFile(portable_zip, "r") as zport:
+        pnames = zport.namelist()
+        pnames_set = set(pnames)
+        prefix = "legeclo-v6.0.0-win64/"
+        assert pnames and all(n.startswith(prefix) for n in pnames), (
+            f"Portable ZIP entries must all be wrapped under {prefix}"
+        )
+        for req_entry in (
+            f"{prefix}legeclox_cl.exe",
+            f"{prefix}version.dll",
+            f"{prefix}offline/LegecloOffline.exe",
+            f"{prefix}offline/core_data.zip",
+        ):
+            assert req_entry in pnames_set, f"Portable ZIP missing required entry: {req_entry}"
+        for forbidden_entry in (
+            f"{prefix}LegecloOffline.exe",
+            f"{prefix}core_data.zip",
+        ):
+            assert forbidden_entry not in pnames_set, f"Portable ZIP contains legacy root entry: {forbidden_entry}"
+        for n in pnames:
+            base = n.rsplit("/", 1)[-1].lower()
+            assert not (base.endswith(".exe") and "setup" in base), f"Portable ZIP must not contain setup exe: {n}"
+            assert not base.endswith(".log"), f"Portable ZIP must not contain .log file: {n}"
+            assert not base.endswith(".ini"), f"Portable ZIP must not contain .ini file: {n}"
+
+    setup_exe = REPO / "out" / "legeclo-v6.0.0-win64-setup.exe"
+    assert setup_exe.is_file() and setup_exe.stat().st_size > 50_000_000, f"Missing/invalid Windows installer: {setup_exe}"
+    _verify_gui_pe_with_icon(setup_exe)
+
     # Cross-check core_data.zip against shipped APK assets/ (decompressed SHA-256 parity)
     apk_ref = REPO / "out" / "legeclo-v6.0.0-arm64.apk"
     if apk_ref.is_file():
-        with zipfile.ZipFile(win_dir / "core_data.zip", "r") as zwin, zipfile.ZipFile(apk_ref, "r") as zapk:
+        with zipfile.ZipFile(offline_dir / "core_data.zip", "r") as zwin, zipfile.ZipFile(apk_ref, "r") as zapk:
             w_names = set(zwin.namelist())
             a_names = {n[len("assets/"):] for n in zapk.namelist() if n.startswith("assets/")}
             for prefix in ("offline_master/", "offline_misc/", "offline_notification/", "offline_locales/"):
@@ -439,8 +529,8 @@ def verify_zero_self_translation():
 
 
 def verify_live_http_api():
-    print("[4/6] Verifying live HTTP server (LegecloOffline.exe) API suite...")
-    exe = REPO / "out" / "windows_v6.0.0" / "LegecloOffline.exe"
+    print("[4/6] Verifying live HTTP server (offline/LegecloOffline.exe) API suite...")
+    exe = REPO / "out" / "windows_v6.0.0" / "offline" / "LegecloOffline.exe"
     assert exe.is_file(), f"Missing {exe}"
     port = 18599
     tmp_save = REPO / "out" / "_verify_tmp_save"
@@ -767,11 +857,13 @@ def verify_standalone_zero_arg():
     proc = None
     base = None
     try:
-        shutil.copy2(src_win / "LegecloOffline.exe", stage / "LegecloOffline.exe")
-        shutil.copy2(src_win / "core_data.zip", stage / "core_data.zip")
+        stage_offline = stage / "offline"
+        stage_offline.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_win / "offline" / "LegecloOffline.exe", stage_offline / "LegecloOffline.exe")
+        shutil.copy2(src_win / "offline" / "core_data.zip", stage_offline / "core_data.zip")
         port = 18598
         proc = subprocess.Popen(
-            [str(stage / "LegecloOffline.exe"), "-port", str(port), "-no-browser"],
+            [str(stage_offline / "LegecloOffline.exe"), "-port", str(port), "-no-browser"],
             cwd=str(stage),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Build portable, zero-junction Legend Clover X v6.0.0 Windows x64 bundle."""
+"""Build portable & Inno Setup installer Legend Clover X v6.0.0 Windows x64 bundles."""
+
+from __future__ import annotations
 
 import argparse
 import gzip
@@ -14,7 +16,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 ARCHIVE = Path(os.environ.get("LEGECLO_ARCHIVE", "$LEGECLO_ARCHIVE_DIR"))
 PC_SRC = ARCHIVE / "pc_jp" / "legeclox_cl"
-OUT_DIR = REPO / "out" / "windows_v6.0.0"
+APP_VERSION = "6.0.0"
+OUT_DIR = REPO / "out" / f"windows_v{APP_VERSION}"
 LINUX_GO = Path("$LEGECLO_TOOLS_ROOT/go/bin/go")
 
 
@@ -137,8 +140,8 @@ def _extract_group_icon_to_ico(pe_path: Path, out_ico: Path, group_id: int = 103
     return len(entries)
 
 
-def build_launcher_syso(out_dir: Path) -> Path:
-    """Extract official icon from legeclox_cl.exe and compile rsrc_windows_amd64.syso via windres."""
+def extract_official_icon(out_dir: Path, out_ico: Path) -> Path:
+    """Extract official multi-size .ico from legeclox_cl.exe."""
     icon_src = None
     for cand in (PC_SRC / "legeclox_cl.exe", out_dir / "legeclox_cl.exe", OUT_DIR / "legeclox_cl.exe"):
         if cand.is_file():
@@ -146,17 +149,26 @@ def build_launcher_syso(out_dir: Path) -> Path:
             break
     if icon_src is None:
         raise RuntimeError("Cannot find legeclox_cl.exe to extract official icon")
+    cnt = _extract_group_icon_to_ico(icon_src, out_ico, group_id=103)
+    print(f"[win] Extracted {cnt} icon image(s) from {icon_src} -> {out_ico} ({out_ico.stat().st_size:,} B)", flush=True)
+    return out_ico
 
-    tmp_dir = REPO / "out" / ".win_rsrc_tmp"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+def build_launcher_syso(out_dir: Path, tmp_dir: Path | None = None, ico_path: Path | None = None) -> Path:
+    """Extract official icon from legeclox_cl.exe and compile rsrc_windows_amd64.syso via windres."""
+    owns_tmp = tmp_dir is None
+    if tmp_dir is None:
+        tmp_dir = REPO / "out" / ".win_rsrc_tmp"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     syso_path = REPO / "cmd" / "win_launcher" / "rsrc_windows_amd64.syso"
     try:
-        ico_path = tmp_dir / "legeclo.ico"
-        cnt = _extract_group_icon_to_ico(icon_src, ico_path, group_id=103)
-        print(f"[win] Extracted {cnt} icon image(s) from {icon_src} -> {ico_path} ({ico_path.stat().st_size:,} B)", flush=True)
+        if ico_path is None:
+            ico_path = tmp_dir / "legeclo.ico"
+        if not ico_path.is_file():
+            extract_official_icon(out_dir, ico_path)
 
         manifest_path = tmp_dir / "launcher.manifest"
         manifest_path.write_text(
@@ -229,12 +241,18 @@ def build_launcher_syso(out_dir: Path) -> Path:
         print(f"[win] Compiled {syso_path} ({syso_path.stat().st_size:,} B)", flush=True)
         return syso_path
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if owns_tmp:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def build_launcher_exe(out_exe: Path):
+def build_launcher_exe(
+    out_exe: Path,
+    out_dir: Path | None = None,
+    tmp_dir: Path | None = None,
+    ico_path: Path | None = None,
+):
     out_exe.parent.mkdir(parents=True, exist_ok=True)
-    build_launcher_syso(out_exe.parent)
+    build_launcher_syso(out_dir or out_exe.parent, tmp_dir=tmp_dir, ico_path=ico_path)
     env = os.environ.copy()
     env["CGO_ENABLED"] = "0"
     env["GOOS"] = "windows"
@@ -367,6 +385,44 @@ def _safe_copy_file(src: Path, dst: Path):
     shutil.copy2(src, dst)
 
 
+def _purge_stale_files(out_dir: Path):
+    """Clean legacy root-level offline binaries, setups, logs, ini, and runtime caches."""
+    dst_data = out_dir / "legeclox_cl_Data"
+    offline_dir = out_dir / "offline"
+    for stale in (
+        dst_data / "cache",
+        dst_data / "PlayerPrefs",
+        dst_data / "user_data",
+        dst_data / "resource",
+        out_dir / "legeclox_cl.exe.WebView2",
+        out_dir / "save_data",
+        out_dir / "user_data",
+        out_dir / "LegecloOffline.exe",
+        out_dir / "core_data.zip",
+        out_dir / "legeclo_hook.log",
+        out_dir / "legeclo_launcher.log",
+        out_dir / "legeclo_offline.ini",
+        offline_dir / "legeclo_hook.log",
+        offline_dir / "legeclo_launcher.log",
+        offline_dir / "legeclo_offline.ini",
+    ):
+        if stale.is_dir():
+            shutil.rmtree(stale, ignore_errors=True)
+        elif stale.is_file():
+            stale.unlink()
+
+    # Remove any stray *setup*.exe or *.log files at root or offline/
+    for scan_dir in (out_dir, offline_dir):
+        if not scan_dir.is_dir():
+            continue
+        for p in list(scan_dir.iterdir()):
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if (low.endswith(".exe") and "setup" in low) or low.endswith(".log"):
+                p.unlink()
+
+
 def sync_runtime_files(out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
     # Top-level game binaries (never hard-linked to archive)
@@ -400,22 +456,7 @@ def sync_runtime_files(out_dir: Path):
         if not dst_sub.is_dir():
             shutil.copytree(src_data / sub, dst_sub, symlinks=False)
 
-    # Purge any leftover test caches, WebView2 profiles, resource overlays, ini, or saves in staging output
-    for stale in (
-        dst_data / "cache",
-        dst_data / "PlayerPrefs",
-        dst_data / "user_data",
-        dst_data / "resource",
-        out_dir / "legeclox_cl.exe.WebView2",
-        out_dir / "save_data",
-        out_dir / "legeclo_hook.log",
-        out_dir / "legeclo_launcher.log",
-        out_dir / "legeclo_offline.ini",
-    ):
-        if stale.is_dir():
-            shutil.rmtree(stale, ignore_errors=True)
-        elif stale.is_file():
-            stale.unlink()
+    _purge_stale_files(out_dir)
 
     # Ensure zero symlinks / NTFS junctions anywhere
     for root, dirs, files in os.walk(out_dir, followlinks=False):
@@ -425,24 +466,190 @@ def sync_runtime_files(out_dir: Path):
                 raise RuntimeError(f"Symlink/Junction detected in Windows bundle: {p}")
 
 
+def _to_win_path(path: Path) -> str:
+    if os.name == "posix":
+        return subprocess.check_output(
+            ["wslpath", "-w", str(path.resolve())],
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+        ).decode("utf-8").strip()
+    return str(path.resolve())
+
+
+def _find_iscc() -> Path:
+    """Locate Inno Setup 6 ISCC.exe on Windows host or via WSL interop."""
+    env_iscc = os.environ.get("INNO_ISCC")
+    if env_iscc:
+        p = Path(env_iscc)
+        if p.is_file():
+            return p
+
+    for cand_name in ("ISCC.exe", "iscc.exe"):
+        found = shutil.which(cand_name)
+        if found:
+            return Path(found)
+
+    candidates: list[Path] = []
+    if os.name == "posix":
+        try:
+            res = subprocess.run(
+                ["cmd.exe", "/c", "echo %LOCALAPPDATA%"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            win_local = res.stdout.strip()
+            if win_local and "%LOCALAPPDATA%" not in win_local:
+                wsl_local = subprocess.check_output(
+                    ["wslpath", "-u", win_local],
+                    stdin=subprocess.DEVNULL,
+                    timeout=15,
+                ).decode("utf-8").strip()
+                candidates.append(Path(wsl_local) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+        except Exception:
+            pass
+        candidates.extend(sorted(Path("/mnt/c/Users").glob("*/AppData/Local/Programs/Inno Setup 6/ISCC.exe")))
+        candidates.append(Path("/mnt/c/Program Files (x86)/Inno Setup 6/ISCC.exe"))
+        candidates.append(Path("/mnt/c/Program Files/Inno Setup 6/ISCC.exe"))
+    else:
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+        candidates.append(Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"))
+        candidates.append(Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"))
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+
+    raise RuntimeError(
+        "Inno Setup 6 compiler (ISCC.exe) not found. Install Inno Setup 6 or set INNO_ISCC."
+    )
+
+
+def build_portable_zip(out_dir: Path, out_zip: Path, top_folder: str) -> Path:
+    """Pack deterministic, clean portable ZIP wrapped under a single top-level directory."""
+    _purge_stale_files(out_dir)
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = out_zip.with_suffix(".zip.tmp")
+    if tmp_zip.exists():
+        tmp_zip.unlink()
+
+    files_to_pack: list[tuple[Path, str]] = []
+    for root, dirs, files in os.walk(out_dir, followlinks=False):
+        dirs.sort()
+        files.sort()
+        root_p = Path(root)
+        for fn in files:
+            fp = root_p / fn
+            if fp.is_symlink():
+                raise RuntimeError(f"Symlink forbidden in portable ZIP: {fp}")
+            rel = fp.relative_to(out_dir).as_posix()
+            low_name = fn.lower()
+            if (low_name.endswith(".exe") and "setup" in low_name) or low_name.endswith((".log", ".ini", ".tmp")):
+                raise RuntimeError(f"Forbidden artifact found in portable staging dir: {rel}")
+            if rel in ("LegecloOffline.exe", "core_data.zip"):
+                raise RuntimeError(f"Legacy root-level offline file forbidden in portable staging dir: {rel}")
+            files_to_pack.append((fp, f"{top_folder}/{rel}"))
+
+    files_to_pack.sort(key=lambda item: item[1])
+
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for fp, arcname in files_to_pack:
+                zf.write(fp, arcname, compress_type=zipfile.ZIP_DEFLATED)
+        tmp_zip.replace(out_zip)
+    finally:
+        if tmp_zip.exists():
+            tmp_zip.unlink()
+
+    print(f"[win] Packed portable ZIP {out_zip} ({out_zip.stat().st_size:,} B, {len(files_to_pack)} files)", flush=True)
+    return out_zip
+
+
+def build_windows_installer(
+    out_dir: Path,
+    installer_out_dir: Path,
+    ico_path: Path,
+    version: str = APP_VERSION,
+) -> Path:
+    """Compile Inno Setup 6 Windows x64 installer (legeclo-v<ver>-win64-setup.exe)."""
+    _purge_stale_files(out_dir)
+    iscc = _find_iscc()
+    iss_path = REPO / "tools" / "windows_installer.iss"
+    if not iss_path.is_file():
+        raise RuntimeError(f"Missing Inno Setup script: {iss_path}")
+    if not ico_path.is_file():
+        raise RuntimeError(f"Missing official icon file for installer: {ico_path}")
+
+    installer_out_dir.mkdir(parents=True, exist_ok=True)
+    base_name = f"legeclo-v{version}-win64-setup"
+    setup_exe = installer_out_dir / f"{base_name}.exe"
+
+    cmd = [
+        str(iscc),
+        f"/DAppVersion={version}",
+        f"/DSourceDir={_to_win_path(out_dir)}",
+        f"/DOutputDir={_to_win_path(installer_out_dir)}",
+        f"/DOutputBaseName={base_name}",
+        f"/DIconFile={_to_win_path(ico_path)}",
+        _to_win_path(iss_path),
+    ]
+    run(cmd, timeout=300)
+    assert setup_exe.is_file() and setup_exe.stat().st_size > 1_000_000, f"Invalid installer output: {setup_exe}"
+    print(f"[win] Built Inno Setup installer {setup_exe} ({setup_exe.stat().st_size:,} B)", flush=True)
+    return setup_exe
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-dll", action="store_true")
     ap.add_argument("--launcher-only", action="store_true")
+    ap.add_argument("--skip-zip", action="store_true")
+    ap.add_argument("--skip-installer", action="store_true")
     ap.add_argument("--out", default=str(OUT_DIR))
     args = ap.parse_args()
 
     out_dir = Path(args.out)
-    if args.launcher_only:
-        build_launcher_exe(out_dir / "LegecloOffline.exe")
-        print(f"[win] Launcher ready at {out_dir / 'LegecloOffline.exe'}", flush=True)
-        return
-    if not args.skip_dll:
-        build_version_dll()
-    build_launcher_exe(out_dir / "LegecloOffline.exe")
-    build_core_data_zip(out_dir / "core_data.zip")
-    sync_runtime_files(out_dir)
-    print(f"[win] Portable Windows x64 v6.0.0 bundle ready at {out_dir}", flush=True)
+    offline_dir = out_dir / "offline"
+    tmp_dir = REPO / "out" / ".win_rsrc_tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        ico_path = tmp_dir / "legeclo.ico"
+        if args.launcher_only:
+            build_launcher_exe(offline_dir / "LegecloOffline.exe", out_dir=out_dir, tmp_dir=tmp_dir, ico_path=ico_path)
+            legacy_root_exe = out_dir / "LegecloOffline.exe"
+            if legacy_root_exe.is_file():
+                legacy_root_exe.unlink()
+            print(f"[win] Launcher ready at {offline_dir / 'LegecloOffline.exe'}", flush=True)
+            return
+
+        if not args.skip_dll:
+            build_version_dll()
+
+        extract_official_icon(out_dir, ico_path)
+        build_launcher_exe(offline_dir / "LegecloOffline.exe", out_dir=out_dir, tmp_dir=tmp_dir, ico_path=ico_path)
+        build_core_data_zip(offline_dir / "core_data.zip")
+        sync_runtime_files(out_dir)
+
+        if not args.skip_zip:
+            portable_zip = out_dir.parent / f"legeclo-v{APP_VERSION}-win64-portable.zip"
+            build_portable_zip(out_dir, portable_zip, f"legeclo-v{APP_VERSION}-win64")
+        else:
+            print("[win] Skipped portable ZIP packaging (--skip-zip)", flush=True)
+
+        if not args.skip_installer:
+            build_windows_installer(out_dir, out_dir.parent, ico_path, version=APP_VERSION)
+        else:
+            print("[win] Skipped Inno Setup installer build (--skip-installer)", flush=True)
+
+        print(f"[win] Windows x64 v{APP_VERSION} release artifacts ready under {out_dir.parent}", flush=True)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

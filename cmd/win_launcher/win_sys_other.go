@@ -42,7 +42,7 @@ func openDirInExplorer(dir string) error {
 	return errors.New("explorer.exe is only available on Windows")
 }
 
-func acquireSingleInstance(exeDir string, defaultPort int) (release func(), alreadyRunning bool) {
+func acquireSingleInstance(gameRoot, offlineDir string, defaultPort int) (release func(), alreadyRunning bool) {
 	return func() {}, false
 }
 

@@ -162,7 +162,8 @@ type Options struct {
 	SysConsoleLang    string // optional system default console language
 	WebView2Ready     *bool  // optional Windows WebView2 Runtime availability (Android always true)
 	EmbeddedWebView   bool   // true when hosted inside native desktop WebView2 window
-	ExeDir            string // directory containing LegecloOffline.exe (Windows)
+	ExeDir            string // game root directory (Windows)
+	OfflineDir        string // optional directory for runtime hook config legeclo_offline.ini (defaults to GameExe/ExeDir)
 	OnOpenDir         func(dir string) error
 	OnShutdown        func()
 	OnGameStarted     func(pid int)
@@ -184,7 +185,8 @@ type GameState struct {
 	LocalResDir       string // writable local resource dir for root manifest
 	ClientResourceDir string // writable local resource dir for stale overlay cache purge
 	GameExe           string // path to legeclox_cl.exe (Windows only)
-	ExeDir            string // directory containing LegecloOffline.exe (Windows only)
+	ExeDir            string // game root directory (Windows only)
+	OfflineDir        string // optional directory for runtime hook config legeclo_offline.ini (Windows only)
 	Port              int
 	SysConsoleLang    string // OS/device default console locale ("zh-TW", "ja", "en", "zh-CN")
 	WebView2Ready     bool
@@ -311,6 +313,7 @@ func NewGameState(opts Options) (*GameState, error) {
 		ClientResourceDir: clientResDir,
 		GameExe:           opts.GameExe,
 		ExeDir:            exeDir,
+		OfflineDir:        strings.TrimSpace(opts.OfflineDir),
 		Port:              opts.Port,
 		SysConsoleLang:    sysCL,
 		WebView2Ready:     wv2Ready,
@@ -799,17 +802,37 @@ func (gs *GameState) validDataDir() string {
 	return ""
 }
 
-func (gs *GameState) writeHookIniLocked() {
-	dir := ""
-	if gs.GameExe != "" {
-		dir = filepath.Dir(gs.GameExe)
-	} else if gs.ExeDir != "" {
-		dir = gs.ExeDir
+func (gs *GameState) hookIniPathLocked() string {
+	dir := strings.TrimSpace(gs.OfflineDir)
+	if dir == "" {
+		if gs.GameExe != "" {
+			dir = filepath.Dir(gs.GameExe)
+		} else if gs.ExeDir != "" {
+			dir = gs.ExeDir
+		}
 	}
 	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "legeclo_offline.ini")
+}
+
+// HookIniPath returns the resolved path where legeclo_offline.ini is written.
+func (gs *GameState) HookIniPath() string {
+	gs.mu.RLock()
+	defer gs.mu.RUnlock()
+	return gs.hookIniPathLocked()
+}
+
+func (gs *GameState) writeHookIniLocked() {
+	iniPath := gs.hookIniPathLocked()
+	if iniPath == "" {
 		return
 	}
-	iniPath := filepath.Join(dir, "legeclo_offline.ini")
+	if err := os.MkdirAll(filepath.Dir(iniPath), 0o755); err != nil {
+		log.Printf("[offline_core] WARN writeHookIni mkdir(%s) failed: %v", filepath.Dir(iniPath), err)
+		return
+	}
 	dataDir := gs.validDataDir()
 	content := fmt.Sprintf(
 		"port=%d\nlang=%s\nhide_red_dots=%d\nskip_opening_movie=%d\nassets_root=%s\narchive_dir=%s\ndata_dir=%s\n",
