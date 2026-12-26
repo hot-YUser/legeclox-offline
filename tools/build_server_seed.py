@@ -491,6 +491,91 @@ def initial_star_for_rarity(rarity):
     return 1
 
 
+def parse_cost_items(raw):
+    """Parse official multi-line 'Item:Item_Currency_Goldx2000' / 'ITEM:...' strings."""
+    out = []
+    if not raw:
+        return out
+    for line in str(raw).splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if ":" in s:
+            s = s.split(":", 1)[1].strip()
+        if "x" in s:
+            iid, cnt_s = s.rsplit("x", 1)
+            iid = iid.strip()
+            cnt = safe_int(cnt_s, 0)
+            if iid and cnt > 0:
+                out.append({"item_id": iid, "count": cnt})
+        else:
+            out.append({"item_id": s, "count": 1})
+    return out
+
+
+def initial_equip_star_for_rarity(rarity, ground_rule_map):
+    # Official EquipmentUseCase.GetEquipmentDefaultBreakLimitCount (Assembly-CSharp__88.cpp)
+    # reads GroundRule StarInitialCountOfRarity_Equipment_{N,R,SR,SSR,UR} -> 1,1,1,2,2.
+    key_map = {
+        1: ("StarInitialCountOfRarity_Equipment_N", 1),
+        2: ("StarInitialCountOfRarity_Equipment_R", 1),
+        3: ("StarInitialCountOfRarity_Equipment_SR", 1),
+        4: ("StarInitialCountOfRarity_Equipment_SSR", 2),
+        5: ("StarInitialCountOfRarity_Equipment_UR", 2),
+    }
+    gkey, default_v = key_map.get(int(rarity), ("StarInitialCountOfRarity_Equipment_R", 1))
+    return safe_int(ground_rule_map.get(gkey), default_v)
+
+
+def calc_equip_status_at_level(meta, lv, include_pmatk=True):
+    """Exact official JP 5.1.0 Equipment/Amulet status formula from EquipmentUseCase_GetDefaultStatus.
+
+    StatusType mapping (Assembly-CSharp__88.cpp:18179-18290):
+      1=Hp, 2=PhysicalAttack, 3=PhysicalDefence, 4=MagicalAttack, 5=MagicalDefence,
+      6=Technique, 7=unused, 8=PhysicalAttack+MagicalAttack, 9=PhysicalDefence+MagicalDefence.
+    Value = InitStatus + (lv - 1) * UpStatus, summed across Status1 & Status2, rounded half-up.
+    """
+    vals = [0.0] * 6
+    dlv = max(0, int(lv) - 1)
+    for st_k, init_k, up_k in (
+        ("status_type_1", "init_status_1", "up_status_1"),
+        ("status_type_2", "init_status_2", "up_status_2"),
+    ):
+        st = safe_int(meta.get(st_k), 0)
+        v = safe_float(meta.get(init_k), 0.0) + dlv * safe_float(meta.get(up_k), 0.0)
+        if v == 0.0:
+            continue
+        if st == 1:
+            vals[0] += v
+        elif st == 2:
+            vals[1] += v
+        elif st == 3:
+            vals[2] += v
+        elif st == 4:
+            vals[3] += v
+        elif st == 5:
+            vals[4] += v
+        elif st == 6:
+            vals[5] += v
+        elif st == 8:
+            vals[1] += v
+            vals[3] += v
+        elif st == 9:
+            vals[2] += v
+            vals[4] += v
+    block = {
+        "Hp": half_up(vals[0]),
+        "PhysicalAttack": half_up(vals[1]),
+        "PhysicalDefence": half_up(vals[2]),
+        "MagicalAttack": half_up(vals[3]),
+        "MagicalDefence": half_up(vals[4]),
+        "Technique": half_up(vals[5]),
+    }
+    if include_pmatk:
+        block["PhysicalAndMagicalAttack"] = 0
+    return block
+
+
 def make_main_char(uid, cid, tables, engaged_set, maxed=True, rarity=4):
     if maxed:
         lv, exp, bl, fav, fav_exp, cls_lv = 120, 9670724, 6, 20, 90800, 4
@@ -2802,6 +2887,45 @@ def main():
     lm_master_csv = read_csv_dicts(zf, "LegendMastery/MasterMastery.csv")
     lm_tenmei_csv = read_csv_dicts(zf, "LegendMastery/TenmeiMasteryGroup.csv")
 
+    # Additional official JP 5.1.0 tables for D1, Q1, Q3, D5
+    eq_bl_csv = read_csv_dicts(zf, "Fusion/EquipmentBreakLimit.csv")
+    am_bl_csv = read_csv_dicts(zf, "Fusion/AmuletBreakLimit.csv")
+    char_bl_csv = read_csv_dicts(zf, "Fusion/CharacterBreakLimit.csv")
+    cls_up_cost_csv = read_csv_dicts(zf, "ClassUp/ClassUpCost.csv")
+    cls_up_cost_tag_csv = read_csv_dicts(zf, "ClassUp/ClassUpCostTag.csv")
+    cls_back_cost_csv = read_csv_dicts(zf, "ClassUp/ClassBackCost.csv")
+    cls_back_cost_tag_csv = read_csv_dicts(zf, "ClassUp/ClassBackCostTag.csv")
+    tb_node_lvup_csv = read_csv_dicts(zf, "TrainingBoard/NodeLevelUp.csv")
+    tb_node_req_tag_csv = read_csv_dicts(zf, "TrainingBoard/NodeLevelUpRequestTag.csv")
+    mb_node_cost_csv = read_csv_dicts(zf, "MemoryBook/MemoryBookNodeCostMaterialList.csv")
+    lm_req_group_csv = read_csv_dicts(zf, "LegendMastery/LegendMasteryRequestGroup.csv")
+    lm_req_node_csv = read_csv_dicts(zf, "LegendMastery/LegendMasteryRequestNode.csv")
+    lm_tenmei_meta_csv = read_csv_dicts(zf, "LegendMastery/TenmeiMastery.csv")
+    enchant_csv = read_csv_dicts(zf, "EquipmentEnchant/Enchant.csv")
+    enchant_cost_csv = read_csv_dicts(zf, "EquipmentEnchant/EnchantCost.csv")
+    enchant_status_csv = read_csv_dicts(zf, "EquipmentEnchant/EnchantStatus.csv")
+    double_enchant_csv = read_csv_dicts(zf, "EquipmentEnchant/DoubleEnchantEffect.csv")
+    quatro_enchant_csv = read_csv_dicts(zf, "EquipmentEnchant/QuatroEnchantEffect.csv")
+    am_synth_cost_csv = read_csv_dicts(zf, "EquipmentEnchant/AmuletSynthesisCost.csv")
+    am_grade_wt_csv = read_csv_dicts(zf, "EquipmentEnchant/AmuletGradeHitWeight.csv")
+    am_rnd_ab_csv = read_csv_dicts(zf, "EquipmentEnchant/AmuletRandomAbility.csv")
+    am_skill_val_csv = read_csv_dicts(zf, "EquipmentEnchant/AmuletSkillValue.csv")
+    am_status_val_csv = read_csv_dicts(zf, "EquipmentEnchant/AmuletStatusValue.csv")
+    quest_camp_csv = read_csv_dicts(zf, "QuestCampaign/QuestCampaign.csv")
+    recv_frag_camp_csv = read_csv_dicts(zf, "ReceiveFragmentCampaign/ReceiveFragmentCampaign.csv")
+    bg_camp_csv = read_csv_dicts(zf, "BoardGame/BoardGameCampaign.csv")
+    login_bonus_list_csv = read_csv_dicts(zf, "LoginBonus/LoginBonusList.csv")
+    login_bonus_set_csv = read_csv_dicts(zf, "LoginBonus/LoginBonusSetting.csv")
+    quest_daily_limit_csv = read_csv_dicts(zf, "Quest/QuestDailyClearLimit.csv")
+    invasion_daily_limit_csv = read_csv_dicts(zf, "Quest/InvasionQuestDailyLimit.csv")
+    recv_frag_csv = read_csv_dicts(zf, "ReceiveFragment/ReceiveFragment.csv")
+
+    ground_rule_map = {
+        (r.get("RuleName") or "").strip(): (r.get("Value") or "").strip()
+        for r in ground_rule_csv
+        if (r.get("RuleName") or "").strip()
+    }
+
     char_by_id = {c["CharacterID"]: c for c in chars if c.get("CharacterID")}
     char_names_jp = {cid: c.get("CharacterName", cid) for cid, c in char_by_id.items()}
 
@@ -2862,15 +2986,77 @@ def main():
                     set_skills.append({"id": sk_uid, "player_account_id": 100001, "master_character_id": cid, "master_skill_id": s})
                     sk_uid += 1
 
-    # Build Equipment, Amulets, and AllItemList
+    # Build Equipment, Amulets, and AllItemList using official JP 5.1.0 formulas & break limit tables
     equip_list = []
     amulet_list = []
     all_items_full = []
     all_eq_max_status = []
+    equipment_catalog = {}
+    amulet_catalog = {}
     mypage_bg_ids = []
     mypage_bgm_ids = []
     eq_uid = 300000
     am_uid = 400000
+
+    eq_meta_by_id = {
+        (r.get("ItemId") or "").strip(): r
+        for r in eq_list_csv
+        if (r.get("ItemId") or "").strip()
+    }
+    am_meta_by_id = {
+        (r.get("ItemId") or "").strip(): r
+        for r in am_list_csv
+        if (r.get("ItemId") or "").strip()
+    }
+
+    # Index EquipmentBreakLimit.csv: specific ItemId override first, then generic (PartsType, Rarity)
+    eq_bl_spec = {}
+    eq_bl_gen = {}
+    for r in eq_bl_csv:
+        bl_t = safe_int(r.get("BreakLimitType"), 0)
+        mlv = safe_int(r.get("MaxLevel"), 0)
+        if bl_t <= 0 or mlv <= 0:
+            continue
+        entry = {
+            "max_level": mlv,
+            "cost": parse_cost_items(r.get("Cost")),
+            "substitutable_cost": parse_cost_items(r.get("SubstitutableCost")),
+        }
+        spec_iid = (r.get("ItemId") or "").strip()
+        if spec_iid:
+            eq_bl_spec.setdefault(spec_iid, {})[bl_t] = entry
+        else:
+            dt = safe_int(r.get("DefaultEquipmentType"), 0)
+            rar = safe_int(r.get("Rarity"), 0)
+            eq_bl_gen.setdefault((dt, rar), {})[bl_t] = entry
+
+    # Index AmuletBreakLimit.csv: specific ItemId override first, then generic Rarity
+    am_bl_spec = {}
+    am_bl_gen = {}
+    for r in am_bl_csv:
+        bl_t = safe_int(r.get("BreakLimitType"), 0)
+        mlv = safe_int(r.get("MaxLevel"), 0)
+        if bl_t <= 0 or mlv <= 0:
+            continue
+        entry = {
+            "max_level": mlv,
+            "cost": parse_cost_items(r.get("Cost")),
+            "substitutable_cost": parse_cost_items(r.get("SubstitutableCost")),
+        }
+        spec_iid = (r.get("ItemId") or "").strip()
+        if spec_iid:
+            am_bl_spec.setdefault(spec_iid, {})[bl_t] = entry
+        else:
+            rar = safe_int(r.get("Rarity"), 0)
+            am_bl_gen.setdefault(rar, {})[bl_t] = entry
+
+    # Index EnchantIDs eligible per EquipmentPartsType (0 = all parts)
+    enchant_pool_by_part = {}
+    for r in enchant_csv:
+        eid = (r.get("EnchantID") or "").strip()
+        pt = safe_int(r.get("EquipmentPartsType"), 0)
+        if eid:
+            enchant_pool_by_part.setdefault(pt, []).append(eid)
 
     # Compute true Lv 1..50 cumulative exp tables per rarity from EquipmentLevelUp.csv & AmuletLevelUp.csv
     eq_need_by_rar_lv = {}
@@ -2891,11 +3077,15 @@ def main():
         eq_max_exp_by_rarity[rar] = cum
 
     am_need_by_rar_lv = {}
+    am_lv_cost_by_rar_lv = {}
     for r in am_lv_up:
         rar = safe_int(r.get("Rarity"), 0)
         lv = safe_int(r.get("Lv"), 0)
         if rar > 0 and 1 <= lv <= 50:
             am_need_by_rar_lv.setdefault(rar, {})[lv] = safe_int(r.get("NeedExp"), 0)
+            c_items = parse_cost_items(r.get("Cost"))
+            if c_items:
+                am_lv_cost_by_rar_lv.setdefault(str(rar), {})[str(lv)] = c_items
     am_lv_exp_by_rarity = {}
     am_max_exp_by_rarity = {}
     for rar, lv_map in sorted(am_need_by_rar_lv.items()):
@@ -2907,16 +3097,66 @@ def main():
         am_lv_exp_by_rarity[str(rar)] = arr
         am_max_exp_by_rarity[rar] = cum
 
+    eq_limit_max_gr = safe_int(ground_rule_map.get("EquipmentLimitBrakeMax"), 5)
+    eq_lv_max_gr = safe_int(ground_rule_map.get("EquipmentLvMax"), 50)
+
     for it in items:
         iid = it.get("ItemId", "").strip()
         cat = it.get("ItemCategory", "").strip()
         if not iid:
             continue
-        if cat == "2":  # Equipment (all rarities cap at Lv 50 at break_limit 5 per EquipmentBreakLimit.csv)
+        if cat == "2":  # Equipment
             rarity = safe_int(it.get("Rarity"), 3)
-            max_lv = 50
-            max_exp = eq_max_exp_by_rarity.get(rarity, 50000)
-            st1 = {"type": 1, "Hp": 500 * rarity, "PhysicalAttack": 60 * rarity, "PhysicalDefence": 40 * rarity, "MagicalAttack": 60 * rarity, "MagicalDefence": 40 * rarity, "Technique": 30 * rarity, "PhysicalAndMagicalAttack": 0}
+            em = eq_meta_by_id.get(iid, {})
+            parts_type = safe_int(em.get("PartsType"), 0)
+            eq_type = safe_int(em.get("EquipmentType"), 0)
+            is_sp_bl = (it.get("IsSpecialBreakLimit") or "").strip().lower() == "true"
+            bl_tbl = eq_bl_spec.get(iid) or eq_bl_gen.get((parts_type, rarity)) or eq_bl_gen.get((parts_type, 2)) or {}
+            max_bl = max(bl_tbl.keys()) if bl_tbl else eq_limit_max_gr
+            max_lv = max((v["max_level"] for v in bl_tbl.values()), default=eq_lv_max_gr)
+            init_bl = initial_equip_star_for_rarity(rarity, ground_rule_map)
+            max_lv_by_bl = {str(k): v["max_level"] for k, v in sorted(bl_tbl.items())}
+            bl_costs = {
+                str(k): {"cost": v["cost"], "substitutable_cost": v["substitutable_cost"]}
+                for k, v in sorted(bl_tbl.items())
+                if v["cost"] or v["substitutable_cost"]
+            }
+            exp_tbl = eq_lv_exp_by_rarity.get(str(rarity), [])
+            max_exp = eq_max_exp_by_rarity.get(rarity, exp_tbl[-1] if exp_tbl else 0)
+            meta_entry = {
+                "item_id": iid,
+                "rarity": rarity,
+                "parts_type": parts_type,
+                "equipment_type": eq_type,
+                "is_special_break_limit": is_sp_bl,
+                "initial_break_limit": init_bl,
+                "max_break_limit": max_bl,
+                "max_level": max_lv,
+                "status_type_1": safe_int(em.get("StatusType1"), 0),
+                "init_status_1": safe_float(em.get("InitStatus1"), 0.0),
+                "up_status_1": safe_float(em.get("UpStatus1"), 0.0),
+                "status_type_2": safe_int(em.get("StatusType2"), 0),
+                "init_status_2": safe_float(em.get("InitStatus2"), 0.0),
+                "up_status_2": safe_float(em.get("UpStatus2"), 0.0),
+                "max_level_by_break_limit": max_lv_by_bl,
+                "break_limit_costs": bl_costs,
+                "exp_table": exp_tbl,
+                "max_exp": max_exp,
+                "sell_price": parse_cost_items(em.get("SellPrice")),
+                "skill_group_id": (em.get("SkillGroupId") or "").strip(),
+                "soldier_type_condition": (em.get("SoldierTypeCondition") or "").strip(),
+                "character_condition": (em.get("CharacterCondition") or "").strip(),
+                "equipment_level_up_type": safe_int(em.get("EquipmentLevelUp"), 1),
+                "is_not_auto_equip": (em.get("IsNotAutoEquip") or "").strip().lower() == "true",
+                "is_normal_item": (em.get("IsNormalItemFlag") or "").strip().lower() == "true",
+                "is_not_transmutation": (em.get("IsNotTransmutationItemFlag") or "").strip().lower() == "true",
+                "enchant_pool": (enchant_pool_by_part.get(0, []) + enchant_pool_by_part.get(parts_type, [])) if parts_type in (1, 2, 3, 4) else [],
+            }
+            max_st_block = calc_equip_status_at_level(meta_entry, max_lv, include_pmatk=True)
+            meta_entry["max_status"] = max_st_block
+            equipment_catalog[iid] = meta_entry
+
+            st1 = dict(max_st_block, type=1)
             stz = {"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0, "PhysicalAndMagicalAttack": 0}
             st3 = dict(stz, type=3)
             equip_list.append({
@@ -2926,8 +3166,8 @@ def main():
                 "CurrentLevel": max_lv,
                 "MaxExp": max_exp,
                 "CurrentExp": max_exp,
-                "MaxBreakLimitCount": 5,
-                "break_limit": 5,
+                "MaxBreakLimitCount": max_bl,
+                "break_limit": max_bl,
                 "OwnerCharacterCategory": 0,
                 "OwnerCharacterId": None,
                 "currentEnchantId": "Enchant_04",
@@ -2941,23 +3181,66 @@ def main():
                     {"currentType": 3, "currentValue": 10, "currentMaxValue": 10, "alterType": 0, "alterValue": 0, "alterMaxValue": 0},
                 ],
             })
-            all_eq_max_status.append({"item_id": iid, "max_status": {k: v for k, v in st1.items() if k != "type"}})
+            all_eq_max_status.append({"item_id": iid, "max_status": dict(max_st_block)})
             eq_uid += 1
-        elif cat == "16":  # Amulet (all rarities cap at Lv 50 at break_limit 5 per AmuletBreakLimit.csv)
+        elif cat == "16":  # Amulet
             rarity = safe_int(it.get("Rarity"), 3)
-            am_max_exp = am_max_exp_by_rarity.get(rarity, 50000)
-            st1 = {"type": 1, "Hp": 400 * rarity, "PhysicalAttack": 40 * rarity, "PhysicalDefence": 30 * rarity, "MagicalAttack": 40 * rarity, "MagicalDefence": 30 * rarity, "Technique": 20 * rarity}
+            am = am_meta_by_id.get(iid, {})
+            is_sp_bl = (it.get("IsSpecialBreakLimit") or "").strip().lower() == "true"
+            bl_tbl = am_bl_spec.get(iid) or am_bl_gen.get(rarity) or {}
+            max_bl = max(bl_tbl.keys()) if bl_tbl else eq_limit_max_gr
+            max_lv = max((v["max_level"] for v in bl_tbl.values()), default=eq_lv_max_gr)
+            init_bl = initial_equip_star_for_rarity(rarity, ground_rule_map)
+            max_lv_by_bl = {str(k): v["max_level"] for k, v in sorted(bl_tbl.items())}
+            bl_costs = {
+                str(k): {"cost": v["cost"], "substitutable_cost": v["substitutable_cost"]}
+                for k, v in sorted(bl_tbl.items())
+                if v["cost"] or v["substitutable_cost"]
+            }
+            exp_tbl = am_lv_exp_by_rarity.get(str(rarity), [])
+            am_max_exp = am_max_exp_by_rarity.get(rarity, exp_tbl[-1] if exp_tbl else 0)
+            am_meta = {
+                "item_id": iid,
+                "rarity": rarity,
+                "amulet_type": safe_int(am.get("AmuletType"), 1),
+                "is_special_break_limit": is_sp_bl,
+                "initial_break_limit": init_bl,
+                "max_break_limit": max_bl,
+                "max_level": max_lv,
+                "status_type_1": safe_int(am.get("StatusType1"), 0),
+                "init_status_1": safe_float(am.get("InitStatus1"), 0.0),
+                "up_status_1": safe_float(am.get("UpStatus1"), 0.0),
+                "status_type_2": safe_int(am.get("StatusType2"), 0),
+                "init_status_2": safe_float(am.get("InitStatus2"), 0.0),
+                "up_status_2": safe_float(am.get("UpStatus2"), 0.0),
+                "max_level_by_break_limit": max_lv_by_bl,
+                "break_limit_costs": bl_costs,
+                "exp_table": exp_tbl,
+                "max_exp": am_max_exp,
+                "level_up_costs": am_lv_cost_by_rar_lv.get(str(rarity), {}),
+                "sell_price": parse_cost_items(am.get("SellPrice")),
+                "equip_support_type": safe_int(am.get("EquipSupportType"), 0),
+                "equip_soldier": safe_int(am.get("EquipSoldier"), 0),
+                "equip_character_id": (am.get("EquipCharacterId") or "").strip(),
+                "ability_group_id_1": (am.get("AbilityGroupId1") or "").strip(),
+                "ability_group_id_2": (am.get("AbilityGroupId2") or "").strip(),
+            }
+            max_st_am = calc_equip_status_at_level(am_meta, max_lv, include_pmatk=False)
+            am_meta["max_status"] = max_st_am
+            amulet_catalog[iid] = am_meta
+
+            st1 = dict(max_st_am, type=1)
             st2 = {"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0}
             st3 = dict(st2, type=3)
             amulet_list.append({
                 "id": am_uid,
                 "master_amulet_id": iid,
-                "max_level": 50,
-                "current_level": 50,
+                "max_level": max_lv,
+                "current_level": max_lv,
                 "max_exp": am_max_exp,
                 "current_exp": am_max_exp,
-                "max_break_limit_count": 5,
-                "break_limit": 5,
+                "max_break_limit_count": max_bl,
+                "break_limit": max_bl,
                 "owner_character_category": 0,
                 "owner_character_id": None,
                 "has_locked": False,
@@ -3451,8 +3734,8 @@ def main():
         for gid, lv in sorted(tenmei_max_by_group.items())
     ]
 
-    # Release contents all read
-    rel_read_ids = sorted({safe_int(r.get("No")) for r in rel_contents if safe_int(r.get("No")) > 0})
+    # Release contents all read (single authoritative UnlockContent ID space per UserAssetContentsReleaseDataStore.IsContentRelease)
+    rel_read_unlock_ids = sorted({safe_int(r.get("UnlockContent")) for r in rel_contents if safe_int(r.get("UnlockContent")) > 0})
     event_info = [{"event_id": e["EventId"].strip(), "total_point": 999999} for e in events if e.get("EventId", "").strip()]
 
     default_formation = {
@@ -3472,7 +3755,7 @@ def main():
                 "UserData": {
                     "id": 100001,
                     "name": "隊長",
-                    "profileMessage": "Legend Clover X v6.0.0 Offline",
+                    "profileMessage": "Legend Clover X v6.0.0 Offline" if maxed else "",
                     "profileCharacterMasterId": all_main_ids[0] if all_main_ids else "Ch000100101",
                     "profileFrameMasterId": "Item_PlayerIconFrame_0000",
                     "activeLegendPass": maxed,
@@ -3513,14 +3796,13 @@ def main():
                 "TrainingNode": training_nodes_full if maxed else [],
                 "SetSkillList": set_skills if maxed else [s for s in set_skills if s["master_character_id"] in set(starter_mains_ids + starter_supps_ids)],
                 "ItemList": {
-                    "EquipmentList": equip_list if maxed else equip_list[:4],
+                    "EquipmentList": equip_list if maxed else [],
                     "amulet_list": amulet_list if maxed else [],
                     "AllItemList": all_items_full if maxed else [
-                        {"master_item_id": "Item_Stone_Free", "amount": 3000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                        {"master_item_id": "Item_Stone_Free", "amount": 0, "has_expired_at": False, "expired_at": 0, "has_locked": False},
                         {"master_item_id": "Item_Stone_Paid", "amount": 999999, "has_expired_at": False, "expired_at": 0, "has_locked": False},
-                        {"master_item_id": "Item_Currency_Gold", "amount": 10000, "has_expired_at": False, "expired_at": 0, "has_locked": False},
+                        {"master_item_id": "Item_Currency_Gold", "amount": 0, "has_expired_at": False, "expired_at": 0, "has_locked": False},
                         {"master_item_id": "Item_MyPageBackground_0000", "amount": 1, "has_expired_at": False, "expired_at": 0, "has_locked": False},
-                        {"master_item_id": "Item_MyPageBGM_0000", "amount": 1, "has_expired_at": False, "expired_at": 0, "has_locked": False},
                     ],
                 },
                 "UserCharacterStoryList": char_stories_full if maxed else [],
@@ -3555,7 +3837,7 @@ def main():
                         "MyPage_MasterRank", "WorldMap01", "WorldMap02",
                     ]
                 ] if maxed else [],
-                "contents_release_read_list": sorted(set(rel_read_ids) | {1, 50, 100, 200, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 300, 301, 302, 303, 400, 500, 600, 700, 800, 900, 950}) if maxed else [],
+                "contents_release_read_list": rel_read_unlock_ids if maxed else [],
                 "all_character_max_status_list": all_char_max_status,
                 "all_equipment_max_status_list": all_eq_max_status,
                 "battle_formation_list": [],
@@ -3579,7 +3861,7 @@ def main():
                 "TodayReceivedFragmentList": [],
                 "xgHttpStatus": 200,
                 "paidStoneBalance": 999999,
-                "freeStoneBalance": 999999 if maxed else 3000,
+                "freeStoneBalance": 999999 if maxed else 0,
                 "is_new_one_time_operation": False,
                 "SubQuestSkipFilter": {
                     "chapter_selections": [],
@@ -4725,11 +5007,13 @@ def main():
         for r in frag_list_csv
         if (r.get("CharacterId") or "").strip() and (r.get("ItemId") or "").strip()
     }
-    frag_by_rarity = {
-        str(safe_int(r.get("Rarity"), 1)): safe_int(r.get("FragmentCount"), 1)
-        for r in frag_exch_csv
-        if safe_int(r.get("Rarity"), 0) > 0
+    # Official duplicate-character fragment grant count from Character.csv FragmentCount (SSR=50, SR=20, R=5, starters/welfare=0)
+    frag_by_character = {
+        cid: safe_int(char_by_id[cid].get("FragmentCount"), 0)
+        for cid in sorted(char_by_id.keys())
+        if cid in main_init or cid in supp_init
     }
+    frag_by_rarity = {"1": 0, "2": 5, "3": 20, "4": 50, "5": 50}
 
     curves = {
         "user_rank": sorted(
@@ -4842,12 +5126,530 @@ def main():
         amt = safe_int(r.get("Amount"), 0)
         if cid and iid and amt > 0:
             joined_rewards[cid] = {"item_id": iid, "amount": amt}
-    ground_rule_map = {
-        (r.get("RuleName") or "").strip(): (r.get("Value") or "").strip()
-        for r in ground_rule_csv
-        if (r.get("RuleName") or "").strip()
-    }
     new_char_bonus_free_gem = safe_int(ground_rule_map.get("New_Acquisition_Character_Bonus_FreeGem"), 50)
+
+    # Q1: Active campaign backend parameters (exact JP 5.1.0 CSV values)
+    active_quest_camp_ids = {"408", "417", "418", "419"}
+    active_q_camps = {}
+    for r in quest_camp_csv:
+        cid = (r.get("QuestCampaignId") or "").strip()
+        if cid not in active_quest_camp_ids:
+            continue
+        ent = active_q_camps.setdefault(cid, {
+            "id": cid,
+            "name": (r.get("Name") or "").strip(),
+            "description": (r.get("Description") or "").strip(),
+            "banner_resource_id": (r.get("BannerResourceId") or "").strip(),
+            "quest_index_resource_id": (r.get("QuestIndexResourceId") or "").strip(),
+            "category": safe_int(r.get("Category"), 0),
+            "campaign_content": safe_int(r.get("CampaignContent"), 0),
+            "content_fixed_value": safe_int(r.get("ContentFixedValue"), 0),
+            "category_filters": [],
+        })
+        cf = (r.get("CategoryFilter") or "").strip()
+        if cf and cf not in ent["category_filters"]:
+            ent["category_filters"].append(cf)
+    active_rf_camps = {}
+    for r in recv_frag_camp_csv:
+        cid = (r.get("FragmentCampaignId") or "").strip()
+        if cid == "15":
+            active_rf_camps[cid] = {
+                "id": cid,
+                "name": (r.get("Name") or "").strip(),
+                "description": (r.get("Description") or "").strip(),
+                "banner_resource_id": (r.get("BannerResourceId") or "").strip(),
+                "label_resource_id": (r.get("LabelResourceId") or "").strip(),
+                "campaign_content": safe_int(r.get("CampaignContent"), 0),
+                "content_fixed_value": safe_int(r.get("ContentFixedValue"), 0),
+            }
+    active_bg_camps = {}
+    for r in bg_camp_csv:
+        cid = (r.get("CampaignId") or "").strip()
+        if cid == "100019":
+            active_bg_camps[cid] = {
+                "id": cid,
+                "name": (r.get("Name") or "").strip(),
+                "description": (r.get("Description") or "").strip(),
+                "banner_resource_id": (r.get("BannerResourceId") or "").strip(),
+                "quest_index_resource_id": (r.get("QuestIndexResourceId") or "").strip(),
+                "category": safe_int(r.get("Category"), 0),
+                "category_filter": (r.get("CategoryFilter") or "").strip(),
+                "campaign_content": safe_int(r.get("CampaignContent"), 0),
+                "content_fixed_value": safe_int(r.get("ContentFixedValue"), 0),
+            }
+    active_campaigns = {
+        "quest_campaigns": active_q_camps,
+        "receive_fragment_campaigns": active_rf_camps,
+        "board_game_campaigns": active_bg_camps,
+    }
+
+    # Q3: Official LoginBonus catalog (LoginBonusList + LoginBonusSetting + resolved rewards)
+    lb_days_by_gid = {}
+    for r in login_bonus_set_csv:
+        gid = (r.get("LoginBonusGroupId") or "").strip()
+        day = safe_int(r.get("AppearNumber"), 0)
+        rid = (r.get("RewardId") or "").strip()
+        if not gid or day <= 0 or not rid:
+            continue
+        rewards_resolved = []
+        for rt, rtid, lc in rew_list_map.get(rid, []):
+            if rt == 1:
+                for st, mid, cnt in rew_dec_map.get(rtid, []):
+                    rewards_resolved.append({"sheet_type": st, "item_id": mid, "count": cnt * lc})
+        lb_days_by_gid.setdefault(gid, []).append({
+            "day": day,
+            "reward_id": rid,
+            "is_individual": (r.get("IsIndividual") or "").strip().lower() == "true",
+            "rewards": rewards_resolved,
+        })
+    for gid in lb_days_by_gid:
+        lb_days_by_gid[gid].sort(key=lambda x: x["day"])
+    lb_groups = {}
+    lb_permanent_ids = []
+    for r in login_bonus_list_csv:
+        gid = (r.get("LoginBonusGroupId") or "").strip()
+        if not gid:
+            continue
+        start_s = (r.get("Start") or "").strip()
+        end_s = (r.get("End") or "").strip()
+        if not end_s or end_s.startswith(("2200", "9999")):
+            lb_permanent_ids.append(gid)
+        lb_groups[gid] = {
+            "login_bonus_group_id": gid,
+            "login_bonus_type": safe_int(r.get("LoginBonusType"), 0),
+            "title": (r.get("Title") or "").strip(),
+            "title_resource_id": (r.get("TitleResourceId") or "").strip(),
+            "background_resource_id": (r.get("BackgroundResourceId") or "").strip(),
+            "character_resource_id": (r.get("CharacterResourceId") or "").strip(),
+            "start": start_s,
+            "end": end_s,
+            "order": safe_int(r.get("Order"), 0),
+            "days": lb_days_by_gid.get(gid, []),
+        }
+    login_bonus_catalog = {
+        "permanent_ids": lb_permanent_ids,
+        "groups": lb_groups,
+    }
+
+    # D5: Official growth, cost, enchant, daily-limit & abyssal coin rules
+    char_bl_rules = {}
+    for r in char_bl_csv:
+        ut = safe_int(r.get("DefaultUnitType"), 0)
+        rar = safe_int(r.get("Rarity"), 0)
+        bl_t = safe_int(r.get("BreakLimitType"), 0)
+        if ut > 0 and rar > 0 and bl_t > 0:
+            char_bl_rules.setdefault(f"{ut}_{rar}", {})[str(bl_t)] = safe_int(r.get("FragmentCount"), 0)
+
+    cls_up_tag_map = {}
+    for r in cls_up_cost_tag_csv:
+        tag = (r.get("CostTag") or "").strip()
+        iid = (r.get("ItemId") or "").strip()
+        if tag and iid:
+            cls_up_tag_map.setdefault(tag, []).append({
+                "sheet_type": safe_int(r.get("SheetType"), 1),
+                "item_id": iid,
+                "count": safe_int(r.get("CostTagCount"), 0),
+            })
+    cls_up_costs = {}
+    for r in cls_up_cost_csv:
+        if (r.get("Flag") or "True").strip().lower() == "false":
+            continue
+        cid = (r.get("CostID") or "").strip()
+        if not cid:
+            continue
+        tags = []
+        for line in (r.get("CostTagList") or "").splitlines():
+            s = line.strip()
+            if s and "x" in s:
+                tn, mult = s.rsplit("x", 1)
+                tags.append({"cost_tag": tn.strip(), "count": safe_int(mult, 1), "candidates": cls_up_tag_map.get(tn.strip(), [])})
+        cls_up_costs[cid] = {
+            "tags": tags,
+            "gold": parse_cost_items(r.get("CostGold")),
+        }
+    cls_back_tag_map = {}
+    for r in cls_back_cost_tag_csv:
+        tag = (r.get("ClassbackCostTag") or "").strip()
+        iid = (r.get("ItemId") or "").strip()
+        if tag and iid:
+            cls_back_tag_map.setdefault(tag, []).append({
+                "sheet_type": safe_int(r.get("SheetType"), 1),
+                "item_id": iid,
+                "count": safe_int(r.get("CostTagCount"), 0),
+            })
+    cls_back_costs = {}
+    for r in cls_back_cost_csv:
+        if (r.get("Flag") or "True").strip().lower() == "false":
+            continue
+        cid = (r.get("ClassbackCostID") or "").strip()
+        if not cid:
+            continue
+        tags = []
+        for line in (r.get("ClassbackCostTagList") or "").splitlines():
+            s = line.strip()
+            if s and "x" in s:
+                tn, mult = s.rsplit("x", 1)
+                tags.append({"cost_tag": tn.strip(), "count": safe_int(mult, 1), "candidates": cls_back_tag_map.get(tn.strip(), [])})
+        cls_back_costs[cid] = {"tags": tags}
+
+    tb_tag_map = {}
+    for r in tb_node_req_tag_csv:
+        tag = (r.get("CostTag") or "").strip()
+        st = safe_int(r.get("SoldierType"), 0)
+        iid = (r.get("ItemId") or "").strip()
+        if tag and st > 0 and iid:
+            tb_tag_map.setdefault(tag, {})[str(st)] = {
+                "sheet_type": safe_int(r.get("SheetType"), 1),
+                "item_id": iid,
+                "count": safe_int(r.get("CostTagCount"), 1),
+            }
+    tb_node_lvup_costs = {}
+    for r in tb_node_lvup_csv:
+        if (r.get("Flag") or "True").strip().lower() == "false":
+            continue
+        nt = (r.get("NodeType") or "").strip()
+        dct = (r.get("DefaultCharacterType") or "").strip()
+        lv = safe_int(r.get("Lv"), 0)
+        if not nt or not dct or lv <= 0:
+            continue
+        tags = []
+        for line in (r.get("CostTagList") or "").splitlines():
+            s = line.strip()
+            if s and "x" in s:
+                tn, mult = s.rsplit("x", 1)
+                tn = tn.strip()
+                tags.append({"cost_tag": tn, "count": safe_int(mult, 1), "by_soldier_type": tb_tag_map.get(tn, {})})
+        tb_node_lvup_costs[f"{nt}_{dct}_{lv}"] = {
+            "node_type": safe_int(nt, 0),
+            "default_character_type": safe_int(dct, 0),
+            "lv": lv,
+            "tags": tags,
+            "gold": parse_cost_items(r.get("CostGold")),
+        }
+
+    mb_node_costs = {}
+    for r in mb_node_cost_csv:
+        if (r.get("Flag") or "True").strip().lower() == "false":
+            continue
+        nid = (r.get("NodeId") or "").strip()
+        nlv = safe_int(r.get("NodeLv"), 0)
+        mat = (r.get("CostMaterial") or "").strip()
+        cnt = safe_int(r.get("CostCount"), 0)
+        if nid and nlv > 0 and mat and cnt > 0:
+            mb_node_costs.setdefault(nid, {}).setdefault(str(nlv), []).append({"item_id": mat, "count": cnt})
+
+    lm_nodes_rules = [
+        {
+            "group_id": safe_int(r.get("LegendMasteryGroupID"), 0),
+            "node_id": safe_int(r.get("LegendMasteryNodeID"), 0),
+            "effect_id": (r.get("LegendMasteryEffectID") or "").strip(),
+            "max_lv": safe_int(r.get("NodeLvMAX"), 0),
+            "request_group_id": safe_int(r.get("LegendMasteryRequestGroupID"), 0),
+        }
+        for r in lm_nodes_csv
+        if safe_int(r.get("LegendMasteryGroupID"), 0) > 0 and safe_int(r.get("LegendMasteryNodeID"), 0) > 0
+    ]
+    lm_req_groups = {}
+    for r in lm_req_group_csv:
+        gid = safe_int(r.get("LegendMasteryRequestGroupID"), 0)
+        lv = safe_int(r.get("LegendMasteryLv"), 0)
+        if gid > 0 and lv > 0:
+            lm_req_groups.setdefault(str(gid), {})[str(lv)] = {
+                "legend_rune_amount": safe_int(r.get("LegendRuneAmount"), 0),
+                "gold_amount": safe_int(r.get("GoldAmount"), 0),
+            }
+    lm_req_nodes = {
+        str(safe_int(r.get("LegendMasteryNodeID"), 0)): [
+            safe_int(x, 0) for x in re.split(r"[,;\s\n]+", (r.get("PremiseReleaseNode") or "").strip()) if x.strip()
+        ]
+        for r in lm_req_node_csv
+        if safe_int(r.get("LegendMasteryNodeID"), 0) > 0
+    }
+    lm_master_rules = [
+        {
+            "lv": safe_int(r.get("MasterMasteryLevel"), 0),
+            "master_rune_amount": safe_int(r.get("MasterRuneAmount"), 0),
+            "gold_amount": safe_int(r.get("GoldAmount"), 0),
+            "up_character_level_limit": safe_int(r.get("UpCharacterLevelLimit"), 0),
+            "up_receivable_fragment_limit": safe_int(r.get("UpReceivableFragmentLimit"), 0),
+            "all_stats_boost": safe_int(r.get("AllStatsBoost"), 0),
+            "daily_ticket_gold_ex": safe_int(r.get("DailyItem_Ticket_Gold_EX"), 0),
+            "up_normal_sub_quest_limit": safe_int(r.get("UpNormalSubQuestLimit"), 0),
+            "up_normal_sub_adversary_quest_limit": safe_int(r.get("UpNormalSubAdversaryQuestLimit"), 0),
+            "up_hard_sub_quest_limit": safe_int(r.get("UpHardSubQuestLimit"), 0),
+            "up_hard_sub_adversary_quest_limit": safe_int(r.get("UpHardSubAdversaryQuestLimit"), 0),
+            "up_star_force_skip_limit": safe_int(r.get("UpStarForceSkipLimit"), 0),
+            "up_kongai_star_force_skip_limit": safe_int(r.get("UpkongaiStarForceSkipLimit"), 0),
+            "up_class_challenge_skip_limit": safe_int(r.get("UpClassChallengeSkipLimit"), 0),
+            "up_event_challenge_skip_limit": safe_int(r.get("UpEventChallengeSkipLimit"), 0),
+            "up_re_event_skip_limit": safe_int(r.get("UpReEventSkipLimit"), 0),
+        }
+        for r in lm_master_csv
+        if safe_int(r.get("MasterMasteryLevel"), 0) > 0
+    ]
+    lm_tenmei_meta = {
+        str(safe_int(r.get("TenmeiMasteryGroup"), 0)): {
+            "tenmei_type": safe_int(r.get("TenmeiType"), 0),
+            "item_id": (r.get("itemID") or "").strip(),
+        }
+        for r in lm_tenmei_meta_csv
+        if safe_int(r.get("TenmeiMasteryGroup"), 0) > 0
+    }
+    lm_tenmei_groups = {}
+    for r in lm_tenmei_csv:
+        gid = safe_int(r.get("TenmeiMasteryGroup"), 0)
+        lv = safe_int(r.get("TenmeiMasteryLevel"), 0)
+        if gid > 0 and lv > 0:
+            lm_tenmei_groups.setdefault(str(gid), {})[str(lv)] = {
+                "item_amount": safe_int(r.get("ItemAmount"), 0),
+                "power_up_value": safe_int(r.get("PowerUpValue"), 0),
+            }
+
+    # Enchant & Amulet synthesis rules
+    enchant_entries = {
+        (r.get("EnchantID") or "").strip(): {
+            "group_id": (r.get("EnchantgroupID") or "").strip(),
+            "name": (r.get("Name") or "").strip(),
+            "resource_id": (r.get("ResourceId") or "").strip(),
+            "parts_type": safe_int(r.get("EquipmentPartsType"), 0),
+            "items": [x.strip() for x in (r.get("EnchantItemList") or "").splitlines() if x.strip()],
+        }
+        for r in enchant_csv
+        if (r.get("EnchantID") or "").strip()
+    }
+    enchant_costs = {
+        str(safe_int(r.get("Rarity"), 0)): parse_cost_items(r.get("Cost"))
+        for r in enchant_cost_csv
+        if safe_int(r.get("Rarity"), 0) > 0
+    }
+    enchant_status_ranges = []
+    for r in enchant_status_csv:
+        grade = safe_int(r.get("Grade"), 0)
+        pt = safe_int(r.get("EquipmentPartsType"), 0)
+        if grade <= 0 or pt <= 0:
+            continue
+        affixes = {}
+        for k, v in r.items():
+            if k.startswith("Apply") and (v or "").strip().lower() == "true":
+                base = k[5:]
+                affixes[base] = {
+                    "min": safe_float(r.get(f"{base}Min"), 0.0),
+                    "max": safe_float(r.get(f"{base}Max"), 0.0),
+                }
+        enchant_status_ranges.append({"grade": grade, "parts_type": pt, "affixes": affixes})
+    double_enchant_effects = {}
+    for r in double_enchant_csv:
+        eid = (r.get("EnchantID") or "").strip()
+        if not eid:
+            continue
+        effs = {}
+        for k, v in r.items():
+            if k.startswith("ApplyUp") and (v or "").strip().lower() == "true":
+                stat = k[7:]
+                flat = safe_float(r.get(f"Up{stat}"), 0.0)
+                pct = safe_float(r.get(f"Up{stat}Per"), 0.0)
+                if flat != 0.0:
+                    effs[stat] = flat
+                if pct != 0.0:
+                    effs[f"{stat}Per"] = pct
+        double_enchant_effects[eid] = {
+            "group_id": (r.get("EnchantgroupID") or "").strip(),
+            "description": (r.get("SynergyTwoDescription") or "").strip(),
+            "effects": effs,
+        }
+    quatro_enchant_effects = {
+        (r.get("EnchantID") or "").strip(): (r.get("SkillGroupId") or "").strip()
+        for r in quatro_enchant_csv
+        if (r.get("EnchantID") or "").strip()
+    }
+    am_synth_costs = {
+        str(safe_int(r.get("Rarity"), 0)): parse_cost_items(r.get("Cost"))
+        for r in am_synth_cost_csv
+        if safe_int(r.get("Rarity"), 0) > 0
+    }
+    am_grade_weights = {
+        str(safe_int(r.get("Rarity"), 0)): {
+            "1": safe_int(r.get("BeginnerGradeWeight"), 0),
+            "2": safe_int(r.get("IntermediateGradeWeight"), 0),
+            "3": safe_int(r.get("AdvancedGradeWeight"), 0),
+            "4": safe_int(r.get("SpecialGradeWeight"), 0),
+            "5": safe_int(r.get("SuperGradeWeight"), 0),
+        }
+        for r in am_grade_wt_csv
+        if safe_int(r.get("Rarity"), 0) > 0
+    }
+    am_rnd_abilities = {}
+    for r in am_rnd_ab_csv:
+        agid = (r.get("AbilityGroupId") or "").strip()
+        if agid:
+            am_rnd_abilities.setdefault(agid, []).append({
+                "status_type": safe_int(r.get("StatusType"), 0),
+                "skill_group_id": (r.get("SkillGroupId") or "").strip(),
+                "rate": safe_int(r.get("Rate"), 1),
+            })
+    am_skill_values = {}
+    for r in am_skill_val_csv:
+        sgid = (r.get("SkillGroupId") or "").strip()
+        gr = safe_int(r.get("Grade"), 0)
+        if sgid and gr > 0:
+            am_skill_values.setdefault(sgid, {})[str(gr)] = {
+                "step": safe_float(r.get("LotteryRange"), 1.0),
+                "min": safe_float(r.get("EffectValueMin"), 0.0),
+                "max": safe_float(r.get("EffectValueMax"), 0.0),
+                "description": (r.get("EffectDescription") or "").strip(),
+            }
+    am_status_values = {}
+    for r in am_status_val_csv:
+        st = safe_int(r.get("StatusType"), 0)
+        gr = safe_int(r.get("Grade"), 0)
+        if st > 0 and gr > 0:
+            am_status_values.setdefault(str(st), {})[str(gr)] = {
+                "step": safe_float(r.get("LotteryRange"), 0.5),
+                "min": safe_float(r.get("PerMin"), 0.0),
+                "max": safe_float(r.get("PerMax"), 0.0),
+                "description": (r.get("EffectDescription") or "").strip(),
+            }
+
+    fragment_exchange_rules = {
+        str(safe_int(r.get("Rarity"), 0)): safe_int(r.get("FragmentCount"), 0)
+        for r in frag_exch_csv
+        if safe_int(r.get("Rarity"), 0) > 0
+    }
+    receive_fragment_limits = {
+        (r.get("CharacterId") or "").strip(): {
+            "receive_reward_id": (r.get("ReceiveRewardId") or "").strip(),
+            "daily_receive_limit": safe_int(r.get("DailReceiveLimit") or r.get("DailyReceiveLimit"), 0),
+        }
+        for r in recv_frag_csv
+        if (r.get("CharacterId") or "").strip()
+    }
+    quest_daily_clear_limits = [
+        {
+            "quest_type": safe_int(r.get("QuestType"), 0),
+            "target_quest_group_set_ids": [x.strip() for x in re.split(r"[\r\n,;\s]+", (r.get("TargetQuestGroupSetIdList") or "").strip()) if x.strip()],
+            "is_limit": (r.get("IsLimit") or "").strip().lower() == "true",
+            "daily_group_set_clear_limit": safe_int(r.get("DailyGroupSetClearLimit"), 0),
+        }
+        for r in quest_daily_limit_csv
+        if safe_int(r.get("QuestType"), 0) > 0
+    ]
+    quest_daily_reward_rules = [
+        {
+            "quest_type": safe_int(r.get("QuestType"), 0),
+            "start_at": (r.get("StartAt") or "").strip(),
+            "end_at": (r.get("EndAt") or "").strip(),
+            "target_quest_group_set_ids": [x.strip() for x in re.split(r"[\r\n,;\s]+", (r.get("TargetQuestGroupSetIdList") or "").strip()) if x.strip()],
+            "is_display": (r.get("IsDisplay") or "").strip().lower() == "true",
+            "daily_reward_limit": safe_int(r.get("DailyRewardLimit"), 0),
+            "daily_reward_coefficient": safe_int(r.get("DailyRewardCoefficient"), 1),
+        }
+        for r in daily_rewards_csv
+        if safe_int(r.get("QuestType"), 0) > 0
+    ]
+    invasion_daily_limits = {
+        str(safe_int(r.get("InvasionQuestType"), 0)): safe_int(r.get("LimitCount"), 0)
+        for r in invasion_daily_limit_csv
+        if safe_int(r.get("InvasionQuestType"), 0) > 0
+    }
+    abyssal_maze_coins = {}
+    for r in abyss_quests_csv:
+        qid = (r.get("QuestId") or "").strip()
+        drid = (r.get("DropRewardId") or "").strip()
+        if not qid or not drid:
+            continue
+        coin_amt = 0
+        for rt, rtid, lc in rew_list_map.get(drid, []):
+            if rt == 1:
+                for _st, mid, cnt in rew_dec_map.get(rtid, []):
+                    if mid == "Item_Currency_AbyssCoin":
+                        coin_amt += cnt * lc
+        if coin_amt > 0:
+            abyssal_maze_coins[qid] = coin_amt
+
+    gr_export_keys = (
+        "PossibleEngageCharaLimitBreakCount",
+        "PossibleEngageCharaClassUpCount",
+        "Fragment_Receive_Today_Receivable_Count",
+        "Fragment_Receive_Favorability_Level",
+        "CharaFavorite",
+        "CharaFavoriteLvMax",
+        "CharaLimitBrakeMax",
+        "EquipmentLvMax",
+        "EquipmentLimitBrakeMax",
+        "EquipmentEnchantSlotMax",
+        "EquipmentPossessionLimit",
+        "Shop_TimeUpdate_Stone_Cost",
+        "Shop_TimeUpdate_UpdateLimit",
+        "New_Acquisition_Character_Bonus_Fragment",
+        "New_Acquisition_Character_Bonus_FreeGem",
+        "Present_NewCharacterFragment_DaysLimit",
+        "StarInitialCountOfRarity_N",
+        "StarInitialCountOfRarity_R",
+        "StarInitialCountOfRarity_SR",
+        "StarInitialCountOfRarity_SSR",
+        "StarInitialCountOfRarity_UR",
+        "StarInitialCountOfRarity_Equipment_N",
+        "StarInitialCountOfRarity_Equipment_R",
+        "StarInitialCountOfRarity_Equipment_SR",
+        "StarInitialCountOfRarity_Equipment_SSR",
+        "StarInitialCountOfRarity_Equipment_UR",
+        "First_Amulet_Release_Class_Level",
+        "Second_Amulet_Release_Class_Level",
+        "Regular_Dice_Receive_Today_Receivable_Count",
+        "Limited_Dice_Receive_Today_Receivable_Count",
+        "ClassBack_Admit_Step",
+        "ClassBack_Endpoint",
+        "ClassUp_Caution_Rank",
+        "LegendMastery_UseRune",
+        "LegendMastery_UseSubItem",
+        "MasterMastery_UseRune",
+        "MasterMastery_UseSubItem",
+        "tenmeiMastery_MAXLevel",
+        "UserRank_To_Gold_Rate",
+        "Friend_Coin_Daily_Limit",
+        "DropRate_By_LimitBreakCount",
+    )
+    gr_export = {}
+    for gk in gr_export_keys:
+        if gk in ground_rule_map:
+            v = ground_rule_map[gk]
+            gr_export[gk] = safe_int(v, 0) if re.fullmatch(r"-?\d+", v) else v
+
+    growth_rules = {
+        "character_break_limit": char_bl_rules,
+        "class_up": {"costs": cls_up_costs, "back_costs": cls_back_costs},
+        "training_board": {"node_level_up": tb_node_lvup_costs},
+        "memory_book": {"node_costs": mb_node_costs},
+        "legend_mastery": {
+            "nodes": lm_nodes_rules,
+            "request_groups": lm_req_groups,
+            "request_nodes": lm_req_nodes,
+            "master_mastery": lm_master_rules,
+            "tenmei_mastery": lm_tenmei_meta,
+            "tenmei_groups": lm_tenmei_groups,
+        },
+        "enchant": {
+            "enchants": enchant_entries,
+            "costs": enchant_costs,
+            "status_ranges": enchant_status_ranges,
+            "double_effects": double_enchant_effects,
+            "quatro_effects": quatro_enchant_effects,
+            "amulet_synthesis_costs": am_synth_costs,
+            "amulet_grade_weights": am_grade_weights,
+            "amulet_random_abilities": am_rnd_abilities,
+            "amulet_skill_values": am_skill_values,
+            "amulet_status_values": am_status_values,
+        },
+        "fragment_exchange": fragment_exchange_rules,
+        "receive_fragment_limits": receive_fragment_limits,
+        "ground_rule": gr_export,
+        "quest_daily_limits": {
+            "clear_limits": quest_daily_clear_limits,
+            "daily_rewards": quest_daily_reward_rules,
+            "invasion_limits": invasion_daily_limits,
+        },
+        "abyssal_maze_coins": abyssal_maze_coins,
+    }
 
     # Compact game catalog for runtime server logic (gacha rolling, quest rewards, character creation, board game, abyssal maze, slot, tutorial, exact status engine)
     catalog = {
@@ -4881,7 +5683,12 @@ def main():
         "gacha_bonuses": gacha_bonuses,
         "joined_rewards": joined_rewards,
         "new_char_bonus_free_gem": new_char_bonus_free_gem,
-        "fragments": {"by_char": frag_by_char, "by_rarity": frag_by_rarity},
+        "fragments": {"by_char": frag_by_char, "by_character": frag_by_character, "by_rarity": frag_by_rarity},
+        "equipment_catalog": equipment_catalog,
+        "amulet_catalog": amulet_catalog,
+        "active_campaigns": active_campaigns,
+        "login_bonus_catalog": login_bonus_catalog,
+        "growth_rules": growth_rules,
         "quests": quest_catalog,
         "rewards": {"list": rew_list_map, "decision": rew_dec_map, "random": rew_rnd_map, "box": rew_box_map},
         "curves": curves,
@@ -4980,6 +5787,55 @@ def main():
     assert gacha_guarantees["Sp00019"]["slot_mode"] == "pity_100"
     assert "Sp90027_Step1" not in gacha_guarantees and "Sp90027_Step4" not in gacha_guarantees
     assert "NPick00270" not in gacha_guarantees
+
+    # Wave 1A official seed & catalog invariants (D1, D2, Q1, Q3, Q5, D5)
+    assert len(catalog["equipment_catalog"]) == 420, f"Expected 420 equipments, got {len(catalog['equipment_catalog'])}"
+    assert len(catalog["amulet_catalog"]) == 24, f"Expected 24 amulets, got {len(catalog['amulet_catalog'])}"
+    assert catalog["equipment_catalog"]["Item_Equipment_R_01"]["max_status"] == {
+        "Hp": 267, "PhysicalAttack": 65, "PhysicalDefence": 0,
+        "MagicalAttack": 65, "MagicalDefence": 0, "Technique": 0, "PhysicalAndMagicalAttack": 0,
+    }, f"Bad Item_Equipment_R_01 max_status: {catalog['equipment_catalog']['Item_Equipment_R_01']['max_status']}"
+    assert catalog["equipment_catalog"]["Item_Equipment_R_01"]["initial_break_limit"] == 1
+    assert catalog["equipment_catalog"]["Item_Equipment_SSR_0102"]["initial_break_limit"] == 2
+    assert catalog["equipment_catalog"]["Item_Equipment_R_16"]["max_status"]["Hp"] == 0, "Event fodder R_16 must have 0 HP"
+    assert catalog["fragments"]["by_rarity"] == {"1": 0, "2": 5, "3": 20, "4": 50, "5": 50}
+    assert len(catalog["fragments"]["by_character"]) == len(all_main_ids) + len(all_supp_ids)
+    assert catalog["fragments"]["by_character"]["Ch000100101"] == 0
+    assert fresh_data["result"]["ItemList"]["EquipmentList"] == []
+    assert fresh_data["result"]["ItemList"]["amulet_list"] == []
+    assert fresh_data["result"]["UserData"]["profileMessage"] == ""
+    assert not any(x["master_item_id"] == "Item_MyPageBGM_0000" for x in fresh_data["result"]["ItemList"]["AllItemList"])
+    assert fresh_data["result"]["freeStoneBalance"] == 0
+    assert fresh_data["result"]["paidStoneBalance"] == 999999
+    assert fresh_data["result"]["UserData"]["stamina"] == 9999
+    assert set(full_data["result"]["contents_release_read_list"]) == {safe_int(r.get("UnlockContent")) for r in rel_contents if safe_int(r.get("UnlockContent")) > 0}
+    assert all(k in catalog["active_campaigns"]["quest_campaigns"] for k in ("408", "417", "418", "419"))
+    assert "15" in catalog["active_campaigns"]["receive_fragment_campaigns"]
+    assert catalog["active_campaigns"]["board_game_campaigns"]["100019"]["content_fixed_value"] == 3
+    assert len(catalog["login_bonus_catalog"]["groups"]["20210527_0000"]["days"]) == 14
+    assert len(catalog["login_bonus_catalog"]["groups"]["LoginBonusEvent_20260203_0000"]["days"]) == 10
+    assert len(catalog["growth_rules"]["abyssal_maze_coins"]) == 733
+    assert catalog["growth_rules"]["ground_rule"]["PossibleEngageCharaLimitBreakCount"] == 5
+    assert catalog["growth_rules"]["ground_rule"]["Fragment_Receive_Today_Receivable_Count"] == 9
+    assert catalog["growth_rules"]["ground_rule"]["Shop_TimeUpdate_Stone_Cost"] == 5
+    assert catalog["growth_rules"]["ground_rule"]["New_Acquisition_Character_Bonus_Fragment"] == 20
+    # Zero dangling item references across equipment/amulet catalogs & login bonus rewards
+    _all_valid_items = {it.get("ItemId", "").strip() for it in items if it.get("ItemId", "").strip()}
+    for _eqk, _eqv in catalog["equipment_catalog"].items():
+        for _blc in _eqv["break_limit_costs"].values():
+            for _ci in _blc["cost"] + _blc["substitutable_cost"]:
+                assert _ci["item_id"] in _all_valid_items, f"Dangling eq break cost item {_ci['item_id']} in {_eqk}"
+        for _eid in _eqv["enchant_pool"]:
+            assert _eid in catalog["growth_rules"]["enchant"]["enchants"], f"Dangling enchant {_eid} in {_eqk}"
+    for _amk, _amv in catalog["amulet_catalog"].items():
+        for _blc in _amv["break_limit_costs"].values():
+            for _ci in _blc["cost"] + _blc["substitutable_cost"]:
+                assert _ci["item_id"] in _all_valid_items, f"Dangling am break cost item {_ci['item_id']} in {_amk}"
+    for _lbid in catalog["login_bonus_catalog"]["permanent_ids"]:
+        for _day in catalog["login_bonus_catalog"]["groups"][_lbid]["days"]:
+            for _rw in _day["rewards"]:
+                if _rw["sheet_type"] == 1:
+                    assert _rw["item_id"] in _all_valid_items, f"Dangling login bonus item {_rw['item_id']} in {_lbid}"
     dump_json("game_catalog.json", catalog)
 
     gacha_index = build_gacha_index(
