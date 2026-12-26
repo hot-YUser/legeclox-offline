@@ -2,7 +2,9 @@ package offlinecore
 
 import (
 	"fmt"
+	"math/rand"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -261,11 +263,25 @@ func (gs *GameState) levelFromTotalExpLocked(curveKey string, totalExp, maxLv in
 // In infinite mode it preserves the legacy level bump without consuming items.
 // Returns (ok, errMsg).
 func (gs *GameState) applyEnhanceMaterialsLocked(target map[string]any, body map[string]any, isAmulet bool, infiniteLevelDelta int) (bool, string) {
-	lvKey, maxLvKey, expKey, maxExpKey, curveKey := "CurrentLevel", "MaxLevel", "CurrentExp", "MaxExp", "equip_lv_exp"
+	lvKey, maxLvKey, expKey, maxExpKey, blKey, midKey, curveKey := "CurrentLevel", "MaxLevel", "CurrentExp", "MaxExp", "break_limit", "MasterEquipmentId", "equip_lv_exp"
 	if isAmulet {
-		lvKey, maxLvKey, expKey, maxExpKey, curveKey = "current_level", "max_level", "current_exp", "max_exp", "amulet_lv_exp"
+		lvKey, maxLvKey, expKey, maxExpKey, blKey, midKey, curveKey = "current_level", "max_level", "current_exp", "max_exp", "break_limit", "master_amulet_id", "amulet_lv_exp"
 	}
-	maxLv := toInt(target[maxLvKey], 50)
+	mid := strField(target, midKey)
+	bl := toInt(target[blKey], 1)
+	if bl < 1 {
+		bl = 1
+	}
+	maxLv := toInt(target[maxLvKey], 0)
+	if isAmulet {
+		if cMax := amuletMaxLevelForBreakLimit(gs.Catalog, mid, bl); cMax > 0 {
+			maxLv = cMax
+		}
+	} else {
+		if cMax := equipmentMaxLevelForBreakLimit(gs.Catalog, mid, bl); cMax > 0 {
+			maxLv = cMax
+		}
+	}
 	if maxLv < 1 {
 		maxLv = 50
 	}
@@ -286,6 +302,8 @@ func (gs *GameState) applyEnhanceMaterialsLocked(target map[string]any, body map
 			cur = maxLv
 		}
 		target[lvKey] = cur
+		target[maxLvKey] = maxLv
+		gs.recalcEquipmentOrAmuletLocked(target, isAmulet)
 		return true, ""
 	}
 
@@ -325,7 +343,465 @@ func (gs *GameState) applyEnhanceMaterialsLocked(target map[string]any, body map
 	if newLv > toInt(target[lvKey], 1) {
 		target[lvKey] = newLv
 	}
+	target[maxLvKey] = maxLv
+	if isAmulet {
+		if ce := amuletMaxExpForLevel(gs.Catalog, mid, maxLv); ce > 0 && toInt(target[maxExpKey], 0) == 0 {
+			target[maxExpKey] = ce
+		}
+	} else {
+		if ce := equipmentMaxExpForLevel(gs.Catalog, mid, maxLv); ce > 0 && toInt(target[maxExpKey], 0) == 0 {
+			target[maxExpKey] = ce
+		}
+	}
+	gs.recalcEquipmentOrAmuletLocked(target, isAmulet)
 	return true, ""
+}
+
+func updateEquipOrAmuletBaseStatus(target map[string]any, isAmulet bool, st map[string]any) {
+	if target == nil || len(st) == 0 {
+		return
+	}
+	listKey := "statusList"
+	if isAmulet {
+		listKey = "status_list"
+	}
+	arr, _ := target[listKey].([]any)
+	var base map[string]any
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok && toInt(m["type"], 0) == 1 {
+			base = m
+			break
+		}
+	}
+	if base == nil {
+		base = map[string]any{"type": 1}
+		arr = append([]any{base}, arr...)
+	}
+	for _, k := range []string{"Hp", "PhysicalAttack", "PhysicalDefence", "MagicalAttack", "MagicalDefence", "Technique"} {
+		if v, ok := st[k]; ok {
+			base[k] = toInt(v, 0)
+		}
+	}
+	if !isAmulet {
+		if v, ok := st["PhysicalAndMagicalAttack"]; ok {
+			base["PhysicalAndMagicalAttack"] = toInt(v, 0)
+		}
+	}
+	target[listKey] = arr
+}
+
+func (gs *GameState) recalcEquipmentOrAmuletLocked(target map[string]any, isAmulet bool) {
+	if target == nil {
+		return
+	}
+	if isAmulet {
+		mid := strField(target, "master_amulet_id")
+		lv := toInt(target["current_level"], 1)
+		if st := computeAmuletStatusFromCatalog(gs.Catalog, mid, lv); len(st) > 0 {
+			updateEquipOrAmuletBaseStatus(target, true, st)
+		}
+		return
+	}
+	mid := strField(target, "MasterEquipmentId")
+	lv := toInt(target["CurrentLevel"], 1)
+	if st := computeEquipmentStatusFromCatalog(gs.Catalog, mid, lv); len(st) > 0 {
+		updateEquipOrAmuletBaseStatus(target, false, st)
+	}
+}
+
+func (gs *GameState) consumeNeedMapLocked(need map[string]int, errPrefix string) (bool, string) {
+	if !gs.isFreshModeLocked() || len(need) == 0 {
+		return true, ""
+	}
+	keys := make([]string, 0, len(need))
+	for k, v := range need {
+		if k != "" && v > 0 && k != "Item_Stone_Paid" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if gs.itemAmountLocked(k) < need[k] {
+			return false, errPrefix + k
+		}
+	}
+	for _, k := range keys {
+		gs.consumeItemLocked(k, need[k])
+	}
+	return true, ""
+}
+
+func (gs *GameState) consumeCatalogBreakLimitCostsLocked(catKey, masterID string, fromBL, toBL int, altMats []string, consumedSameCount int) (bool, string) {
+	if !gs.isFreshModeLocked() || toBL <= fromBL {
+		return true, ""
+	}
+	catMap, _ := gs.Catalog[catKey].(map[string]any)
+	entry, _ := catMap[masterID].(map[string]any)
+	blCosts, _ := entry["break_limit_costs"].(map[string]any)
+
+	// Build remaining mutable pool of requested alternative materials so only IDs
+	// explicitly listed in each step's substitutable_cost can waive non-gold materials.
+	altRemaining := map[string]int{}
+	for _, mid := range altMats {
+		if mid != "" {
+			altRemaining[mid]++
+		}
+	}
+	need := map[string]int{}
+	sameRemaining := consumedSameCount
+	for step := fromBL + 1; step <= toBL; step++ {
+		if blCosts == nil {
+			continue
+		}
+		sc, _ := blCosts[strconv.Itoa(step)].(map[string]any)
+		if sc == nil {
+			continue
+		}
+		waiveNonGold := false
+		if sameRemaining > 0 {
+			waiveNonGold = true
+			sameRemaining--
+		} else if len(altRemaining) > 0 {
+			subRows, _ := sc["substitutable_cost"].([]any)
+			matchedID := ""
+			matchedCnt := 0
+			for _, sr := range subRows {
+				sm, ok := sr.(map[string]any)
+				if !ok {
+					continue
+				}
+				siid := strField(sm, "item_id")
+				scnt := toInt(sm["count"], 1)
+				if scnt <= 0 {
+					scnt = 1
+				}
+				if siid != "" && altRemaining[siid] >= scnt {
+					matchedID = siid
+					matchedCnt = scnt
+					break
+				}
+			}
+			if matchedID != "" {
+				altRemaining[matchedID] -= matchedCnt
+				if altRemaining[matchedID] <= 0 {
+					delete(altRemaining, matchedID)
+				}
+				need[matchedID] += matchedCnt
+				waiveNonGold = true
+			}
+		}
+		costRows, _ := sc["cost"].([]any)
+		for _, cr := range costRows {
+			cm, ok := cr.(map[string]any)
+			if !ok {
+				continue
+			}
+			iid := strField(cm, "item_id")
+			cnt := toInt(cm["count"], 0)
+			if iid == "" || cnt <= 0 {
+				continue
+			}
+			if waiveNonGold {
+				if iid == "Item_Currency_Gold" {
+					need[iid] += cnt
+				}
+			} else {
+				need[iid] += cnt
+			}
+		}
+	}
+	// Reject unrecognized or non-substitutable alternative material IDs instead of silently bypassing cost.
+	for badID, rem := range altRemaining {
+		if rem > 0 {
+			return false, "invalid alternative break limit material: " + badID
+		}
+	}
+	return gs.consumeNeedMapLocked(need, "insufficient break limit material: ")
+}
+
+func enchantStoneGrade(itemID string) int {
+	switch {
+	case strings.Contains(itemID, "_SSR_"):
+		return 4
+	case strings.Contains(itemID, "_SR_"):
+		return 3
+	case strings.Contains(itemID, "_R_"):
+		return 2
+	default:
+		return 3
+	}
+}
+
+func (gs *GameState) resolveEnchantRequestLocked(reqID string) (enchantID string, stoneItemID string, grade int, found bool) {
+	if reqID == "" {
+		return "", "", 3, false
+	}
+	gr, _ := gs.Catalog["growth_rules"].(map[string]any)
+	enRoot, _ := gr["enchant"].(map[string]any)
+	enchants, _ := enRoot["enchants"].(map[string]any)
+	if enchants == nil {
+		return reqID, "", 3, true
+	}
+	// Case 1: direct Enchant_XX ID — prefer a candidate stone the player currently owns,
+	// falling back to items[0] if none are owned.
+	if em, ok := enchants[reqID].(map[string]any); ok {
+		items, _ := em["items"].([]any)
+		firstStone := ""
+		stone := ""
+		for _, iv := range items {
+			s, ok2 := iv.(string)
+			if !ok2 || s == "" {
+				continue
+			}
+			if firstStone == "" {
+				firstStone = s
+			}
+			if gs.itemAmountLocked(s) >= 1 {
+				stone = s
+				break
+			}
+		}
+		if stone == "" {
+			stone = firstStone
+		}
+		return reqID, stone, enchantStoneGrade(stone), true
+	}
+	// Case 2: material stone ID (Item_Material_Enchant_SSR_01 etc.)
+	for eid, raw := range enchants {
+		em, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		items, _ := em["items"].([]any)
+		for _, iv := range items {
+			if s, ok2 := iv.(string); ok2 && s == reqID {
+				return eid, reqID, enchantStoneGrade(reqID), true
+			}
+		}
+	}
+	return reqID, reqID, enchantStoneGrade(reqID), true
+}
+
+func enchantAffixTypeID(key string) int {
+	switch key {
+	case "HP":
+		return 1
+	case "ATK":
+		return 2
+	case "DEF":
+		return 3
+	case "MATK":
+		return 4
+	case "MDEF":
+		return 5
+	case "HPPer":
+		return 6
+	case "ATKPer":
+		return 7
+	case "DEFPer":
+		return 8
+	case "MATKPer":
+		return 9
+	case "MDEFPer":
+		return 10
+	case "DEXPer":
+		return 11
+	default:
+		return 1
+	}
+}
+
+func (gs *GameState) rollEnchantListLocked(existing []any, partsType, grade int, lockSlots map[int]bool) []any {
+	gr, _ := gs.Catalog["growth_rules"].(map[string]any)
+	enRoot, _ := gr["enchant"].(map[string]any)
+	ranges, _ := enRoot["status_ranges"].([]any)
+	var affixes map[string]any
+	for _, raw := range ranges {
+		rm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if toInt(rm["grade"], 0) == grade && toInt(rm["parts_type"], 0) == partsType {
+			affixes, _ = rm["affixes"].(map[string]any)
+			break
+		}
+	}
+	if len(affixes) == 0 && len(ranges) > 0 {
+		if rm, ok := ranges[0].(map[string]any); ok {
+			affixes, _ = rm["affixes"].(map[string]any)
+		}
+	}
+	keys := make([]string, 0, len(affixes))
+	for k := range affixes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	const slotCount = 3
+	out := make([]any, 0, slotCount)
+	for i := 0; i < slotCount; i++ {
+		var curType, curVal, curMax int
+		if i < len(existing) {
+			if em, ok := existing[i].(map[string]any); ok {
+				curType = toInt(em["currentType"], 0)
+				curVal = toInt(em["currentValue"], 0)
+				curMax = toInt(em["currentMaxValue"], 0)
+			}
+		}
+		if lockSlots[i] && curType > 0 {
+			out = append(out, map[string]any{
+				"currentType":     curType,
+				"currentValue":    curVal,
+				"currentMaxValue": curMax,
+				"alterType":       curType,
+				"alterValue":      curVal,
+				"alterMaxValue":   curMax,
+			})
+			continue
+		}
+		altType, altVal, altMax := 1, 10, 20
+		if len(keys) > 0 {
+			k := keys[rand.Intn(len(keys))]
+			altType = enchantAffixTypeID(k)
+			if r, ok := affixes[k].(map[string]any); ok {
+				mn := int(toFloat(r["min"], 1))
+				mx := int(toFloat(r["max"], 1))
+				if mn < 1 {
+					mn = 1
+				}
+				if mx < mn {
+					mx = mn
+				}
+				altMax = mx
+				altVal = mn + rand.Intn(mx-mn+1)
+			}
+		}
+		out = append(out, map[string]any{
+			"currentType":     curType,
+			"currentValue":    curVal,
+			"currentMaxValue": curMax,
+			"alterType":       altType,
+			"alterValue":      altVal,
+			"alterMaxValue":   altMax,
+		})
+	}
+	return out
+}
+
+func (gs *GameState) applyAmuletSynthesisLocked(target, consume map[string]any) (bool, string) {
+	if target == nil || consume == nil {
+		return true, ""
+	}
+	mid := strField(target, "master_amulet_id")
+	amCat, _ := gs.Catalog["amulet_catalog"].(map[string]any)
+	entry, _ := amCat[mid].(map[string]any)
+	rarity := toInt(entry["rarity"], 2)
+	gr, _ := gs.Catalog["growth_rules"].(map[string]any)
+	enRoot, _ := gr["enchant"].(map[string]any)
+	if enRoot == nil {
+		return true, ""
+	}
+	// Deduct synthesis gold cost in normal economy mode
+	if costs, ok := enRoot["amulet_synthesis_costs"].(map[string]any); ok {
+		need := map[string]int{}
+		if rows, ok2 := costs[strconv.Itoa(rarity)].([]any); ok2 {
+			for _, cr := range rows {
+				if cm, ok3 := cr.(map[string]any); ok3 {
+					need[strField(cm, "item_id")] += toInt(cm["count"], 0)
+				}
+			}
+		}
+		if okCost, errMsg := gs.consumeNeedMapLocked(need, "insufficient synthesis currency: "); !okCost {
+			return false, errMsg
+		}
+	}
+	// Roll grade from amulet_grade_weights[rarity]
+	grade := 1
+	if gwMap, ok := enRoot["amulet_grade_weights"].(map[string]any); ok {
+		if wm, ok2 := gwMap[strconv.Itoa(rarity)].(map[string]any); ok2 {
+			totalW := 0
+			for g := 1; g <= 5; g++ {
+				totalW += toInt(wm[strconv.Itoa(g)], 0)
+			}
+			if totalW > 0 {
+				roll := rand.Intn(totalW)
+				acc := 0
+				for g := 1; g <= 5; g++ {
+					acc += toInt(wm[strconv.Itoa(g)], 0)
+					if roll < acc {
+						grade = g
+						break
+					}
+				}
+			}
+		}
+	}
+	// Preserve consume amulet's status/skill if present, otherwise roll from amulet_status_values / amulet_skill_values
+	if stType := toInt(consume["status_type"], 0); stType > 0 {
+		target["status_type"] = stType
+		target["status_effect_grade"] = grade
+		val := toFloat(consume["status_effect_value"], 0)
+		if svAll, ok := enRoot["amulet_status_values"].(map[string]any); ok {
+			if svByType, ok2 := svAll[strconv.Itoa(stType)].(map[string]any); ok2 {
+				if sv, ok3 := svByType[strconv.Itoa(grade)].(map[string]any); ok3 {
+					val = rollSteppedFloat(toFloat(sv["min"], val), toFloat(sv["max"], val), toFloat(sv["step"], 0.5))
+				}
+			}
+		}
+		target["status_effect_value"] = val
+	} else {
+		stType = 1 + rand.Intn(5)
+		target["status_type"] = stType
+		target["status_effect_grade"] = grade
+		if svAll, ok := enRoot["amulet_status_values"].(map[string]any); ok {
+			if svByType, ok2 := svAll[strconv.Itoa(stType)].(map[string]any); ok2 {
+				if sv, ok3 := svByType[strconv.Itoa(grade)].(map[string]any); ok3 {
+					target["status_effect_value"] = rollSteppedFloat(toFloat(sv["min"], 1), toFloat(sv["max"], 2), toFloat(sv["step"], 0.5))
+				}
+			}
+		}
+	}
+	if skID := strField(consume, "skill_id"); skID != "" {
+		target["skill_id"] = skID
+		target["skill_effect_grade"] = grade
+		val := toFloat(consume["skill_effect_value"], 0)
+		if skAll, ok := enRoot["amulet_skill_values"].(map[string]any); ok {
+			if skByID, ok2 := skAll[skID].(map[string]any); ok2 {
+				if sv, ok3 := skByID[strconv.Itoa(grade)].(map[string]any); ok3 {
+					val = rollSteppedFloat(toFloat(sv["min"], val), toFloat(sv["max"], val), toFloat(sv["step"], 1.0))
+				}
+			}
+		}
+		target["skill_effect_value"] = val
+	}
+	return true, ""
+}
+
+func rollSteppedFloat(mn, mx, step float64) float64 {
+	if mx <= mn || step <= 0 {
+		return mn
+	}
+	steps := int((mx-mn)/step + 0.5)
+	if steps <= 0 {
+		return mn
+	}
+	return mn + float64(rand.Intn(steps+1))*step
+}
+
+func toFloat(v any, def float64) float64 {
+	switch t := v.(type) {
+	case float64:
+		return t
+	case int:
+		return float64(t)
+	case int64:
+		return float64(t)
+	case string:
+		if f, err := strconv.ParseFloat(t, 64); err == nil {
+			return f
+		}
+	}
+	return def
 }
 
 // memoryBookNodeIDsForRequest resolves official JP 5.1.0 MemoryBookNode.csv node IDs
@@ -426,17 +902,35 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 				rmSet[rid] = true
 			}
 		}
+		if em != nil {
+			if addBL := len(rmSet) + len(altMats); addBL > 0 {
+				curBL := toInt(em["break_limit"], 1)
+				newBL := curBL + addBL
+				if newBL > 5 {
+					newBL = 5
+				}
+				mid := strField(em, "MasterEquipmentId")
+				if ok, errMsg := gs.consumeCatalogBreakLimitCostsLocked("equipment_catalog", mid, curBL, newBL, altMats, len(rmSet)); !ok {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, errMsg)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+				em["break_limit"] = newBL
+				maxLv := equipmentMaxLevelForBreakLimit(gs.Catalog, mid, newBL)
+				if maxLv <= 0 {
+					maxLv = newBL * 10
+				}
+				em["MaxLevel"] = maxLv
+				if maxExp := equipmentMaxExpForLevel(gs.Catalog, mid, maxLv); maxExp > 0 {
+					em["MaxExp"] = maxExp
+				}
+				gs.recalcEquipmentOrAmuletLocked(em, false)
+			}
+		}
 		removed := gs.removeEquipmentsLocked(rmSet)
 		var targetEq any = defaultEmptyEquipmentObj()
 		if em != nil {
-			if addBL := len(removed) + len(altMats); addBL > 0 {
-				bl := toInt(em["break_limit"], 0) + addBL
-				if bl > 5 {
-					bl = 5
-				}
-				em["break_limit"] = bl
-				em["MaxLevel"] = 50
-			}
 			targetEq = em
 		}
 		mainOut := gs.ownerMainOfEquipLocked(em)
@@ -460,22 +954,51 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 	case "baggage/breakLimitEquipment":
 		eqID := toInt64(body["targetEquipmentUserId"], toInt64(body["target_equipment_user_id"], 0))
 		consumeID := toInt64(body["consumeEquipmentUserId"], 0)
+		altMat := strField(body, "alternativeMaterialId", "alternative_material_id")
+		var altMats []string
+		if altMat != "" {
+			altMats = []string{altMat}
+		}
 		em, _ := gs.findEquipmentLocked(eqID)
 		var removedID int64
-		if consumeID > 0 && consumeID != eqID {
+		var targetEq any = defaultEmptyEquipmentObj()
+		if em != nil {
+			curBL := toInt(em["break_limit"], 1)
+			newBL := curBL + 1
+			if newBL > 5 {
+				newBL = 5
+			}
+			sameCnt := 0
+			if consumeID > 0 && consumeID != eqID {
+				sameCnt = 1
+			}
+			mid := strField(em, "MasterEquipmentId")
+			if ok, errMsg := gs.consumeCatalogBreakLimitCostsLocked("equipment_catalog", mid, curBL, newBL, altMats, sameCnt); !ok {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 2001, errMsg)
+				gs.addLog(r.Method, "/v1/"+p, 200)
+				return
+			}
+			if sameCnt > 0 {
+				if rm := gs.removeEquipmentsLocked(map[int64]bool{consumeID: true}); len(rm) > 0 {
+					removedID = rm[0]
+				}
+			}
+			em["break_limit"] = newBL
+			maxLv := equipmentMaxLevelForBreakLimit(gs.Catalog, mid, newBL)
+			if maxLv <= 0 {
+				maxLv = newBL * 10
+			}
+			em["MaxLevel"] = maxLv
+			if maxExp := equipmentMaxExpForLevel(gs.Catalog, mid, maxLv); maxExp > 0 {
+				em["MaxExp"] = maxExp
+			}
+			gs.recalcEquipmentOrAmuletLocked(em, false)
+			targetEq = em
+		} else if consumeID > 0 && consumeID != eqID {
 			if rm := gs.removeEquipmentsLocked(map[int64]bool{consumeID: true}); len(rm) > 0 {
 				removedID = rm[0]
 			}
-		}
-		var targetEq any = defaultEmptyEquipmentObj()
-		if em != nil {
-			bl := toInt(em["break_limit"], 0) + 1
-			if bl > 5 {
-				bl = 5
-			}
-			em["break_limit"] = bl
-			em["MaxLevel"] = 50
-			targetEq = em
 		}
 		mainOut := gs.ownerMainOfEquipLocked(em)
 		_ = gs.saveUserDataLocked()
@@ -500,13 +1023,48 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		em, _ := gs.findEquipmentLocked(eqID)
 		var targetEq any = defaultEmptyEquipmentObj()
 		if em != nil {
-			enchID := strField(body, "enchantItemMasterId", "enchantId", "master_enchant_id")
-			if enchID == "" {
-				enchID = "Enchant_04"
-			}
-			em["previewEnchantId"] = enchID
-			if _, ok := em["enchantList"].([]any); !ok {
-				em["enchantList"] = []any{}
+			reqEnch := strField(body, "enchantItemMasterId", "enchantId", "master_enchant_id", "enchant_item_master_id")
+			if reqEnch != "" {
+				enchID, stoneID, grade, _ := gs.resolveEnchantRequestLocked(reqEnch)
+				need := map[string]int{}
+				if stoneID != "" {
+					need[stoneID]++
+				}
+				if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+					if enRoot, ok2 := gr["enchant"].(map[string]any); ok2 {
+						if costs, ok3 := enRoot["costs"].(map[string]any); ok3 {
+							if rows, ok4 := costs[strconv.Itoa(grade)].([]any); ok4 {
+								for _, cr := range rows {
+									if cm, ok5 := cr.(map[string]any); ok5 {
+										need[strField(cm, "item_id")] += toInt(cm["count"], 0)
+									}
+								}
+							}
+						}
+					}
+				}
+				if ok, errMsg := gs.consumeNeedMapLocked(need, "insufficient enchant material: "); !ok {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, errMsg)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+				partsType := 1
+				if ec, ok := gs.Catalog["equipment_catalog"].(map[string]any); ok {
+					if info, ok2 := ec[strField(em, "MasterEquipmentId")].(map[string]any); ok2 {
+						partsType = toInt(info["parts_type"], 1)
+					}
+				}
+				lockSlots := map[int]bool{}
+				for _, s := range int64SliceFromAny(body["lockSlotNumbers"]) {
+					lockSlots[int(s)] = true
+				}
+				for _, s := range int64SliceFromAny(body["lock_slot_numbers"]) {
+					lockSlots[int(s)] = true
+				}
+				existing, _ := em["enchantList"].([]any)
+				em["previewEnchantId"] = enchID
+				em["enchantList"] = gs.rollEnchantListLocked(existing, partsType, grade, lockSlots)
 			}
 			targetEq = em
 		}
@@ -531,9 +1089,19 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 			if prev, ok := em["previewEnchantId"].(string); ok && prev != "" {
 				em["currentEnchantId"] = prev
 			}
+			if arr, ok := em["enchantList"].([]any); ok {
+				for _, it := range arr {
+					if det, ok2 := it.(map[string]any); ok2 && toInt(det["alterType"], 0) > 0 {
+						det["currentType"] = det["alterType"]
+						det["currentValue"] = det["alterValue"]
+						det["currentMaxValue"] = det["alterMaxValue"]
+					}
+				}
+			}
 			em["previewEnchantId"] = nil
 			targetEq = em
 		}
+		// ownerMainOfEquipLocked calls recalcCharStatusLocked on the equipping main character.
 		mainOut := gs.ownerMainOfEquipLocked(em)
 		_ = gs.saveUserDataLocked()
 		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
@@ -550,22 +1118,58 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 	case "baggage/enchant_equipment_start_bulk":
 		eqID := toInt64(body["target_equipment_user_id"], toInt64(body["targetEquipmentUserId"], 0))
 		em, _ := gs.findEquipmentLocked(eqID)
+		costItems := []any{}
 		var targetEq any = defaultEmptyEquipmentObj()
 		if em != nil {
-			enchID := strField(body, "enchant_item_master_id", "enchantItemMasterId")
-			if enchID == "" {
-				enchID = "Enchant_04"
-			}
-			em["previewEnchantId"] = enchID
-			if _, ok := em["enchantList"].([]any); !ok {
-				em["enchantList"] = []any{}
+			reqEnch := strField(body, "enchant_item_master_id", "enchantItemMasterId", "enchantId")
+			if reqEnch != "" {
+				enchID, stoneID, grade, _ := gs.resolveEnchantRequestLocked(reqEnch)
+				need := map[string]int{}
+				if stoneID != "" {
+					need[stoneID]++
+				}
+				if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+					if enRoot, ok2 := gr["enchant"].(map[string]any); ok2 {
+						if costs, ok3 := enRoot["costs"].(map[string]any); ok3 {
+							if rows, ok4 := costs[strconv.Itoa(grade)].([]any); ok4 {
+								for _, cr := range rows {
+									if cm, ok5 := cr.(map[string]any); ok5 {
+										need[strField(cm, "item_id")] += toInt(cm["count"], 0)
+									}
+								}
+							}
+						}
+					}
+				}
+				if ok, errMsg := gs.consumeNeedMapLocked(need, "insufficient enchant material: "); !ok {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, errMsg)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+				for iid, cnt := range need {
+					costItems = append(costItems, map[string]any{"sheet_type": 1, "master_id": iid, "amount": cnt, "activate": ""})
+				}
+				partsType := 1
+				if ec, ok := gs.Catalog["equipment_catalog"].(map[string]any); ok {
+					if info, ok2 := ec[strField(em, "MasterEquipmentId")].(map[string]any); ok2 {
+						partsType = toInt(info["parts_type"], 1)
+					}
+				}
+				lockSlots := map[int]bool{}
+				for _, s := range int64SliceFromAny(body["lock_slot_numbers"]) {
+					lockSlots[int(s)] = true
+				}
+				existing, _ := em["enchantList"].([]any)
+				em["previewEnchantId"] = enchID
+				em["enchantList"] = gs.rollEnchantListLocked(existing, partsType, grade, lockSlots)
 			}
 			targetEq = em
 		}
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
 		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
-			"cost_items":                    []any{},
+			"cost_items":                    costItems,
 			"player_all_asset":              pa,
 			"targetEquipment":               targetEq,
 			"MissionProgressList":           []any{},
@@ -608,6 +1212,13 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		amID := toInt64(body["target_amulet_user_id"], toInt64(body["targetAmuletUserId"], 0))
 		am, _ := gs.findAmuletLocked(amID)
 		altMats := strSliceFromAny(body["breaklimit_alternative_material_id_list"])
+		blConsumed := int64SliceFromAny(body["breaklimit_amulet_user_id_list"])
+		rmSet := map[int64]bool{}
+		for _, rid := range blConsumed {
+			if rid > 0 && rid != amID {
+				rmSet[rid] = true
+			}
+		}
 		var targetAm any = defaultEmptyAmuletObj()
 		if am != nil {
 			if ok, errMsg := gs.applyEnhanceMaterialsLocked(am, body, true, 10); !ok {
@@ -616,14 +1227,31 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 				gs.addLog(r.Method, "/v1/"+p, 200)
 				return
 			}
-			if len(altMats) > 0 {
-				bl := toInt(am["break_limit"], 0) + len(altMats)
-				if bl > 5 {
-					bl = 5
+			if addBL := len(rmSet) + len(altMats); addBL > 0 {
+				curBL := toInt(am["break_limit"], 1)
+				newBL := curBL + addBL
+				if newBL > 5 {
+					newBL = 5
 				}
-				am["break_limit"] = bl
-				am["max_level"] = 50
+				mid := strField(am, "master_amulet_id")
+				if ok, errMsg := gs.consumeCatalogBreakLimitCostsLocked("amulet_catalog", mid, curBL, newBL, altMats, len(rmSet)); !ok {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, errMsg)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+				am["break_limit"] = newBL
+				maxLv := amuletMaxLevelForBreakLimit(gs.Catalog, mid, newBL)
+				if maxLv <= 0 {
+					maxLv = newBL * 10
+				}
+				am["max_level"] = maxLv
+				if maxExp := amuletMaxExpForLevel(gs.Catalog, mid, maxLv); maxExp > 0 {
+					am["max_exp"] = maxExp
+				}
+				gs.recalcEquipmentOrAmuletLocked(am, true)
 			}
+			gs.removeAmuletsLocked(rmSet)
 			targetAm = am
 		}
 		mainOut, suppOut := gs.ownersOfAmuletLocked(am)
@@ -647,22 +1275,51 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 	case "baggage/break_limit_amulet":
 		amID := toInt64(body["target_amulet_user_id"], toInt64(body["targetAmuletUserId"], 0))
 		consumeID := toInt64(body["consume_amulet_user_id"], 0)
+		altMat := strField(body, "alternative_material_id", "alternativeMaterialId")
+		var altMats []string
+		if altMat != "" {
+			altMats = []string{altMat}
+		}
 		am, _ := gs.findAmuletLocked(amID)
 		var removedID int64
-		if consumeID > 0 && consumeID != amID {
+		var targetAm any = defaultEmptyAmuletObj()
+		if am != nil {
+			curBL := toInt(am["break_limit"], 1)
+			newBL := curBL + 1
+			if newBL > 5 {
+				newBL = 5
+			}
+			sameCnt := 0
+			if consumeID > 0 && consumeID != amID {
+				sameCnt = 1
+			}
+			mid := strField(am, "master_amulet_id")
+			if ok, errMsg := gs.consumeCatalogBreakLimitCostsLocked("amulet_catalog", mid, curBL, newBL, altMats, sameCnt); !ok {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 2001, errMsg)
+				gs.addLog(r.Method, "/v1/"+p, 200)
+				return
+			}
+			if sameCnt > 0 {
+				if rm := gs.removeAmuletsLocked(map[int64]bool{consumeID: true}); len(rm) > 0 {
+					removedID = rm[0]
+				}
+			}
+			am["break_limit"] = newBL
+			maxLv := amuletMaxLevelForBreakLimit(gs.Catalog, mid, newBL)
+			if maxLv <= 0 {
+				maxLv = newBL * 10
+			}
+			am["max_level"] = maxLv
+			if maxExp := amuletMaxExpForLevel(gs.Catalog, mid, maxLv); maxExp > 0 {
+				am["max_exp"] = maxExp
+			}
+			gs.recalcEquipmentOrAmuletLocked(am, true)
+			targetAm = am
+		} else if consumeID > 0 && consumeID != amID {
 			if rm := gs.removeAmuletsLocked(map[int64]bool{consumeID: true}); len(rm) > 0 {
 				removedID = rm[0]
 			}
-		}
-		var targetAm any = defaultEmptyAmuletObj()
-		if am != nil {
-			bl := toInt(am["break_limit"], 0) + 1
-			if bl > 5 {
-				bl = 5
-			}
-			am["break_limit"] = bl
-			am["max_level"] = 50
-			targetAm = am
 		}
 		_, suppOut := gs.ownersOfAmuletLocked(am)
 		_ = gs.saveUserDataLocked()
@@ -686,6 +1343,18 @@ func (gs *GameState) handleBaggageV2(w http.ResponseWriter, r *http.Request, p s
 		amID := toInt64(body["target_amulet_user_id"], toInt64(body["targetAmuletUserId"], 0))
 		consumeID := toInt64(body["consume_amulet_user_id"], 0)
 		am, _ := gs.findAmuletLocked(amID)
+		var consumeAm map[string]any
+		if consumeID > 0 && consumeID != amID {
+			consumeAm, _ = gs.findAmuletLocked(consumeID)
+		}
+		if am != nil && consumeAm != nil {
+			if ok, errMsg := gs.applyAmuletSynthesisLocked(am, consumeAm); !ok {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 2001, errMsg)
+				gs.addLog(r.Method, "/v1/"+p, 200)
+				return
+			}
+		}
 		var removedID int64
 		if consumeID > 0 && consumeID != amID {
 			if rm := gs.removeAmuletsLocked(map[int64]bool{consumeID: true}); len(rm) > 0 {
@@ -949,47 +1618,160 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 		if isSupp {
 			statusCode = "ユーザ用サポート1"
 		}
+		soldierType := 1
+		if ch != nil {
+			if st := toInt(ch["soldier_type"], 0); st > 0 {
+				soldierType = st
+			} else if cCat, ok := gs.Catalog["characters"].(map[string]any); ok {
+				if cm, ok2 := cCat[cid].(map[string]any); ok2 {
+					if st2 := toInt(cm["soldier_type"], 0); st2 > 0 {
+						soldierType = st2
+					}
+				}
+			}
+		}
+		defaultCharType := 1
+		if isSupp {
+			defaultCharType = 2
+		}
 		arr, _ := res["TrainingNode"].([]any)
-		updatedNodes := []any{}
-		upsertNode := func(nid string, targetLv int) {
+		// Collect planned node upgrades and validate material costs atomically in normal economy mode.
+		type tbPlan struct {
+			nid       string
+			boardType int
+			nodeType  int
+			massX     int
+			massY     int
+			fromLv    int
+			toLv      int
+			existing  map[string]any
+		}
+		plans := []tbPlan{}
+		findExistingNode := func(nid string) map[string]any {
+			for _, it := range arr {
+				if m, ok := it.(map[string]any); ok && m["MasterCharacterId"] == cid && m["NodeId"] == nid {
+					return m
+				}
+			}
+			return nil
+		}
+		addPlan := func(nid string, targetLv, bt, nt, mx, my int) {
 			if cid == "" || nid == "" {
 				return
 			}
-			for _, it := range arr {
-				if m, ok := it.(map[string]any); ok && m["MasterCharacterId"] == cid && m["NodeId"] == nid {
-					if targetLv > 0 {
-						m["Level"] = targetLv
-					} else {
-						m["Level"] = toInt(m["Level"], 0) + 1
-					}
-					updatedNodes = append(updatedNodes, m)
-					return
+			ex := findExistingNode(nid)
+			fromLv := 0
+			if ex != nil {
+				fromLv = toInt(ex["Level"], 0)
+				if bt == 0 {
+					bt = toInt(ex["BoardType"], 1)
 				}
 			}
-			lv := targetLv
-			if lv <= 0 {
-				lv = 1
+			if bt <= 0 {
+				bt = 1
 			}
-			node := map[string]any{
-				"MasterCharacterId": cid,
-				"MasterStatusCode":  statusCode,
-				"NodeId":            nid,
-				"BoardType":         intField(body, 1, "board_type", "boardType", "BoardType"),
-				"NodeMassX":         intField(body, 1, "node_mass_x", "NodeMassX"),
-				"NodeMassY":         intField(body, 1, "node_mass_y", "NodeMassY"),
-				"Level":             lv,
+			if nt <= 0 {
+				nt = bt*100 + 1
 			}
-			arr = append(arr, node)
-			updatedNodes = append(updatedNodes, node)
+			toLv := targetLv
+			if toLv <= 0 {
+				toLv = fromLv + 1
+			}
+			plans = append(plans, tbPlan{nid: nid, boardType: bt, nodeType: nt, massX: mx, massY: my, fromLv: fromLv, toLv: toLv, existing: ex})
 		}
 		if nodes, ok := body["Nodes"].([]any); ok && len(nodes) > 0 {
 			for _, n := range nodes {
 				if nm, ok := n.(map[string]any); ok {
-					upsertNode(strField(nm, "NodeId", "node_id", "nodeId"), intField(nm, 1, "Level", "level"))
+					addPlan(
+						strField(nm, "NodeId", "node_id", "nodeId"),
+						intField(nm, 1, "Level", "level"),
+						intField(nm, 0, "BoardType", "boardType", "board_type"),
+						intField(nm, 0, "NodeType", "nodeType", "node_type"),
+						intField(nm, 1, "NodeMassX", "node_mass_x"),
+						intField(nm, 1, "NodeMassY", "node_mass_y"),
+					)
 				}
 			}
 		} else if nid := strField(body, "node_id", "nodeId", "NodeId"); nid != "" {
-			upsertNode(nid, intField(body, 0, "Level", "level"))
+			addPlan(
+				nid,
+				intField(body, 0, "Level", "level"),
+				intField(body, 0, "board_type", "boardType", "BoardType"),
+				intField(body, 0, "node_type", "nodeType", "NodeType"),
+				intField(body, 1, "node_mass_x", "NodeMassX"),
+				intField(body, 1, "node_mass_y", "NodeMassY"),
+			)
+		}
+		if gs.isFreshModeLocked() && len(plans) > 0 {
+			need := map[string]int{}
+			if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+				if tb, ok2 := gr["training_board"].(map[string]any); ok2 {
+					if nlu, ok3 := tb["node_level_up"].(map[string]any); ok3 {
+						for _, pl := range plans {
+							for lv := pl.fromLv + 1; lv <= pl.toLv; lv++ {
+								key := fmt.Sprintf("%d_%d_%d", pl.nodeType, defaultCharType, lv)
+								entry, _ := nlu[key].(map[string]any)
+								if entry == nil {
+									// Fallback to base type 101/201 for the same board & level
+									altKey := fmt.Sprintf("%d_%d_%d", pl.boardType*100+1, defaultCharType, lv)
+									entry, _ = nlu[altKey].(map[string]any)
+								}
+								if entry == nil {
+									continue
+								}
+								tags, _ := entry["tags"].([]any)
+								for _, tr := range tags {
+									tm, ok4 := tr.(map[string]any)
+									if !ok4 {
+										continue
+									}
+									bySol, _ := tm["by_soldier_type"].(map[string]any)
+									if bySol == nil {
+										continue
+									}
+									costObj, _ := bySol[strconv.Itoa(soldierType)].(map[string]any)
+									if costObj == nil {
+										costObj, _ = bySol["1"].(map[string]any)
+									}
+									if costObj != nil {
+										iid := strField(costObj, "item_id")
+										cnt := toInt(costObj["count"], 0)
+										if iid != "" && cnt > 0 {
+											need[iid] += cnt
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if ok, errMsg := gs.consumeNeedMapLocked(need, "insufficient training board material: "); !ok {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 2001, errMsg)
+				gs.addLog(r.Method, "/v1/"+p, 200)
+				return
+			}
+		}
+
+		updatedNodes := []any{}
+		for _, pl := range plans {
+			if pl.existing != nil {
+				pl.existing["Level"] = pl.toLv
+				updatedNodes = append(updatedNodes, pl.existing)
+				continue
+			}
+			node := map[string]any{
+				"MasterCharacterId": cid,
+				"MasterStatusCode":  statusCode,
+				"NodeId":            pl.nid,
+				"BoardType":         pl.boardType,
+				"NodeMassX":         pl.massX,
+				"NodeMassY":         pl.massY,
+				"Level":             pl.toLv,
+			}
+			arr = append(arr, node)
+			updatedNodes = append(updatedNodes, node)
 		}
 		res["TrainingNode"] = arr
 
@@ -1040,20 +1822,33 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 		nodeObj := map[string]any{"master_node_id": nid, "level": 1}
 		if nid != "" {
 			arr, _ := mb["memory_book_node_list"].([]any)
-			found := false
+			var existing map[string]any
+			curLv := 0
 			for _, it := range arr {
 				if m, ok := it.(map[string]any); ok && m["master_node_id"] == nid {
-					lv := toInt(m["level"], 0) + 1
-					if lv > 10 {
-						lv = 10
-					}
-					m["level"] = lv
-					nodeObj = m
-					found = true
+					existing = m
+					curLv = toInt(m["level"], 0)
 					break
 				}
 			}
-			if !found {
+			nextLv := curLv + 1
+			if nextLv > 10 {
+				nextLv = 10
+			}
+			if nextLv > curLv && gs.isFreshModeLocked() {
+				need := gs.memoryBookNodeCostMapLocked(nid, curLv, nextLv)
+				if ok, errMsg := gs.consumeNeedMapLocked(need, "insufficient memory book material: "); !ok {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, errMsg)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+			}
+			if existing != nil {
+				existing["level"] = nextLv
+				nodeObj = existing
+			} else {
+				nodeObj["level"] = nextLv
 				mb["memory_book_node_list"] = append(arr, nodeObj)
 			}
 		}
@@ -1089,23 +1884,67 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 				if id := strField(m, "master_node_id"); id != "" {
 					byID[id] = m
 				}
-				if toInt(m["level"], 0) < 10 {
-					m["level"] = 10
-				}
 			}
 		}
-		for _, nid := range memoryBookNodeIDsForRequest(body) {
+		targetLv := intField(body, 10, "level", "target_level")
+		if targetLv < 1 {
+			targetLv = 1
+		}
+		if targetLv > 10 {
+			targetLv = 10
+		}
+		reqIDs := memoryBookNodeIDsForRequest(body)
+		if gs.isFreshModeLocked() {
+			need := map[string]int{}
+			mergeCost := func(nid string, fromLv, toLv int) {
+				if toLv <= fromLv {
+					return
+				}
+				for k, v := range gs.memoryBookNodeCostMapLocked(nid, fromLv, toLv) {
+					need[k] += v
+				}
+			}
+			for _, nid := range reqIDs {
+				if nid == "" {
+					continue
+				}
+				curLv := 0
+				if m, ok := byID[nid]; ok {
+					curLv = toInt(m["level"], 0)
+				}
+				mergeCost(nid, curLv, targetLv)
+			}
+			if len(reqIDs) == 0 {
+				for nid, m := range byID {
+					mergeCost(nid, toInt(m["level"], 0), targetLv)
+				}
+			}
+			if ok, errMsg := gs.consumeNeedMapLocked(need, "insufficient memory book material: "); !ok {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 2001, errMsg)
+				gs.addLog(r.Method, "/v1/"+p, 200)
+				return
+			}
+		}
+		for _, nid := range reqIDs {
 			if nid == "" {
 				continue
 			}
 			if m, exists := byID[nid]; exists {
-				if toInt(m["level"], 0) < 10 {
-					m["level"] = 10
+				if toInt(m["level"], 0) < targetLv {
+					m["level"] = targetLv
 				}
 			} else {
-				node := map[string]any{"master_node_id": nid, "level": 10}
+				node := map[string]any{"master_node_id": nid, "level": targetLv}
 				byID[nid] = node
 				arr = append(arr, node)
+			}
+		}
+		if len(reqIDs) == 0 {
+			for _, m := range byID {
+				if toInt(m["level"], 0) < targetLv {
+					m["level"] = targetLv
+				}
 			}
 		}
 		mb["memory_book_node_list"] = arr
@@ -1289,6 +2128,40 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			if mlv < 1 {
 				mlv = 1
 			}
+			curLv := 0
+			if curMap, ok := lm["master_enhance_info"].(map[string]any); ok {
+				curLv = toInt(curMap["master_mastery_level"], 0)
+			}
+			if gs.isFreshModeLocked() && mlv > curLv {
+				need := map[string]int{}
+				if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+					if lmCat, ok2 := gr["legend_mastery"].(map[string]any); ok2 {
+						if mmRows, ok3 := lmCat["master_mastery"].([]any); ok3 {
+							for _, raw := range mmRows {
+								rm, ok4 := raw.(map[string]any)
+								if !ok4 {
+									continue
+								}
+								rlv := toInt(rm["lv"], 0)
+								if rlv > curLv && rlv <= mlv {
+									if amt := toInt(rm["master_rune_amount"], 0); amt > 0 {
+										need["Item_rune_master_01"] += amt
+									}
+									if g := toInt(rm["gold_amount"], 0); g > 0 {
+										need["Item_Currency_Gold"] += g
+									}
+								}
+							}
+						}
+					}
+				}
+				if ok, errMsg := gs.consumeNeedMapLocked(need, "insufficient master mastery material: "); !ok {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, errMsg)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+			}
 			mInfo := map[string]any{"master_mastery_level": mlv}
 			lm["master_enhance_info"] = mInfo
 			_ = gs.saveUserDataLocked()
@@ -1307,21 +2180,54 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 		case "legend_mastery/enhance_tenmei":
 			tgid := intField(body, 1, "tenmei_enhance_group_id", "tenmei_mastery_group_id")
 			tlv := intField(body, 1, "tenmei_enhance_level", "tenmei_mastery_level")
+			arr, _ := lm["tenmei_enhance_info_list"].([]any)
+			var existing map[string]any
+			curLv := 0
+			for _, it := range arr {
+				if m, ok := it.(map[string]any); ok && toInt(m["tenmei_mastery_group_id"], 0) == tgid {
+					existing = m
+					curLv = toInt(m["tenmei_mastery_level"], 0)
+					break
+				}
+			}
+			if gs.isFreshModeLocked() && tgid > 0 && tlv > curLv {
+				need := map[string]int{}
+				if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+					if lmCat, ok2 := gr["legend_mastery"].(map[string]any); ok2 {
+						runeID := ""
+						if tmMap, ok3 := lmCat["tenmei_mastery"].(map[string]any); ok3 {
+							if tm, ok4 := tmMap[strconv.Itoa(tgid)].(map[string]any); ok4 {
+								runeID = strField(tm, "item_id")
+							}
+						}
+						if tgMap, ok3 := lmCat["tenmei_groups"].(map[string]any); ok3 && runeID != "" {
+							if grp, ok4 := tgMap[strconv.Itoa(tgid)].(map[string]any); ok4 {
+								for lv := curLv + 1; lv <= tlv; lv++ {
+									if row, ok5 := grp[strconv.Itoa(lv)].(map[string]any); ok5 {
+										if amt := toInt(row["item_amount"], 0); amt > 0 {
+											need[runeID] += amt
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				if ok, errMsg := gs.consumeNeedMapLocked(need, "insufficient tenmei mastery material: "); !ok {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, errMsg)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+			}
 			tInfo := map[string]any{
 				"tenmei_mastery_group_id": tgid,
 				"tenmei_mastery_level":    tlv,
 			}
-			arr, _ := lm["tenmei_enhance_info_list"].([]any)
-			updated := false
-			for _, it := range arr {
-				if m, ok := it.(map[string]any); ok && toInt(m["tenmei_mastery_group_id"], 0) == tgid {
-					m["tenmei_mastery_level"] = tlv
-					tInfo = m
-					updated = true
-					break
-				}
-			}
-			if !updated && tgid > 0 {
+			if existing != nil {
+				existing["tenmei_mastery_level"] = tlv
+				tInfo = existing
+			} else if tgid > 0 {
 				lm["tenmei_enhance_info_list"] = append(arr, tInfo)
 			}
 			_ = gs.saveUserDataLocked()
@@ -1342,36 +2248,88 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 			arr, _ := lm["legend_enhance_info_list"].([]any)
 			changed := []any{}
 			if list, ok := body["legend_enhance_list"].([]any); ok {
+				type legPlan struct {
+					gid, nid, fromLv, toLv int
+					existing               map[string]any
+				}
+				plans := []legPlan{}
 				for _, it := range list {
-					if bm, ok := it.(map[string]any); ok {
-						gid := toInt(bm["legend_mastery_group_id"], 0)
-						nid := toInt(bm["legend_mastery_node_id"], 0)
-						ulv := toInt(bm["update_level"], 1)
-						// Guard against unimplemented placeholder Group 3 / Node 40 (EffectID 999999999)
-						if gid == 3 && nid == 40 {
-							continue
+					bm, ok2 := it.(map[string]any)
+					if !ok2 {
+						continue
+					}
+					gid := toInt(bm["legend_mastery_group_id"], 0)
+					nid := toInt(bm["legend_mastery_node_id"], 0)
+					ulv := toInt(bm["update_level"], 1)
+					// Guard against unimplemented placeholder Group 3 / Node 40 (EffectID 999999999)
+					if gid == 3 && nid == 40 {
+						continue
+					}
+					if gid <= 0 || nid <= 0 {
+						continue
+					}
+					var ex map[string]any
+					curLv := 0
+					for _, e := range arr {
+						if em, ok3 := e.(map[string]any); ok3 && toInt(em["legend_mastery_group_id"], 0) == gid && toInt(em["legend_mastery_node_id"], 0) == nid {
+							ex = em
+							curLv = toInt(em["legend_mastery_node_level"], 0)
+							break
 						}
-						if gid <= 0 || nid <= 0 {
-							continue
-						}
-						found := false
-						for _, ex := range arr {
-							if em, ok := ex.(map[string]any); ok && toInt(em["legend_mastery_group_id"], 0) == gid && toInt(em["legend_mastery_node_id"], 0) == nid {
-								em["legend_mastery_node_level"] = ulv
-								changed = append(changed, em)
-								found = true
-								break
+					}
+					plans = append(plans, legPlan{gid: gid, nid: nid, fromLv: curLv, toLv: ulv, existing: ex})
+				}
+				if gs.isFreshModeLocked() && len(plans) > 0 {
+					need := map[string]int{}
+					if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+						if lmCat, ok2 := gr["legend_mastery"].(map[string]any); ok2 {
+							nodesRaw, _ := lmCat["nodes"].([]any)
+							reqGrps, _ := lmCat["request_groups"].(map[string]any)
+							rgByNode := map[string]int{}
+							for _, nr := range nodesRaw {
+								if nm, ok3 := nr.(map[string]any); ok3 {
+									key := fmt.Sprintf("%d_%d", toInt(nm["group_id"], 0), toInt(nm["node_id"], 0))
+									rgByNode[key] = toInt(nm["request_group_id"], 0)
+								}
+							}
+							for _, pl := range plans {
+								rgid := rgByNode[fmt.Sprintf("%d_%d", pl.gid, pl.nid)]
+								if rgid <= 0 || reqGrps == nil {
+									continue
+								}
+								rgMap, _ := reqGrps[strconv.Itoa(rgid)].(map[string]any)
+								for lv := pl.fromLv + 1; lv <= pl.toLv; lv++ {
+									if row, ok3 := rgMap[strconv.Itoa(lv)].(map[string]any); ok3 {
+										if amt := toInt(row["legend_rune_amount"], 0); amt > 0 {
+											need["Item_rune_legend_01"] += amt
+										}
+										if g := toInt(row["gold_amount"], 0); g > 0 {
+											need["Item_Currency_Gold"] += g
+										}
+									}
+								}
 							}
 						}
-						if !found {
-							entry := map[string]any{
-								"legend_mastery_group_id":   gid,
-								"legend_mastery_node_id":    nid,
-								"legend_mastery_node_level": ulv,
-							}
-							arr = append(arr, entry)
-							changed = append(changed, entry)
+					}
+					if ok, errMsg := gs.consumeNeedMapLocked(need, "insufficient legend mastery material: "); !ok {
+						gs.mu.Unlock()
+						writeGameAPIError(w, 2001, errMsg)
+						gs.addLog(r.Method, "/v1/"+p, 200)
+						return
+					}
+				}
+				for _, pl := range plans {
+					if pl.existing != nil {
+						pl.existing["legend_mastery_node_level"] = pl.toLv
+						changed = append(changed, pl.existing)
+					} else {
+						entry := map[string]any{
+							"legend_mastery_group_id":   pl.gid,
+							"legend_mastery_node_id":    pl.nid,
+							"legend_mastery_node_level": pl.toLv,
 						}
+						arr = append(arr, entry)
+						changed = append(changed, entry)
 					}
 				}
 				lm["legend_enhance_info_list"] = arr
@@ -1502,21 +2460,124 @@ func (gs *GameState) handleSelectTicketUse(w http.ResponseWriter, r *http.Reques
 	gs.addLog(r.Method, "/v1/select_ticket/use", 200)
 }
 
+func (gs *GameState) memoryBookNodeCostMapLocked(nid string, fromLv, toLv int) map[string]int {
+	need := map[string]int{}
+	if nid == "" || toLv <= fromLv {
+		return need
+	}
+	gr, _ := gs.Catalog["growth_rules"].(map[string]any)
+	mbCat, _ := gr["memory_book"].(map[string]any)
+	ncMap, _ := mbCat["node_costs"].(map[string]any)
+	perNode, _ := ncMap[nid].(map[string]any)
+	if perNode == nil {
+		return need
+	}
+	for lv := fromLv + 1; lv <= toLv; lv++ {
+		rows, _ := perNode[strconv.Itoa(lv)].([]any)
+		for _, cr := range rows {
+			if cm, ok := cr.(map[string]any); ok {
+				iid := strField(cm, "item_id")
+				cnt := toInt(cm["count"], 0)
+				if iid != "" && cnt > 0 {
+					need[iid] += cnt
+				}
+			}
+		}
+	}
+	return need
+}
+
 func (gs *GameState) handlePresentReceive(w http.ResponseWriter, r *http.Request, p string) {
-	gs.mu.RLock()
+	body := readJSONBody(r)
+	isBulk := strings.HasSuffix(p, "receive_bulk") || strings.HasSuffix(p, "receive_all")
+	reqIDs := int64SliceFromAny(body["presentIdList"])
+	if len(reqIDs) == 0 {
+		reqIDs = int64SliceFromAny(body["present_id_list"])
+	}
+	wanted := map[int64]bool{}
+	for _, id := range reqIDs {
+		if id > 0 {
+			wanted[id] = true
+		}
+	}
+	gs.mu.Lock()
+	res := gs.resultMapLocked()
+	pList, _ := res["present_list"].([]any)
+	hList, _ := res["present_history_list"].([]any)
+	now := time.Now().Unix()
+
+	kept := make([]any, 0, len(pList))
+	succ := []any{}
+	granted := []map[string]any{}
+	for _, raw := range pList {
+		pm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		pid := toInt64(pm["id"], 0)
+		receive := (isBulk && len(wanted) == 0) || wanted[pid]
+		if !receive {
+			kept = append(kept, pm)
+			continue
+		}
+		st := toInt(pm["sheetType"], 1)
+		mid := strField(pm, "masterContentId")
+		amt := toInt(pm["amount"], 1)
+		msg := strField(pm, "message")
+		if mid != "" && amt > 0 {
+			gs.grantItemFormatLocked(st, mid, amt)
+			granted = append(granted, map[string]any{
+				"sheet_type": st,
+				"master_id":  mid,
+				"amount":     amt,
+				"activate":   "",
+			})
+		}
+		succ = append(succ, pm)
+		hList = append(hList, map[string]any{
+			"presentId":       pid,
+			"sheetType":       st,
+			"masterContentId": mid,
+			"amount":          amt,
+			"message":         msg,
+			"receivedAt":      now,
+		})
+	}
+	res["present_list"] = kept
+	res["present_history_list"] = hList
+	if len(succ) > 0 {
+		gs.enforceInfiniteCapsLocked()
+		_ = gs.saveUserDataLocked()
+	}
 	pa := gs.buildPlayerAllAssetLocked()
 	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
-		"successfulPresentList":              []any{},
+		"successfulPresentList":              succ,
 		"failedPresentListByReceiptDeadline": []any{},
 		"failedPresentListByExpiration":      []any{},
 		"failedPresentListByPossessionLimit": []any{},
 		"player_all_asset":                   pa,
-		"item_format_list":                   []any{},
-		"present_count":                      0,
+		"item_format_list":                   mergeItemFormats(granted),
+		"present_count":                      len(kept),
 	}})
-	gs.mu.RUnlock()
+	gs.mu.Unlock()
 	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/"+p, 200)
+}
+
+func (gs *GameState) isCampaign408MissionGroup(groupID string) bool {
+	if groupID == "" {
+		return false
+	}
+	ac, _ := gs.Catalog["active_campaigns"].(map[string]any)
+	qc, _ := ac["quest_campaigns"].(map[string]any)
+	c408, _ := qc["408"].(map[string]any)
+	filters, _ := c408["category_filters"].([]any)
+	for _, fv := range filters {
+		if s, ok := fv.(string); ok && s == groupID {
+			return true
+		}
+	}
+	return false
 }
 
 func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request, p string) {
@@ -1548,6 +2609,14 @@ func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request
 				}
 			}
 			alreadyRec := entry != nil && entry["is_received"] == true
+			if gs.isFreshModeLocked() && entry != nil && !alreadyRec {
+				if ach, hasAch := entry["is_achieved"].(bool); hasAch && !ach {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 400, "mission total reward not achieved: "+trid)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+			}
 			if entry == nil {
 				entry = map[string]any{"beginner_mission_total_reward_id": trid, "is_received": true}
 				arr = append(arr, entry)
@@ -1585,6 +2654,16 @@ func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request
 				}
 			}
 			alreadyRec := entry != nil && entry["is_received"] == true
+			// Reject explicitly unachieved entries in normal economy mode; allow missing rows so
+			// missions without server-side progress tracking never soft-lock legitimate claims.
+			if gs.isFreshModeLocked() && entry != nil && !alreadyRec {
+				if ach, hasAch := entry["is_achieved"].(bool); hasAch && !ach {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 400, "mission not achieved: "+mid)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+			}
 			if entry == nil {
 				entry = map[string]any{
 					"mission_id":  mid,
@@ -1616,6 +2695,10 @@ func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request
 		mids := strSliceFromAny(body["mission_id_list"])
 		mcat, _ := gs.Catalog["missions"].(map[string]any)
 		arr, _ := res["MissionProgressList"].([]any)
+		stamMul := activeCampaignValue(gs.Catalog, "quest", "408", 4)
+		if stamMul < 1 {
+			stamMul = 1
+		}
 		for _, mid := range mids {
 			if mid == "" {
 				continue
@@ -1628,12 +2711,23 @@ func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request
 				}
 			}
 			alreadyRec := entry != nil && entry["IsReceived"] == true
+			// Reject explicitly unachieved entries in normal economy mode.
+			if gs.isFreshModeLocked() && entry != nil && !alreadyRec {
+				if ach, hasAch := entry["IsAchieved"].(bool); hasAch && !ach {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 400, "mission not achieved: "+mid)
+					gs.addLog(r.Method, "/v1/"+p, 200)
+					return
+				}
+			}
 			mtype := 2
 			rewID := ""
+			grpID := ""
 			if mcat != nil {
 				if mc, ok := mcat[mid].(map[string]any); ok {
 					mtype = toInt(mc["type"], 2)
 					rewID = strField(mc, "reward_id")
+					grpID = strField(mc, "group_id")
 				}
 			}
 			if entry == nil {
@@ -1650,8 +2744,21 @@ func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request
 				entry["IsReceived"] = true
 			}
 			if !alreadyRec && rewID != "" {
+				apply408 := stamMul > 1 && gs.isCampaign408MissionGroup(grpID)
 				for _, gi := range gs.resolveRewardIDLocked(rewID, 1) {
 					if gm, ok2 := gi.(map[string]any); ok2 {
+						if apply408 && strField(gm, "master_id") == "Item_Direct_Stamina" {
+							amt := toInt(gm["amount"], 0)
+							if amt > 0 {
+								gs.grantItemFormatLocked(toInt(gm["sheet_type"], 1), "Item_Direct_Stamina", amt*(stamMul-1))
+								cp := map[string]any{}
+								for k, v := range gm {
+									cp[k] = v
+								}
+								cp["amount"] = amt * stamMul
+								gm = cp
+							}
+						}
 						grantedItems = append(grantedItems, gm)
 					}
 				}
@@ -1683,19 +2790,106 @@ func (gs *GameState) handleMissionReceive(w http.ResponseWriter, r *http.Request
 }
 
 func (gs *GameState) handleLoginBonusReceive(w http.ResponseWriter, r *http.Request, p string) {
-	gs.mu.RLock()
-	var bonusDay int64 = 1
-	if res := gs.resultMapReadLocked(); res != nil {
-		bonusDay = toInt64(res["LoginDay"], 1)
+	gs.mu.Lock()
+	res := gs.resultMapLocked()
+	nowTime := time.Now()
+	nowUnix := nowTime.Unix()
+	todayJST := nowTime.In(offlineJST).Format("2006-01-02")
+
+	gs.syncLoginBonusStateLocked(nowTime)
+	lbc, _ := gs.Catalog["login_bonus_catalog"].(map[string]any)
+	groups, _ := lbc["groups"].(map[string]any)
+	arr, _ := res["UserLoginBonusList"].([]any)
+
+	bonusList := []any{}
+	anyClaimed := false
+	for _, raw := range arr {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		gid := strField(entry, "login_bonus_group_id")
+		gObj, _ := groups[gid].(map[string]any)
+		if gObj == nil {
+			continue
+		}
+		days, _ := gObj["days"].([]any)
+		if len(days) == 0 {
+			continue
+		}
+		lastRec := toInt64(entry["last_received"], 0)
+		if lastRec > 0 && time.Unix(lastRec, 0).In(offlineJST).Format("2006-01-02") == todayJST {
+			continue
+		}
+		lbType := toInt(gObj["login_bonus_type"], 1)
+		dayProg := toInt(entry["day_progress"], 0)
+		if lbType == 2 && dayProg >= len(days) {
+			// Beginner/limited bonus already completed.
+			continue
+		}
+		appearIdx := dayProg % len(days)
+		dayObj, _ := days[appearIdx].(map[string]any)
+		if dayObj == nil {
+			continue
+		}
+		appearNum := toInt(dayObj["day"], appearIdx+1)
+		rewItems := []map[string]any{}
+		presItems := []map[string]any{}
+		rList, _ := dayObj["rewards"].([]any)
+		for _, rv := range rList {
+			rm, ok2 := rv.(map[string]any)
+			if !ok2 {
+				continue
+			}
+			st := toInt(rm["sheet_type"], 1)
+			iid := strField(rm, "item_id")
+			cnt := toInt(rm["count"], 1)
+			if iid == "" || cnt <= 0 {
+				continue
+			}
+			gs.grantItemFormatLocked(st, iid, cnt)
+			rewItems = append(rewItems, map[string]any{
+				"sheet_type": st,
+				"master_id":  iid,
+				"amount":     cnt,
+				"activate":   "",
+			})
+		}
+		entry["day_progress"] = dayProg + 1
+		entry["last_received"] = nowUnix
+		anyClaimed = true
+		bonusList = append(bonusList, map[string]any{
+			"LoginBonusGroupId":        gid,
+			"AppearNumber":             appearNum,
+			"item_format_list":         mergeItemFormats(rewItems),
+			"present_item_format_list": mergeItemFormats(presItems),
+		})
+	}
+	res["UserLoginBonusList"] = arr
+	bonusDay := toInt64(res["LoginDay"], 1)
+	if anyClaimed && strField(res, "last_login_bonus_date_jst") != todayJST {
+		if strField(res, "last_login_bonus_date_jst") != "" {
+			bonusDay++
+		}
+		res["LoginDay"] = bonusDay
+		res["last_login_bonus_date_jst"] = todayJST
+	}
+	if anyClaimed {
+		gs.enforceInfiniteCapsLocked()
+		_ = gs.saveUserDataLocked()
+	}
+	presentCnt := 0
+	if pl, ok := res["present_list"].([]any); ok {
+		presentCnt = len(pl)
 	}
 	pa := gs.buildPlayerAllAssetLocked()
 	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"BonusDay":         bonusDay,
-		"BonusList":        []any{},
+		"BonusList":        bonusList,
 		"player_all_asset": pa,
-		"present_count":    0,
+		"present_count":    presentCnt,
 	}})
-	gs.mu.RUnlock()
+	gs.mu.Unlock()
 	writeRawJSON(w, 200, raw)
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }

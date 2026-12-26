@@ -561,12 +561,18 @@ func (gs *GameState) handleV1(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case p == "present/list":
-		writeJSON(w, 200, map[string]any{"result": map[string]any{
-			"presentList":        []any{},
-			"presentHistoryList": []any{},
-			"PresentList":        []any{},
-			"PresentHistoryList": []any{},
+		gs.mu.RLock()
+		res := gs.resultMapReadLocked()
+		pList := ensureSliceCopy(res, "present_list")
+		hList := ensureSliceCopy(res, "present_history_list")
+		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
+			"presentList":        pList,
+			"presentHistoryList": hList,
+			"PresentList":        pList,
+			"PresentHistoryList": hList,
 		}})
+		gs.mu.RUnlock()
+		writeRawJSON(w, 200, raw)
 		gs.addLog(r.Method, "/v1/"+p, 200)
 		return
 
@@ -702,15 +708,27 @@ func (gs *GameState) handleLoadUserData(w http.ResponseWriter, r *http.Request) 
 		ud["lastStaminaRecoverUnixTime"] = now
 		ud["lastLoginTime"] = formatLastLoginJST(nowTime)
 	}
+	gs.syncLoginBonusStateLocked(nowTime)
 	gs.enforceInfiniteCapsLocked()
 	// Preserve MissionProgressList, limited_mission_progress_list, and mission_total_reward_list
 	// (already marked IsAchieved=true, IsReceived=true in full_max mode) so top-left MyPage entrances
 	// remain visible with 0 red dots instead of vanishing!
+	tutStage := 0
+	if tp, ok := res["TutorialProgress"].(map[string]any); ok {
+		tutStage = toInt(tp["Stage"], 0)
+	}
+	origLB := res["UserLoginBonusList"]
+	origFriendApply := res["friend_apply_list"]
 	if gs.Cfg.HideRedDots {
 		res["UserLoginBonusList"] = []any{}
 		res["friend_apply_list"] = []any{}
+	} else if tutStage < 100 {
+		// Suppress login bonus popup while tutorial is still active so it never steals focus.
+		res["UserLoginBonusList"] = []any{}
 	}
 	b, err := json.Marshal(gs.UserData)
+	res["UserLoginBonusList"] = origLB
+	res["friend_apply_list"] = origFriendApply
 	gs.mu.Unlock()
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
@@ -726,7 +744,11 @@ func (gs *GameState) handleLoadMypageData(w http.ResponseWriter, r *http.Request
 	guildInternal := gs.buildGuildInternalDataLocked()
 	presentCount := 0
 	if !hideDots {
-		presentCount = 0
+		if res := gs.resultMapReadLocked(); res != nil {
+			if pl, ok := res["present_list"].([]any); ok {
+				presentCount = len(pl)
+			}
+		}
 	}
 	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 		"friend_notify_status": map[string]any{
@@ -1015,14 +1037,16 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 			tbl = charTbl2
 		}
 		aLv, aTotalExp, bShowExp, bReq, aShowExp, aReq := applyCumulativeCharExp(tbl, bLv, bExp, addCharaExp, maxLv)
-		if ch != nil && bLv < maxLv && addCharaExp > 0 {
-			ch["level"] = aLv
-			ch["exp"] = aTotalExp
+		if ch != nil {
 			ch["battle_join_count"] = toInt(ch["battle_join_count"], 0) + 1
-			if aLv != bLv {
-				gs.recalcCharStatusLocked(ch, isSupp)
+			if bLv < maxLv && addCharaExp > 0 {
+				ch["level"] = aLv
+				ch["exp"] = aTotalExp
+				if aLv != bLv {
+					gs.recalcCharStatusLocked(ch, isSupp)
+				}
+				anyCharaGainedExp = true
 			}
-			anyCharaGainedExp = true
 			if isSupp {
 				updatedSupps = append(updatedSupps, ch)
 			} else {
@@ -1069,8 +1093,15 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 			"sheet_type": 1, "master_id": "Item_Currency_Gold", "amount": addGold, "activate": "",
 		})
 	}
+	dropMul := 1
+	if qtype == 2 || strings.HasPrefix(qid, "Sub_") {
+		dropMul = activeCampaignValue(gs.Catalog, "quest", "417", 6)
+		if dropMul < 1 {
+			dropMul = 1
+		}
+	}
 	if dropRewardID != "" {
-		for _, it := range gs.resolveRewardIDLocked(dropRewardID, 1) {
+		for _, it := range gs.resolveQuestDropWithCampaignLocked(dropRewardID, dropMul) {
 			if m, ok := it.(map[string]any); ok {
 				normalDropItems = append(normalDropItems, m)
 			}
@@ -1078,9 +1109,20 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 	}
 	normalDropList := mergeItemFormats(normalDropItems)
 	dailyDropList := []any{}
+	dailyRecObj := map[string]any{"quest_group_set_id": "", "daily_reward_received_count": 0}
 	if dailyRewardID != "" {
-		dailyDropList = gs.resolveRewardIDLocked(dailyRewardID, 1)
+		gsID, limit, hasLimit := gs.dailyRewardLimitAndGroupSetLocked(qid, qtype, qGroupID)
+		curCount := gs.dailyRewardReceivedCountLocked(gsID)
+		if !hasLimit || curCount < limit {
+			dailyDropList = gs.resolveRewardIDLocked(dailyRewardID, 1)
+			if gsID != "" {
+				dailyRecObj = gs.incrementDailyRewardReceivedLocked(gsID, 1)
+			}
+		} else if gsID != "" {
+			dailyRecObj = map[string]any{"quest_group_set_id": gsID, "daily_reward_received_count": curCount}
+		}
 	}
+	eventTicketDropList := filterEventTicketDrops(normalDropList, firstDropList, dailyDropList)
 	var eventRewardInfo map[string]any
 	if qEventID != "" {
 		pts := 0
@@ -1089,10 +1131,9 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 				pts += toInt(m["amount"], 0)
 			}
 		}
-		if pts == 0 {
-			pts = 100
+		if pts > 0 {
+			eventRewardInfo = gs.recordEventPointsLocked(qEventID, pts)
 		}
-		eventRewardInfo = gs.recordEventPointsLocked(qEventID, pts)
 	}
 
 	// Persist 3-star achievements, trials, secret treasure boxes, newly unlocked contents & last battle formation
@@ -1165,7 +1206,7 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 		cleared = append(cleared, map[string]any{
 			"master_abyssal_maze_id": amID,
 			"master_quest_id":        qid,
-			"coin_add_amount":        100,
+			"coin_add_amount":        gs.abyssalMazeCoinAmountLocked(qid),
 		})
 		am["cleared"] = cleared
 		// Preserve remaining HP list if supplied
@@ -1222,7 +1263,7 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 		"first_drop_list":                       firstDropList,
 		"daily_drop_list":                       dailyDropList,
 		"normal_drop_list":                      normalDropList,
-		"event_ticket_drop_list":                []any{},
+		"event_ticket_drop_list":                eventTicketDropList,
 		"achievement_total_reward_list":         []any{},
 		"gold_quest_defeated_enemy_reward_list": []any{},
 		"exp_to_gold_list":                      expToGoldList,
@@ -1244,7 +1285,7 @@ func (gs *GameState) handleBattleWin(w http.ResponseWriter, r *http.Request) {
 	}
 	outRes := map[string]any{
 		"quest_result_temp":                   qResTemp,
-		"daily_reward_received":               map[string]any{"quest_group_set_id": "", "daily_reward_received_count": 0},
+		"daily_reward_received":               dailyRecObj,
 		"mainCharacterList":                   updatedMains,
 		"supportCharacterList":                updatedSupps,
 		"userData":                            ud,
@@ -1328,7 +1369,8 @@ func (gs *GameState) handleQuestEnd(w http.ResponseWriter, r *http.Request) {
 						gs.addOrIncrementItemLocked("Item_Currency_Gold", gold)
 					}
 					if evID := strField(qe, "event_id"); evID != "" {
-						eventRewardInfo = gs.recordEventPointsLocked(evID, 50)
+						// Event points are awarded strictly from actual Item_Eventpoint_* drops in battle/win or skip.
+						_ = evID
 					}
 				}
 			}
@@ -1416,12 +1458,38 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 		masterRank = toInt(ud["master_rank"], 0)
 	}
 	qmap, _ := gs.Catalog["quests"].(map[string]any)
+	// Pre-validate skip eligibility in normal economy mode before mutating any state.
+	if gs.isFreshModeLocked() && len(targets) > 0 {
+		for _, tg := range targets {
+			totalClr, dailyClr := gs.questTotalAndDailyClearLocked(tg.QID)
+			if totalClr <= 0 {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 400, "quest not cleared: "+tg.QID)
+				gs.addLog(r.Method, r.URL.Path, 200)
+				return
+			}
+			qt := gs.resolveQuestTypeLocked(tg.QID, body)
+			qGrp := ""
+			if qe, ok := qmap[tg.QID].(map[string]any); ok {
+				qGrp = strField(qe, "group_id")
+			}
+			if lim, hasLim := gs.dailyClearLimitLocked(tg.QID, qt, qGrp); hasLim && dailyClr+tg.Count > lim {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 400, fmt.Sprintf("daily clear limit exceeded: %s (%d+%d>%d)", tg.QID, dailyClr, tg.Count, lim))
+				gs.addLog(r.Method, r.URL.Path, 200)
+				return
+			}
+		}
+	}
+
 	totalRankExp := 0
 	totalGold := 0
 	normalDropItems := []map[string]any{}
 	dailyDropItems := []map[string]any{}
 	userQuestList := []any{}
+	dailyRecList := []any{}
 	var lastUserQuest map[string]any
+	lastDailyRec := map[string]any{"quest_group_set_id": "", "daily_reward_received_count": 0}
 	missionProg := []any{}
 	firstQID := ""
 	firstQType := 1
@@ -1437,25 +1505,75 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 		userQuestList = append(userQuestList, uqObj)
 		lastUserQuest = uqObj
 		if qe, ok := qmap[tg.QID].(map[string]any); ok {
+			qGrp := strField(qe, "group_id")
 			totalRankExp += toInt(qe["player_exp"], 0) * tg.Count
 			g := toInt(qe["gold"], 0) * tg.Count
 			totalGold += g
+			dropMul := 1
+			if qt == 2 || strings.HasPrefix(tg.QID, "Sub_") {
+				dropMul = activeCampaignValue(gs.Catalog, "quest", "417", 6)
+				if dropMul < 1 {
+					dropMul = 1
+				}
+			}
+			var qDrops []any
 			if drid := strField(qe, "drop_reward_id"); drid != "" {
-				for _, it := range gs.resolveRewardIDLocked(drid, tg.Count) {
-					if m, ok2 := it.(map[string]any); ok2 {
-						normalDropItems = append(normalDropItems, m)
+				for i := 0; i < tg.Count; i++ {
+					for _, it := range gs.resolveQuestDropWithCampaignLocked(drid, dropMul) {
+						qDrops = append(qDrops, it)
+						if m, ok2 := it.(map[string]any); ok2 {
+							normalDropItems = append(normalDropItems, m)
+						}
 					}
 				}
 			}
 			if dyrid := strField(qe, "daily_reward_id"); dyrid != "" {
-				for _, it := range gs.resolveRewardIDLocked(dyrid, 1) {
-					if m, ok2 := it.(map[string]any); ok2 {
-						dailyDropItems = append(dailyDropItems, m)
+				gsID, limit, hasLimit := gs.dailyRewardLimitAndGroupSetLocked(tg.QID, qt, qGrp)
+				if gsID == "" {
+					if qGrp != "" {
+						gsID = qGrp
+					} else {
+						gsID = tg.QID
 					}
+				}
+				curCount := gs.dailyRewardReceivedCountLocked(gsID)
+				grants := tg.Count
+				if hasLimit {
+					rem := limit - curCount
+					if rem < 0 {
+						rem = 0
+					}
+					if grants > rem {
+						grants = rem
+					}
+				}
+				if grants > 0 {
+					for _, it := range gs.resolveRewardIDLocked(dyrid, grants) {
+						if m, ok2 := it.(map[string]any); ok2 {
+							dailyDropItems = append(dailyDropItems, m)
+						}
+					}
+					if gsID != "" {
+						rec := gs.incrementDailyRewardReceivedLocked(gsID, grants)
+						dailyRecList = append(dailyRecList, rec)
+						lastDailyRec = rec
+					}
+				} else if gsID != "" {
+					rec := map[string]any{"quest_group_set_id": gsID, "daily_reward_received_count": curCount}
+					dailyRecList = append(dailyRecList, rec)
+					lastDailyRec = rec
 				}
 			}
 			if evID := strField(qe, "event_id"); evID != "" {
-				eventRewardInfo = gs.recordEventPointsLocked(evID, 100*tg.Count)
+				pts := 0
+				for _, it := range qDrops {
+					if m, ok2 := it.(map[string]any); ok2 && strings.HasPrefix(strField(m, "master_id"), "Item_Eventpoint_") {
+						pts += toInt(m["amount"], 0)
+					}
+				}
+				if pts > 0 {
+					eventRewardInfo = gs.recordEventPointsLocked(evID, pts)
+				}
 			}
 		}
 		missionProg = append(missionProg, gs.advanceMissionsOnActionLocked("quest_clear", tg.QID, tg.Count)...)
@@ -1468,6 +1586,7 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 	}
 	normalDropList := mergeItemFormats(normalDropItems)
 	dailyDropList := mergeItemFormats(dailyDropItems)
+	eventTicketDropList := filterEventTicketDrops(normalDropList, dailyDropList)
 
 	rankTbl := gs.curveTableLocked("user_rank")
 	afterLv, afterExp := beforeLv, beforeExp
@@ -1508,6 +1627,12 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 		towerRec = map[string]any{"HighestFloor": 0, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0}
 	}
 
+	curStamina := offlineMaxStaminaCap
+	if ud != nil {
+		if sv := toInt(ud["stamina"], 0); sv > 0 {
+			curStamina = sv
+		}
+	}
 	qResTemp := map[string]any{
 		"before_user_rank":                      beforeLv,
 		"after_user_rank":                       afterLv,
@@ -1515,15 +1640,15 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 		"after_user_rank_exp":                   afterShowRankExp,
 		"before_need_user_rank_exp":             beforeNeed,
 		"after_need_user_rank_exp":              afterNeed,
-		"before_stamina":                        offlineMaxStaminaCap,
-		"after_stamina":                         offlineMaxStaminaCap,
+		"before_stamina":                        curStamina,
+		"after_stamina":                         curStamina,
 		"add_user_rank_exp":                     addRankExpOut,
 		"add_character_exp":                     0,
 		"character_exp_info_list":               []any{},
 		"first_drop_list":                       []any{},
 		"daily_drop_list":                       dailyDropList,
 		"normal_drop_list":                      normalDropList,
-		"event_ticket_drop_list":                []any{},
+		"event_ticket_drop_list":                eventTicketDropList,
 		"achievement_total_reward_list":         []any{},
 		"gold_quest_defeated_enemy_reward_list": []any{},
 		"exp_to_gold_list":                      expToGoldList,
@@ -1551,10 +1676,7 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 			"DailyItemUseCount": 0,
 		}
 	}
-	dailyRecObj := map[string]any{
-		"quest_group_set_id":          "",
-		"daily_reward_received_count": 0,
-	}
+	dailyRecObj := lastDailyRec
 	weeklyObj := map[string]any{
 		"MasterQuestGroupSetId": "",
 		"MasterQuestType":       firstQType,
@@ -1566,7 +1688,7 @@ func (gs *GameState) handleQuestSkip(w http.ResponseWriter, r *http.Request, p s
 	case "quest/skip_daily":
 		payload = map[string]any{"result": map[string]any{
 			"quest_result_temp":             qResTemp,
-			"daily_reward_received_list":    []any{},
+			"daily_reward_received_list":    dailyRecList,
 			"user_quest_list":               userQuestList,
 			"achievement_list":              []any{},
 			"trial_list":                    []any{},
@@ -2022,4 +2144,277 @@ func (gs *GameState) buildPlayerAllAssetLocked() map[string]any {
 		}
 	}
 	return out
+}
+
+// --- Wave 1B helpers: campaign drops, daily limits, login bonus & present box ---
+
+func ensureSliceCopy(m map[string]any, key string) []any {
+	if m == nil {
+		return []any{}
+	}
+	arr, ok := m[key].([]any)
+	if !ok || len(arr) == 0 {
+		return []any{}
+	}
+	out := make([]any, len(arr))
+	copy(out, arr)
+	return out
+}
+
+func (gs *GameState) syncLoginBonusStateLocked(now time.Time) {
+	_ = now
+	res := gs.resultMapLocked()
+	lbc, _ := gs.Catalog["login_bonus_catalog"].(map[string]any)
+	if lbc == nil {
+		return
+	}
+	permRaw, _ := lbc["permanent_ids"].([]any)
+	if len(permRaw) == 0 {
+		return
+	}
+	arr, _ := res["UserLoginBonusList"].([]any)
+	seen := map[string]bool{}
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok {
+			if gid := strField(m, "login_bonus_group_id"); gid != "" {
+				seen[gid] = true
+			}
+		}
+	}
+	for _, v := range permRaw {
+		gid, _ := v.(string)
+		if gid == "" || seen[gid] {
+			continue
+		}
+		arr = append(arr, map[string]any{
+			"login_bonus_group_id": gid,
+			"day_progress":         0,
+			"last_received":        int64(0),
+		})
+		seen[gid] = true
+	}
+	res["UserLoginBonusList"] = arr
+}
+
+// resolveQuestDropWithCampaignLocked resolves dropRewardID once and applies QuestCampaign drop
+// multiplier strictly to non-character, non-unique-equipment/amulet item quantities.
+func (gs *GameState) resolveQuestDropWithCampaignLocked(dropRewardID string, dropMul int) []any {
+	base := gs.resolveRewardIDLocked(dropRewardID, 1)
+	if dropMul <= 1 || len(base) == 0 {
+		return base
+	}
+	extraMul := dropMul - 1
+	out := make([]any, 0, len(base))
+	for _, it := range base {
+		m, ok := it.(map[string]any)
+		if !ok {
+			out = append(out, it)
+			continue
+		}
+		st := toInt(m["sheet_type"], 1)
+		mid := strField(m, "master_id")
+		amt := toInt(m["amount"], 0)
+		isUnique := st == 2 || st == 3 ||
+			strings.HasPrefix(mid, "Ch") ||
+			strings.HasPrefix(mid, "Item_Equipment_") ||
+			strings.HasPrefix(mid, "Equip_") ||
+			strings.HasPrefix(mid, "Equipment_") ||
+			strings.HasPrefix(mid, "Item_Amulet_")
+		if !isUnique && mid != "" && amt > 0 {
+			gs.grantItemFormatLocked(st, mid, amt*extraMul)
+			cp := map[string]any{}
+			for k, v := range m {
+				cp[k] = v
+			}
+			cp["amount"] = amt * dropMul
+			out = append(out, cp)
+		} else {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func isEventTicketItemID(mid string) bool {
+	low := strings.ToLower(mid)
+	return strings.HasPrefix(low, "item_eventticket_") || strings.HasPrefix(low, "item_re_eventticket")
+}
+
+func filterEventTicketDrops(lists ...[]any) []any {
+	var items []map[string]any
+	for _, lst := range lists {
+		for _, it := range lst {
+			m, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			if isEventTicketItemID(strField(m, "master_id")) {
+				items = append(items, m)
+			}
+		}
+	}
+	if len(items) == 0 {
+		return []any{}
+	}
+	return mergeItemFormats(items)
+}
+
+func matchQuestGroupSetID(qGroupID, qid, target string) bool {
+	if target == "" {
+		return false
+	}
+	nt := strings.ToLower(strings.ReplaceAll(target, "_group_", "_"))
+	for _, cand := range []string{qGroupID, qid} {
+		if cand == "" {
+			continue
+		}
+		nc := strings.ToLower(strings.ReplaceAll(cand, "_group_", "_"))
+		if nc == nt || strings.HasPrefix(nc, nt+"_") {
+			return true
+		}
+	}
+	return false
+}
+
+func (gs *GameState) dailyRewardLimitAndGroupSetLocked(qid string, qtype int, qGroupID string) (string, int, bool) {
+	gr, _ := gs.Catalog["growth_rules"].(map[string]any)
+	qdl, _ := gr["quest_daily_limits"].(map[string]any)
+	rows, _ := qdl["daily_rewards"].([]any)
+	for _, raw := range rows {
+		rm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if toInt(rm["quest_type"], 0) != qtype {
+			continue
+		}
+		if endAt := strField(rm, "end_at"); endAt != "" && endAt < "2026-01-01" {
+			continue
+		}
+		baseLim := toInt(rm["daily_reward_limit"], 0)
+		if baseLim <= 0 {
+			continue
+		}
+		targets, _ := rm["target_quest_group_set_ids"].([]any)
+		matched := ""
+		for _, tv := range targets {
+			ts, _ := tv.(string)
+			if matchQuestGroupSetID(qGroupID, qid, ts) {
+				matched = ts
+				break
+			}
+		}
+		if matched == "" {
+			continue
+		}
+		bonus := 0
+		if qtype == 4 { // SP quest campaign 418 (+1)
+			bonus = activeCampaignValue(gs.Catalog, "quest", "418", 1)
+		} else if qtype == 10 { // Master quest campaign 419 (+1)
+			bonus = activeCampaignValue(gs.Catalog, "quest", "419", 1)
+		}
+		return matched, baseLim + bonus, true
+	}
+	if qGroupID != "" {
+		return qGroupID, 0, false
+	}
+	return qid, 0, false
+}
+
+func (gs *GameState) dailyClearLimitLocked(qid string, qtype int, qGroupID string) (int, bool) {
+	gr, _ := gs.Catalog["growth_rules"].(map[string]any)
+	qdl, _ := gr["quest_daily_limits"].(map[string]any)
+	rows, _ := qdl["clear_limits"].([]any)
+	for _, raw := range rows {
+		rm, ok := raw.(map[string]any)
+		if !ok || rm["is_limit"] != true {
+			continue
+		}
+		lim := toInt(rm["daily_group_set_clear_limit"], 0)
+		if lim <= 0 {
+			continue
+		}
+		targets, _ := rm["target_quest_group_set_ids"].([]any)
+		isCharaRule := false
+		matched := false
+		for _, tv := range targets {
+			ts, _ := tv.(string)
+			if ts == "CHA_001" {
+				isCharaRule = true
+			}
+			if matchQuestGroupSetID(qGroupID, qid, ts) {
+				matched = true
+				break
+			}
+		}
+		if matched || (isCharaRule && (qtype == 5 || strings.HasPrefix(qid, "Character_"))) {
+			return lim, true
+		}
+		if len(targets) == 0 && toInt(rm["quest_type"], 0) == qtype {
+			return lim, true
+		}
+	}
+	return 0, false
+}
+
+func (gs *GameState) dailyRewardReceivedCountLocked(groupSetID string) int {
+	if groupSetID == "" {
+		return 0
+	}
+	res := gs.resultMapReadLocked()
+	if res == nil {
+		return 0
+	}
+	arr, _ := res["daily_reward_received_list"].([]any)
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok && strField(m, "quest_group_set_id") == groupSetID {
+			return toInt(m["daily_reward_received_count"], 0)
+		}
+	}
+	return 0
+}
+
+func (gs *GameState) incrementDailyRewardReceivedLocked(groupSetID string, delta int) map[string]any {
+	res := gs.resultMapLocked()
+	arr, _ := res["daily_reward_received_list"].([]any)
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok && strField(m, "quest_group_set_id") == groupSetID {
+			m["daily_reward_received_count"] = toInt(m["daily_reward_received_count"], 0) + delta
+			return m
+		}
+	}
+	entry := map[string]any{
+		"quest_group_set_id":          groupSetID,
+		"daily_reward_received_count": delta,
+	}
+	res["daily_reward_received_list"] = append(arr, entry)
+	return entry
+}
+
+func (gs *GameState) questTotalAndDailyClearLocked(qid string) (int, int) {
+	if qid == "" {
+		return 0, 0
+	}
+	res := gs.resultMapReadLocked()
+	if res == nil {
+		return 0, 0
+	}
+	uqs, _ := res["UserQuestList"].([]any)
+	for _, it := range uqs {
+		if m, ok := it.(map[string]any); ok && strField(m, "MasterQuestId") == qid {
+			return toInt(m["TotalClearCount"], 0), toInt(m["DailyClearCount"], 0)
+		}
+	}
+	return 0, 0
+}
+
+func (gs *GameState) abyssalMazeCoinAmountLocked(qid string) int {
+	if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+		if coins, ok := gr["abyssal_maze_coins"].(map[string]any); ok {
+			if v := toInt(coins[qid], 0); v > 0 {
+				return v
+			}
+		}
+	}
+	return 100
 }

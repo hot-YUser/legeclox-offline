@@ -864,3 +864,140 @@ func TestSubQuestStarsTrialsAndSecretBoxesAcrossPresetsAndBattleWin(t *testing.T
 		t.Fatalf("battle/win persistence mismatch: subAch=%d subTri=%d subBox=%d (want 3/2/1)", sa, st, sb)
 	}
 }
+
+func TestSaveEditorFullMaxDowngradePreserved(t *testing.T) {
+	gs := newTestGameState(t, t.TempDir())
+	h := gs.NewHandler()
+
+	// Create full_max slot and switch to it
+	st, cr := doJSONReqWithStatus(t, h, "POST", "/console/api/slots/create", map[string]any{
+		"mode": "full_max", "name": "FullMaxDowngrade", "switch": true,
+	})
+	if st != 200 || cr["ok"] != true {
+		t.Fatalf("create full_max slot failed: %d %v", st, cr)
+	}
+
+	// Downgrade Lv.120 character class_level=2
+	st, mutChar := doJSONReqWithStatus(t, h, "POST", "/console/api/save/mutate", map[string]any{
+		"op":     "batch_characters",
+		"params": map[string]any{"class_level": 2},
+	})
+	if st != 200 || mutChar["ok"] != true {
+		t.Fatalf("batch_characters class_level=2 failed: %d %v", st, mutChar)
+	}
+
+	// Downgrade memory_book_level=3, equipments=all_lv1, amulets=all_lv1
+	st, mutSys := doJSONReqWithStatus(t, h, "POST", "/console/api/save/mutate", map[string]any{
+		"op": "set_account_systems",
+		"params": map[string]any{
+			"memory_book_level": 3,
+			"equipments":        "all_lv1",
+			"amulets":           "all_lv1",
+		},
+	})
+	if st != 200 || mutSys["ok"] != true {
+		t.Fatalf("set_account_systems downgrade failed: %d %v", st, mutSys)
+	}
+
+	gs.mu.RLock()
+	res := gs.resultMapLocked()
+	// Verify Lv.120 characters kept class_level == 2
+	checkedChars := 0
+	if cl, ok := res["CharacterList"].(map[string]any); ok {
+		for _, ck := range []string{"mainCharacterList", "supportCharacterList"} {
+			if arr, ok := cl[ck].([]any); ok {
+				for _, it := range arr {
+					if ch, ok := it.(map[string]any); ok && toInt(ch["level"], 0) >= 120 {
+						checkedChars++
+						if got := toInt(ch["class_level"], -1); got != 2 {
+							gs.mu.RUnlock()
+							t.Fatalf("full_max downgrade overwritten: %s %s level=%v class_level=%d (want 2)",
+								ck, strField(ch, "master_character_id"), ch["level"], got)
+						}
+					}
+				}
+			}
+		}
+	}
+	if checkedChars == 0 {
+		gs.mu.RUnlock()
+		t.Fatalf("expected at least one Lv.120 character in full_max save")
+	}
+
+	// Verify memory_book_node_list kept level <= 3
+	if mb, ok := res["memory_book"].(map[string]any); ok {
+		if arr, ok := mb["memory_book_node_list"].([]any); ok && len(arr) > 0 {
+			for i, it := range arr {
+				if m, ok := it.(map[string]any); ok {
+					if got := toInt(m["level"], -1); got != 3 {
+						gs.mu.RUnlock()
+						t.Fatalf("memory_book_node_list[%d] level=%d (want 3)", i, got)
+					}
+				}
+			}
+		} else {
+			gs.mu.RUnlock()
+			t.Fatalf("expected non-empty memory_book_node_list")
+		}
+	}
+
+	// Verify equipments and amulets stayed at Lv.1
+	if il, ok := res["ItemList"].(map[string]any); ok {
+		if arr, ok := il["EquipmentList"].([]any); ok && len(arr) > 0 {
+			eq := arr[0].(map[string]any)
+			if toInt(eq["CurrentLevel"], -1) != 1 {
+				gs.mu.RUnlock()
+				t.Fatalf("EquipmentList[0].CurrentLevel=%v (want 1)", eq["CurrentLevel"])
+			}
+		}
+		if arr, ok := il["amulet_list"].([]any); ok && len(arr) > 0 {
+			am := arr[0].(map[string]any)
+			if toInt(am["current_level"], -1) != 1 {
+				gs.mu.RUnlock()
+				t.Fatalf("amulet_list[0].current_level=%v (want 1)", am["current_level"])
+			}
+		}
+	}
+	gs.mu.RUnlock()
+}
+
+func TestSaveResetClearsUndoAndSyncsDefaultName(t *testing.T) {
+	saveDir := t.TempDir()
+	gs := newTestGameState(t, saveDir)
+	h := gs.NewHandler()
+
+	// Switch game language to en so default player name differs from ja/zh-TW
+	doJSONReq(t, h, "POST", "/console/api/config", map[string]any{"language": "en"})
+
+	// Create an undo_state.json in the active slot directory
+	gs.mu.RLock()
+	activeID := gs.Slots.ActiveSlotID
+	undoPath := filepath.Join(gs.slotDir(activeID), "undo_state.json")
+	genBefore := gs.GachaGen
+	gs.mu.RUnlock()
+	if err := os.WriteFile(undoPath, []byte(`{"result":{}}`), 0o644); err != nil {
+		t.Fatalf("seed undo_state.json failed: %v", err)
+	}
+
+	st, rst := doJSONReqWithStatus(t, h, "POST", "/console/api/save/reset", map[string]any{"mode": "fresh"})
+	if st != 200 || rst["ok"] != true {
+		t.Fatalf("/console/api/save/reset failed: %d %v", st, rst)
+	}
+
+	if _, err := os.Stat(undoPath); !os.IsNotExist(err) {
+		t.Fatalf("expected undo_state.json to be removed by /console/api/save/reset, err=%v", err)
+	}
+
+	gs.mu.RLock()
+	ud, _ := gs.resultMapLocked()["UserData"].(map[string]any)
+	gotName := strField(ud, "name")
+	wantName := defaultNameForLang("en")
+	genAfter := gs.GachaGen
+	gs.mu.RUnlock()
+	if gotName != wantName {
+		t.Fatalf("expected default player name %q after reset, got %q", wantName, gotName)
+	}
+	if genAfter <= genBefore {
+		t.Fatalf("expected gacha_gen to increment on /console/api/save/reset: before=%d after=%d", genBefore, genAfter)
+	}
+}

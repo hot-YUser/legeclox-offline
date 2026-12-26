@@ -237,8 +237,22 @@ func TestMainQuestRewardsFormationMemoryAndPersistence(t *testing.T) {
 		t.Fatalf("expected last_battle_formation persisted in UserData")
 	}
 
-	// Test quest/skip on Sub_01_01_Normal_b (has gold + DropRewardId + FirstClearRewardId)
-	goldPreSkip := getItemAmount(ud1, "Item_Currency_Gold")
+	// In normal mode, skipping an uncleared quest MUST be rejected.
+	skipUncleared := doJSONReq(t, h, "POST", "/v1/quest/skip", map[string]any{
+		"quest_id":   "Sub_01_01_Normal_b",
+		"skip_count": 1,
+	})
+	if skipUncleared["error"] == nil {
+		t.Fatalf("expected quest/skip on uncleared Sub_01_01_Normal_b to be rejected in normal mode, got %#v", skipUncleared)
+	}
+
+	// Clear Sub_01_01_Normal_b once first, then test quest/skip (has gold + DropRewardId + FirstClearRewardId)
+	doJSONReq(t, h, "POST", "/v1/battle/win", map[string]any{
+		"quest_id":            "Sub_01_01_Normal_b",
+		"mainCharacterIdList": []string{"Ch000100101", "Ch000100201"},
+	})
+	udPreSkip := doJSONReq(t, h, "POST", "/v1/user/load_user_data", map[string]any{})["result"].(map[string]any)
+	goldPreSkip := getItemAmount(udPreSkip, "Item_Currency_Gold")
 	skRes := doJSONReq(t, h, "POST", "/v1/quest/skip", map[string]any{
 		"quest_id":   "Sub_01_01_Normal_b",
 		"skip_count": 3,
@@ -387,6 +401,33 @@ func TestLegeroku500RollMonteCarloNoDeadlock(t *testing.T) {
 		"mode":   "fresh",
 		"switch": true,
 	})
+
+	// Verify official daily free regular rolls: GroundRule(3) + BoardGameCampaign #100019(3) = 6 free rolls.
+	gs.mu.Lock()
+	gs.setItemAmountLocked("Item_Dice_Regular_202610", 0)
+	gs.mu.Unlock()
+	for i := 0; i < 6; i++ {
+		freeResp := doJSONReq(t, h, "POST", "/v1/board_game/roll", map[string]any{
+			"master_board_game_id": "BoardGame_2026_10",
+			"roll_type":            1,
+		})
+		if freeResp["error"] != nil {
+			t.Fatalf("daily free roll %d/6 failed unexpectedly: %#v", i+1, freeResp)
+		}
+	}
+	// 7th roll without dice MUST fail with error (2001).
+	errRoll := doJSONReq(t, h, "POST", "/v1/board_game/roll", map[string]any{
+		"master_board_game_id": "BoardGame_2026_10",
+		"roll_type":            1,
+	})
+	if errRoll["error"] == nil {
+		t.Fatalf("expected 7th roll with 0 dice to fail in normal mode, got %#v", errRoll)
+	}
+
+	// Grant exactly 500 Item_Dice_Regular_202610 for the 500-roll Monte Carlo stress test.
+	gs.mu.Lock()
+	gs.setItemAmountLocked("Item_Dice_Regular_202610", 500)
+	gs.mu.Unlock()
 
 	seenEvents := map[int]int{}
 	gaugeRewardsGranted := 0

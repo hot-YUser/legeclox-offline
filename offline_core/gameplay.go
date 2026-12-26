@@ -237,17 +237,32 @@ func (gs *GameState) addEquipmentInstanceLocked(masterID string, count int) {
 			}
 		}
 	}
+	initBL := 1
+	maxBL := 5
+	if ec, ok := gs.Catalog["equipment_catalog"].(map[string]any); ok {
+		if entry, ok2 := ec[masterID].(map[string]any); ok2 {
+			if bl := toInt(entry["initial_break_limit"], 0); bl > 0 {
+				initBL = bl
+			}
+			if mb := toInt(entry["max_break_limit"], 0); mb > 0 {
+				maxBL = mb
+			}
+		}
+	}
+	maxLv := equipmentMaxLevelForBreakLimit(gs.Catalog, masterID, initBL)
+	maxExp := equipmentMaxExpForLevel(gs.Catalog, masterID, maxLv)
+	baseStatus := computeEquipmentStatusFromCatalog(gs.Catalog, masterID, 1)
 	now := time.Now().Unix()
 	for i := 0; i < count; i++ {
 		eqList = append(eqList, map[string]any{
 			"Id":                     nextID,
 			"MasterEquipmentId":      masterID,
-			"MaxLevel":               20,
+			"MaxLevel":               maxLv,
 			"CurrentLevel":           1,
-			"MaxExp":                 1000,
+			"MaxExp":                 maxExp,
 			"CurrentExp":             0,
-			"MaxBreakLimitCount":     5,
-			"break_limit":            1,
+			"MaxBreakLimitCount":     maxBL,
+			"break_limit":            initBL,
 			"OwnerCharacterCategory": 0,
 			"OwnerCharacterId":       nil,
 			"currentEnchantId":       nil,
@@ -255,7 +270,16 @@ func (gs *GameState) addEquipmentInstanceLocked(masterID string, count int) {
 			"HasLocked":              false,
 			"DateOfAcquisition":      now,
 			"statusList": []any{
-				map[string]any{"type": 1, "Hp": 100, "PhysicalAttack": 15, "PhysicalDefence": 10, "MagicalAttack": 15, "MagicalDefence": 10, "Technique": 8, "PhysicalAndMagicalAttack": 0},
+				map[string]any{
+					"type":                     1,
+					"Hp":                       baseStatus["Hp"],
+					"PhysicalAttack":           baseStatus["PhysicalAttack"],
+					"PhysicalDefence":          baseStatus["PhysicalDefence"],
+					"MagicalAttack":            baseStatus["MagicalAttack"],
+					"MagicalDefence":           baseStatus["MagicalDefence"],
+					"Technique":                baseStatus["Technique"],
+					"PhysicalAndMagicalAttack": 0,
+				},
 				map[string]any{"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0, "PhysicalAndMagicalAttack": 0},
 				map[string]any{"type": 3, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0, "PhysicalAndMagicalAttack": 0},
 			},
@@ -264,6 +288,215 @@ func (gs *GameState) addEquipmentInstanceLocked(masterID string, count int) {
 		nextID++
 	}
 	il["EquipmentList"] = eqList
+}
+
+var engageDefaultCosts = []struct {
+	ItemID string
+	Count  int
+}{
+	{"Item_Engage_Material_01", 825},
+	{"Item_Engage_Material_02", 825},
+	{"Item_Engage_Material_03", 825},
+	{"Item_Engage_Material_04", 730},
+	{"Item_Engage_Material_05", 120},
+	{"Item_Engage_Material_06", 120},
+}
+
+func soldierTypeName(st int) string {
+	switch st {
+	case 1:
+		return "Soldier"
+	case 2:
+		return "Lancer"
+	case 3:
+		return "Rider"
+	case 4:
+		return "Aerial"
+	case 5:
+		return "Saint"
+	case 6:
+		return "Sorcerer"
+	case 7:
+		return "Shooter"
+	case 8:
+		return "Assassin"
+	default:
+		return "Soldier"
+	}
+}
+
+func (gs *GameState) characterSoldierTypeLocked(cid string) int {
+	if gs.StatusTables != nil {
+		if curve, ok := gs.StatusTables.Chars[cid]; ok && curve.SoldierType > 0 {
+			return curve.SoldierType
+		}
+	}
+	return 1
+}
+
+// checkAndConsumeGrowthCostLocked atomically validates & consumes a growth_rules cost object ({gold:[...], tags:[...]}).
+func (gs *GameState) checkAndConsumeGrowthCostLocked(costObj map[string]any) (bool, string) {
+	if len(costObj) == 0 || !gs.isFreshModeLocked() {
+		return true, ""
+	}
+	type consumePlan struct {
+		ItemID string
+		Count  int
+	}
+	planned := make([]consumePlan, 0, 8)
+	usedByItem := map[string]int{}
+	available := func(iid string) int {
+		rem := gs.itemAmountLocked(iid) - usedByItem[iid]
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
+
+	if goldArr, ok := costObj["gold"].([]any); ok {
+		for _, g := range goldArr {
+			gm, ok2 := g.(map[string]any)
+			if !ok2 {
+				continue
+			}
+			iid := strField(gm, "item_id")
+			cnt := toInt(gm["count"], 0)
+			if iid == "" || cnt <= 0 {
+				continue
+			}
+			if available(iid) < cnt {
+				return false, "insufficient currency: " + iid
+			}
+			usedByItem[iid] += cnt
+			planned = append(planned, consumePlan{ItemID: iid, Count: cnt})
+		}
+	}
+	if tagArr, ok := costObj["tags"].([]any); ok {
+		for _, t := range tagArr {
+			tm, ok2 := t.(map[string]any)
+			if !ok2 {
+				continue
+			}
+			need := toInt(tm["count"], 0)
+			if need <= 0 {
+				continue
+			}
+			cands, _ := tm["candidates"].([]any)
+			rem := need
+			for _, c := range cands {
+				if rem <= 0 {
+					break
+				}
+				cm, ok3 := c.(map[string]any)
+				if !ok3 {
+					continue
+				}
+				iid := strField(cm, "item_id")
+				if iid == "" {
+					continue
+				}
+				avail := available(iid)
+				if avail <= 0 {
+					continue
+				}
+				take := avail
+				if take > rem {
+					take = rem
+				}
+				usedByItem[iid] += take
+				planned = append(planned, consumePlan{ItemID: iid, Count: take})
+				rem -= take
+			}
+			if rem > 0 {
+				return false, "insufficient material for tag: " + strField(tm, "cost_tag")
+			}
+		}
+	}
+	for _, pl := range planned {
+		gs.consumeItemLocked(pl.ItemID, pl.Count)
+	}
+	return true, ""
+}
+
+func (gs *GameState) characterBreakLimitCostLocked(ch map[string]any, isSupp bool, nextBL int) (string, int) {
+	cid := strField(ch, "master_character_id")
+	fragID, _ := gs.fragmentForDuplicateCharLocked(cid)
+	if fragID == "" {
+		if frags, ok := gs.Catalog["fragments"].(map[string]any); ok {
+			if byChar, ok2 := frags["by_char"].(map[string]any); ok2 {
+				fragID = strField(byChar, cid)
+			}
+		}
+	}
+	unitType := 1
+	if isSupp {
+		unitType = 2
+	}
+	_, _, rar := gs.charCatalogEntryLocked(cid)
+	if rar < 1 {
+		rar = 1
+	}
+	if rar > 4 {
+		rar = 4
+	}
+	cost := 0
+	if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+		if cbl, ok2 := gr["character_break_limit"].(map[string]any); ok2 {
+			if tbl, ok3 := cbl[fmt.Sprintf("%d_%d", unitType, rar)].(map[string]any); ok3 {
+				cost = toInt(tbl[strconv.Itoa(nextBL)], 0)
+			}
+		}
+	}
+	return fragID, cost
+}
+
+func (gs *GameState) fragmentExchangeRateLocked(itemID string) int {
+	rar := 4
+	if frags, ok := gs.Catalog["fragments"].(map[string]any); ok {
+		if byChar, ok2 := frags["by_char"].(map[string]any); ok2 {
+			for cid, fid := range byChar {
+				if fs, ok3 := fid.(string); ok3 && fs == itemID {
+					_, _, r := gs.charCatalogEntryLocked(cid)
+					if r > 0 {
+						rar = r
+					}
+					break
+				}
+			}
+		}
+	}
+	if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+		if fe, ok2 := gr["fragment_exchange"].(map[string]any); ok2 {
+			if rate := toInt(fe[strconv.Itoa(rar)], 0); rate > 0 {
+				return rate
+			}
+		}
+	}
+	if rar >= 4 {
+		return 30
+	}
+	if rar == 3 {
+		return 10
+	}
+	return 1
+}
+
+func boardGameDiceItemID(bgID string, isLimited bool) string {
+	prefix := "Item_Dice_Regular"
+	if isLimited {
+		prefix = "Item_Dice_Limited"
+	}
+	if strings.HasPrefix(bgID, "BoardGame_") {
+		suffix := strings.TrimPrefix(bgID, "BoardGame_")
+		compact := strings.ReplaceAll(suffix, "_", "")
+		if len(compact) == 6 {
+			if compact == "202408" {
+				return prefix
+			}
+			return prefix + "_" + compact
+		}
+	}
+	return prefix
 }
 
 func strSliceFromAny(v any) []string {
@@ -2434,12 +2667,51 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		var mainOut any = map[string]any{}
 		var suppOut any = map[string]any{}
 		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
-			clv := toInt(ch["class_level"], 0) + delta
+			curLv := toInt(ch["class_level"], 0)
+			clv := curLv + delta
 			if clv < 0 {
 				clv = 0
 			}
 			if clv > 4 {
 				clv = 4
+			}
+			if clv != curLv && gs.isFreshModeLocked() {
+				gr, _ := gs.Catalog["growth_rules"].(map[string]any)
+				cuRules, _ := gr["class_up"].(map[string]any)
+				if delta > 0 && cuRules != nil {
+					prefix := "Main"
+					if isSupp {
+						prefix = "Support"
+					}
+					stName := soldierTypeName(gs.characterSoldierTypeLocked(strField(ch, "master_character_id")))
+					key := fmt.Sprintf("%s_%s_%d", prefix, stName, clv)
+					if costs, ok := cuRules["costs"].(map[string]any); ok {
+						if costObj, ok2 := costs[key].(map[string]any); ok2 {
+							if okCost, errMsg := gs.checkAndConsumeGrowthCostLocked(costObj); !okCost {
+								gs.mu.Unlock()
+								writeGameAPIError(w, 2001, errMsg)
+								gs.addLog(r.Method, "/v1/"+p+" ["+errMsg+"]", 200)
+								return
+							}
+						}
+					}
+				} else if delta < 0 && cuRules != nil {
+					admitStep := gs.groundRuleIntLocked("ClassBack_Admit_Step", 4)
+					backKey := "ClassBack_2"
+					if curLv == admitStep {
+						backKey = "ClassBack_1"
+					}
+					if bcosts, ok := cuRules["back_costs"].(map[string]any); ok {
+						if costObj, ok2 := bcosts[backKey].(map[string]any); ok2 {
+							if okCost, errMsg := gs.checkAndConsumeGrowthCostLocked(costObj); !okCost {
+								gs.mu.Unlock()
+								writeGameAPIError(w, 2001, errMsg)
+								gs.addLog(r.Method, "/v1/"+p+" ["+errMsg+"]", 200)
+								return
+							}
+						}
+					}
+				}
 			}
 			ch["class_level"] = clv
 			gs.recalcCharStatusLocked(ch, isSupp)
@@ -2477,11 +2749,52 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 					break
 				}
 			}
+			mc := gs.findMainCharLocked(cid)
+			if !found && gs.isFreshModeLocked() {
+				if mc == nil {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "character not owned: "+cid)
+					gs.addLog(r.Method, "/v1/"+p+" [not owned]", 200)
+					return
+				}
+				reqBL := gs.groundRuleIntLocked("PossibleEngageCharaLimitBreakCount", 5)
+				reqCL := gs.groundRuleIntLocked("PossibleEngageCharaClassUpCount", 3)
+				reqFav := gs.groundRuleIntLocked("CharaFavorite", 10)
+				if toInt(mc["break_limit"], 0) < reqBL {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "break limit too low for engage")
+					gs.addLog(r.Method, "/v1/"+p+" [bl low]", 200)
+					return
+				}
+				if toInt(mc["class_level"], 0) < reqCL {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "class level too low for engage")
+					gs.addLog(r.Method, "/v1/"+p+" [cl low]", 200)
+					return
+				}
+				if toInt(mc["favorability_level"], 1) < reqFav {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "favorability too low for engage")
+					gs.addLog(r.Method, "/v1/"+p+" [fav low]", 200)
+					return
+				}
+				for _, ec := range engageDefaultCosts {
+					if gs.itemAmountLocked(ec.ItemID) < ec.Count {
+						gs.mu.Unlock()
+						writeGameAPIError(w, 2001, "insufficient engage material: "+ec.ItemID)
+						gs.addLog(r.Method, "/v1/"+p+" [insufficient "+ec.ItemID+"]", 200)
+						return
+					}
+				}
+				for _, ec := range engageDefaultCosts {
+					gs.consumeItemLocked(ec.ItemID, ec.Count)
+				}
+			}
 			if !found {
 				arr = append(arr, cid)
 				res["engaged_character_id_list"] = arr
 			}
-			if mc := gs.findMainCharLocked(cid); mc != nil {
+			if mc != nil {
 				gs.recalcCharStatusLocked(mc, false)
 				mainOut = mc
 			}
@@ -2559,41 +2872,40 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		var suppOut any = map[string]any{}
 		missionProgOut := []any{}
 		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
-			if totalExp <= 0 {
-				totalExp = 100
-			}
-			if isFav {
-				favTbl := gs.curveTableLocked("favorite_lv")
-				bLv := toInt(ch["favorability_level"], 1)
-				bExp := toInt(ch["favorability_exp"], 0)
-				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(favTbl, bLv, bExp, totalExp, 20)
-				ch["favorability_level"] = aLv
-				ch["favorability_exp"] = aTotalExp
-				gs.unlockStoriesForCharLocked(strField(ch, "master_character_id"))
-			} else {
-				tbl := gs.curveTableLocked("char_lv_1")
-				if isSupp {
-					if t2 := gs.curveTableLocked("char_lv_2"); len(t2) > 0 {
-						tbl = t2
+			if totalExp > 0 {
+				if isFav {
+					favTbl := gs.curveTableLocked("favorite_lv")
+					bLv := toInt(ch["favorability_level"], 1)
+					bExp := toInt(ch["favorability_exp"], 0)
+					aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(favTbl, bLv, bExp, totalExp, 20)
+					ch["favorability_level"] = aLv
+					ch["favorability_exp"] = aTotalExp
+					gs.unlockStoriesForCharLocked(strField(ch, "master_character_id"))
+				} else {
+					tbl := gs.curveTableLocked("char_lv_1")
+					if isSupp {
+						if t2 := gs.curveTableLocked("char_lv_2"); len(t2) > 0 {
+							tbl = t2
+						}
 					}
+					bLv := toInt(ch["level"], 1)
+					bExp := toInt(ch["exp"], 0)
+					maxLv := gs.maxCharLevelForPlayerLocked()
+					if bLv > maxLv {
+						maxLv = bLv
+					}
+					aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(tbl, bLv, bExp, totalExp, maxLv)
+					ch["level"] = aLv
+					ch["exp"] = aTotalExp
 				}
-				bLv := toInt(ch["level"], 1)
-				bExp := toInt(ch["exp"], 0)
-				maxLv := gs.maxCharLevelForPlayerLocked()
-				if bLv > maxLv {
-					maxLv = bLv
-				}
-				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(tbl, bLv, bExp, totalExp, maxLv)
-				ch["level"] = aLv
-				ch["exp"] = aTotalExp
+				gs.recalcCharStatusLocked(ch, isSupp)
+				missionProgOut = gs.advanceMissionsOnActionLocked("char_enhance", strField(ch, "master_character_id"), 1)
 			}
-			gs.recalcCharStatusLocked(ch, isSupp)
 			if isSupp {
 				suppOut = ch
 			} else {
 				mainOut = ch
 			}
-			missionProgOut = gs.advanceMissionsOnActionLocked("char_enhance", strField(ch, "master_character_id"), 1)
 		}
 		if tutStage := intField(body, 0, "tutorialProgressType", "tutorial_progress_type"); tutStage > 0 {
 			gs.advanceTutorialStageLocked(tutStage)
@@ -2626,7 +2938,15 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		charTbl1 := gs.curveTableLocked("char_lv_1")
 		charTbl2 := gs.curveTableLocked("char_lv_2")
 		maxLvCap := gs.maxCharLevelForPlayerLocked()
-		applyOne := func(targetCID string, targetUID int, items []any) {
+		type enhBulkPlan struct {
+			ch       map[string]any
+			isSupp   bool
+			isFav    bool
+			totalExp int
+		}
+		var plans []enhBulkPlan
+		needItems := map[string]int{}
+		collectOne := func(targetCID string, targetUID int, items []any) {
 			ch, isSupp := gs.findCharLocked(targetCID, targetUID)
 			if ch == nil {
 				return
@@ -2638,9 +2958,7 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 					iid := strField(im, "itemId", "item_id", "master_item_id")
 					cnt := toInt(im["requestCount"], toInt(im["amount"], toInt(im["useCount"], 0)))
 					if iid != "" && cnt > 0 {
-						if gs.isFreshModeLocked() && !gs.consumeItemLocked(iid, cnt) {
-							continue
-						}
+						needItems[iid] += cnt
 						if strings.Contains(iid, "Favorite") || strings.Contains(iid, "Favorability") || strings.Contains(iid, "Present") {
 							isFav = true
 						} else if strings.Contains(iid, "Exp") {
@@ -2656,49 +2974,67 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 					}
 				}
 			}
-			if totalExp <= 0 {
-				return
+			if totalExp > 0 {
+				plans = append(plans, enhBulkPlan{ch: ch, isSupp: isSupp, isFav: isFav, totalExp: totalExp})
 			}
-			if isFav {
-				bLv := toInt(ch["favorability_level"], 1)
-				bExp := toInt(ch["favorability_exp"], 0)
-				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(favTbl, bLv, bExp, totalExp, 20)
-				ch["favorability_level"] = aLv
-				ch["favorability_exp"] = aTotalExp
-				gs.unlockStoriesForCharLocked(strField(ch, "master_character_id"))
-			} else {
-				tbl := charTbl1
-				if isSupp && len(charTbl2) > 0 {
-					tbl = charTbl2
-				}
-				bLv := toInt(ch["level"], 1)
-				bExp := toInt(ch["exp"], 0)
-				maxLv := maxLvCap
-				if bLv > maxLv {
-					maxLv = bLv
-				}
-				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(tbl, bLv, bExp, totalExp, maxLv)
-				ch["level"] = aLv
-				ch["exp"] = aTotalExp
-			}
-			gs.recalcCharStatusLocked(ch, isSupp)
-			if isSupp {
-				suppList = append(suppList, ch)
-			} else {
-				mainList = append(mainList, ch)
-			}
-			missionProgOut = append(missionProgOut, gs.advanceMissionsOnActionLocked("char_enhance", strField(ch, "master_character_id"), 1)...)
 		}
 		if bulk, ok := body["bulkInfoList"].([]any); ok && len(bulk) > 0 {
 			for _, bi := range bulk {
 				if bm, ok := bi.(map[string]any); ok {
 					items, _ := bm["itemList"].([]any)
-					applyOne(strField(bm, "characterId", "master_character_id"), intField(bm, 0, "userCharacterId"), items)
+					collectOne(strField(bm, "characterId", "master_character_id"), intField(bm, 0, "userCharacterId"), items)
 				}
 			}
 		} else if cid != "" || uid > 0 {
 			items, _ := body["itemList"].([]any)
-			applyOne(cid, uid, items)
+			collectOne(cid, uid, items)
+		}
+		// Phase 1: atomic full validation before consuming any material
+		if gs.isFreshModeLocked() {
+			for iid, need := range needItems {
+				if gs.itemAmountLocked(iid) < need {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2002, "insufficient enhance material: "+iid)
+					gs.addLog(r.Method, "/v1/"+p+" [insufficient "+iid+"]", 200)
+					return
+				}
+			}
+			// Phase 2: consume all materials
+			for iid, need := range needItems {
+				gs.consumeItemLocked(iid, need)
+			}
+		}
+		// Apply EXP & recalculate status
+		for _, pl := range plans {
+			if pl.isFav {
+				bLv := toInt(pl.ch["favorability_level"], 1)
+				bExp := toInt(pl.ch["favorability_exp"], 0)
+				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(favTbl, bLv, bExp, pl.totalExp, 20)
+				pl.ch["favorability_level"] = aLv
+				pl.ch["favorability_exp"] = aTotalExp
+				gs.unlockStoriesForCharLocked(strField(pl.ch, "master_character_id"))
+			} else {
+				tbl := charTbl1
+				if pl.isSupp && len(charTbl2) > 0 {
+					tbl = charTbl2
+				}
+				bLv := toInt(pl.ch["level"], 1)
+				bExp := toInt(pl.ch["exp"], 0)
+				maxLv := maxLvCap
+				if bLv > maxLv {
+					maxLv = bLv
+				}
+				aLv, aTotalExp, _, _, _, _ := applyCumulativeCharExp(tbl, bLv, bExp, pl.totalExp, maxLv)
+				pl.ch["level"] = aLv
+				pl.ch["exp"] = aTotalExp
+			}
+			gs.recalcCharStatusLocked(pl.ch, pl.isSupp)
+			if pl.isSupp {
+				suppList = append(suppList, pl.ch)
+			} else {
+				mainList = append(mainList, pl.ch)
+			}
+			missionProgOut = append(missionProgOut, gs.advanceMissionsOnActionLocked("char_enhance", strField(pl.ch, "master_character_id"), 1)...)
 		}
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
@@ -2726,12 +3062,37 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		if step < 1 {
 			step = 1
 		}
+		reqFragID := strField(body, "fragmentId", "fragment_id")
 		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
-			bl := toInt(ch["break_limit"], 1) + step
-			if bl > 6 {
-				bl = 6
+			curBL := toInt(ch["break_limit"], 1)
+			targetBL := curBL + step
+			if targetBL > 6 {
+				targetBL = 6
 			}
-			ch["break_limit"] = bl
+			if gs.isFreshModeLocked() && targetBL > curBL {
+				needFrags := map[string]int{}
+				for nbl := curBL + 1; nbl <= targetBL; nbl++ {
+					fid, cost := gs.characterBreakLimitCostLocked(ch, isSupp, nbl)
+					if reqFragID != "" {
+						fid = reqFragID
+					}
+					if fid != "" && cost > 0 {
+						needFrags[fid] += cost
+					}
+				}
+				for fid, need := range needFrags {
+					if gs.itemAmountLocked(fid) < need {
+						gs.mu.Unlock()
+						writeGameAPIError(w, 2001, "insufficient fragment: "+fid)
+						gs.addLog(r.Method, "/v1/"+p+" [insufficient "+fid+"]", 200)
+						return
+					}
+				}
+				for fid, need := range needFrags {
+					gs.consumeItemLocked(fid, need)
+				}
+			}
+			ch["break_limit"] = targetBL
 			gs.recalcCharStatusLocked(ch, isSupp)
 			if isSupp {
 				suppOut = ch
@@ -2759,32 +3120,72 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		// Resp: {"result": {main_characters, support_characters, player_all_asset, MissionProgressList, limited_mission_progress_list}}
 		mainChars := []any{}
 		suppChars := []any{}
-		applyBL := func(targetCID string, targetUID int, step int) {
+		type blPlan struct {
+			ch       map[string]any
+			isSupp   bool
+			targetBL int
+		}
+		var blPlans []blPlan
+		needFrags := map[string]int{}
+		collectBL := func(targetCID string, targetUID int, step int, reqFragID string) {
 			if step < 1 {
 				step = 1
 			}
-			if ch, isSupp := gs.findCharLocked(targetCID, targetUID); ch != nil {
-				bl := toInt(ch["break_limit"], 1) + step
-				if bl > 6 {
-					bl = 6
+			ch, isSupp := gs.findCharLocked(targetCID, targetUID)
+			if ch == nil {
+				return
+			}
+			curBL := toInt(ch["break_limit"], 1)
+			targetBL := curBL + step
+			if targetBL > 6 {
+				targetBL = 6
+			}
+			for nbl := curBL + 1; nbl <= targetBL; nbl++ {
+				fid, cost := gs.characterBreakLimitCostLocked(ch, isSupp, nbl)
+				if reqFragID != "" {
+					fid = reqFragID
 				}
-				ch["break_limit"] = bl
-				gs.recalcCharStatusLocked(ch, isSupp)
-				if isSupp {
-					suppChars = append(suppChars, ch)
-				} else {
-					mainChars = append(mainChars, ch)
+				if fid != "" && cost > 0 {
+					needFrags[fid] += cost
 				}
 			}
+			blPlans = append(blPlans, blPlan{ch: ch, isSupp: isSupp, targetBL: targetBL})
 		}
 		if bulk, ok := body["bulkInfoList"].([]any); ok && len(bulk) > 0 {
 			for _, bi := range bulk {
 				if bm, ok := bi.(map[string]any); ok {
-					applyBL(strField(bm, "characterId", "master_character_id"), intField(bm, 0, "userCharacterId"), intField(bm, 1, "requestCount", "count"))
+					collectBL(
+						strField(bm, "characterId", "master_character_id"),
+						intField(bm, 0, "userCharacterId"),
+						intField(bm, 1, "requestCount", "count"),
+						strField(bm, "fragmentId", "fragment_id"),
+					)
 				}
 			}
 		} else if cid != "" || uid > 0 {
-			applyBL(cid, uid, intField(body, 1, "requestCount", "count"))
+			collectBL(cid, uid, intField(body, 1, "requestCount", "count"), strField(body, "fragmentId", "fragment_id"))
+		}
+		if gs.isFreshModeLocked() {
+			for fid, need := range needFrags {
+				if gs.itemAmountLocked(fid) < need {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "insufficient fragment: "+fid)
+					gs.addLog(r.Method, "/v1/"+p+" [insufficient "+fid+"]", 200)
+					return
+				}
+			}
+			for fid, need := range needFrags {
+				gs.consumeItemLocked(fid, need)
+			}
+		}
+		for _, pl := range blPlans {
+			pl.ch["break_limit"] = pl.targetBL
+			gs.recalcCharStatusLocked(pl.ch, pl.isSupp)
+			if pl.isSupp {
+				suppChars = append(suppChars, pl.ch)
+			} else {
+				mainChars = append(mainChars, pl.ch)
+			}
 		}
 		_ = gs.saveUserDataLocked()
 		pa := gs.buildPlayerAllAssetLocked()
@@ -2855,6 +3256,18 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		}
 		fmtList := []any{}
 		if itemID != "" {
+			if gs.isFreshModeLocked() {
+				medalID := gs.groundRuleStringLocked("Item_Fragment_Medal", "Item_Currency_Character_Main")
+				unitCost := gs.fragmentExchangeRateLocked(itemID)
+				totalCost := unitCost * cnt
+				if gs.itemAmountLocked(medalID) < totalCost {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "insufficient fragment medal: "+medalID)
+					gs.addLog(r.Method, "/v1/"+p+" [insufficient "+medalID+"]", 200)
+					return
+				}
+				gs.consumeItemLocked(medalID, totalCost)
+			}
 			gs.addOrIncrementItemLocked(itemID, cnt)
 			fmtList = append(fmtList, map[string]any{
 				"sheet_type": 1,
@@ -2887,6 +3300,56 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		if cnt < 1 {
 			cnt = 1
 		}
+		todayArr, _ := res["TodayReceivedFragmentList"].([]any)
+		if gs.isFreshModeLocked() {
+			baseTotal := gs.groundRuleIntLocked("Fragment_Receive_Today_Receivable_Count", 9)
+			campBonus := activeCampaignValue(gs.Catalog, "fragment", "15", 18)
+			totalCap := baseTotal + campBonus
+			totalUsed := 0
+			charUsed := 0
+			for _, it := range todayArr {
+				if tm, ok := it.(map[string]any); ok {
+					dc := toInt(tm["DailyReceiveCount"], 0)
+					totalUsed += dc
+					if charID != "" && strField(tm, "MasterCharacterId") == charID {
+						charUsed = dc
+					}
+				}
+			}
+			if totalUsed+cnt > totalCap {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 2001, "daily fragment receive limit reached")
+				gs.addLog(r.Method, "/v1/"+p+" [daily limit]", 200)
+				return
+			}
+			if charID != "" {
+				charCap := 3
+				if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+					if rfl, ok2 := gr["receive_fragment_limits"].(map[string]any); ok2 {
+						if ce, ok3 := rfl[charID].(map[string]any); ok3 {
+							if lim := toInt(ce["daily_receive_limit"], 0); lim > 0 {
+								charCap = lim
+							}
+						}
+					}
+				}
+				if charUsed+cnt > charCap {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "character daily fragment receive limit reached")
+					gs.addLog(r.Method, "/v1/"+p+" [char daily limit]", 200)
+					return
+				}
+				if ch, _ := gs.findCharLocked(charID, 0); ch != nil {
+					reqFav := gs.groundRuleIntLocked("Fragment_Receive_Favorability_Level", 10)
+					if toInt(ch["favorability_level"], 1) < reqFav {
+						gs.mu.Unlock()
+						writeGameAPIError(w, 2001, "favorability level too low to receive fragment")
+						gs.addLog(r.Method, "/v1/"+p+" [fav low]", 200)
+						return
+					}
+				}
+			}
+		}
 		fmtList := []any{}
 		if itemID != "" {
 			gs.addOrIncrementItemLocked(itemID, cnt)
@@ -2897,7 +3360,6 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 				"activate":   "",
 			})
 		}
-		todayArr, _ := res["TodayReceivedFragmentList"].([]any)
 		if charID != "" {
 			updated := false
 			for _, it := range todayArr {
@@ -3346,11 +3808,113 @@ func (gs *GameState) handleShopV2(w http.ResponseWriter, r *http.Request, p stri
 		gs.enforceInfiniteCapsLocked()
 		_ = gs.saveUserDataLocked()
 	case "shop/fragment_exchange":
+		reqIDs := strSliceFromAny(body["item_id_list"])
+		medalID := gs.groundRuleStringLocked("Item_Fragment_Medal", "Item_Currency_Character_Main")
 		allGranted := []map[string]any{}
-		for _, iid := range strSliceFromAny(body["item_id_list"]) {
-			allGranted = append(allGranted, gs.grantSingleAssetLocked(1, iid, 1)...)
+		if gs.isFreshModeLocked() {
+			type fragPlan struct {
+				ItemID string
+				Amount int
+				Medals int
+			}
+			plans := make([]fragPlan, 0, len(reqIDs))
+			seen := map[string]bool{}
+			for _, iid := range reqIDs {
+				if iid == "" || seen[iid] {
+					continue
+				}
+				seen[iid] = true
+				if !strings.HasPrefix(iid, "Item_Fragment_") {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "invalid fragment item: "+iid)
+					gs.addLog(r.Method, "/v1/"+p+" [invalid "+iid+"]", 200)
+					return
+				}
+				owned := gs.itemAmountLocked(iid)
+				if owned <= 0 {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "insufficient fragment: "+iid)
+					gs.addLog(r.Method, "/v1/"+p+" [insufficient "+iid+"]", 200)
+					return
+				}
+				medals := owned * gs.fragmentExchangeRateLocked(iid)
+				plans = append(plans, fragPlan{ItemID: iid, Amount: owned, Medals: medals})
+			}
+			for _, pl := range plans {
+				gs.consumeItemLocked(pl.ItemID, pl.Amount)
+				allGranted = append(allGranted, gs.grantSingleAssetLocked(1, medalID, pl.Medals)...)
+			}
+		} else {
+			seen := map[string]bool{}
+			for _, iid := range reqIDs {
+				if iid == "" || seen[iid] || !strings.HasPrefix(iid, "Item_Fragment_") {
+					continue
+				}
+				seen[iid] = true
+				qty := gs.itemAmountLocked(iid)
+				if qty <= 0 {
+					qty = 1
+				}
+				medals := qty * gs.fragmentExchangeRateLocked(iid)
+				allGranted = append(allGranted, gs.grantSingleAssetLocked(1, medalID, medals)...)
+			}
 		}
 		fmtList = mergeItemFormats(allGranted)
+		_ = gs.saveUserDataLocked()
+	case "shop/update":
+		shopID := strField(body, "shop_id", "shopId", "ShopId")
+		shopKey := shopID
+		if shopKey == "" {
+			shopKey = "__default__"
+		}
+		if gs.isFreshModeLocked() {
+			updLimit := gs.groundRuleIntLocked("Shop_TimeUpdate_UpdateLimit", 30)
+			updCounts, _ := res["shop_daily_update_counts"].(map[string]any)
+			if updCounts == nil {
+				updCounts = map[string]any{}
+			}
+			updUsed := toInt(updCounts[shopKey], 0)
+			if updUsed >= updLimit {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 2001, "shop daily update limit reached")
+				gs.addLog(r.Method, "/v1/"+p+" [update limit]", 200)
+				return
+			}
+			stoneCost := gs.groundRuleIntLocked("Shop_TimeUpdate_Stone_Cost", 5)
+			if stoneCost > 0 && !gs.consumeItemLocked("Item_Stone_Free", stoneCost) {
+				gs.mu.Unlock()
+				writeGameAPIError(w, 2001, "insufficient free stone for shop update")
+				gs.addLog(r.Method, "/v1/"+p+" [insufficient stone]", 200)
+				return
+			}
+			updCounts[shopKey] = updUsed + 1
+			res["shop_daily_update_counts"] = updCounts
+		}
+		sgMap, _ := gs.Catalog["shop_goods"].(map[string]any)
+		if si, ok := res["shop_stock_info"].(map[string]any); ok && si != nil && len(sgMap) > 0 {
+			for _, bucket := range []string{"normal_goods", "event_goods"} {
+				arr, _ := si[bucket].([]any)
+				for _, it := range arr {
+					m, ok2 := it.(map[string]any)
+					if !ok2 {
+						continue
+					}
+					if shopID != "" && strField(m, "shop_id") != shopID {
+						continue
+					}
+					gid := strField(m, "goods_id")
+					gm, ok3 := sgMap[gid].(map[string]any)
+					if !ok3 {
+						continue
+					}
+					// Only refresh daily-reset goods; never restore one-time limited event stock.
+					if daily := toInt(gm["daily"], 0); daily > 0 {
+						m["stock"] = daily
+					}
+				}
+			}
+		}
+		gs.enforceInfiniteCapsLocked()
 		_ = gs.saveUserDataLocked()
 	}
 
@@ -3369,6 +3933,29 @@ func (gs *GameState) handleShopV2(w http.ResponseWriter, r *http.Request, p stri
 			"event_goods":        []any{},
 		}
 	}
+	// Both re_event_goods and old_event_goods use TemporaryShopStoneGoods DTO per Assembly-CSharp__13.cpp.
+	buildReEventGoods := func() []any {
+		evArr, _ := stockInfo["event_goods"].([]any)
+		out := make([]any, 0, len(evArr))
+		for _, it := range evArr {
+			m, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			out = append(out, map[string]any{
+				"shop_id":                       strField(m, "shop_id"),
+				"goods_id":                      strField(m, "goods_id"),
+				"has_stock":                     true,
+				"stock":                         toInt(m["stock"], 0),
+				"has_per_day_exchangeable_time": false,
+				"per_day_exchangeable_time":     0,
+				"has_service_expired_time":      false,
+				"service_expired_time":          0,
+				"user_exchange_period_time":     0,
+			})
+		}
+		return out
+	}
 	var payload map[string]any
 	switch p {
 	case "shop/fragment_exchange":
@@ -3379,11 +3966,11 @@ func (gs *GameState) handleShopV2(w http.ResponseWriter, r *http.Request, p stri
 		}}
 	case "shop/get_re_event_shop_old_stock_info":
 		payload = map[string]any{"result": map[string]any{
-			"old_event_goods": []any{},
+			"old_event_goods": buildReEventGoods(),
 		}}
 	case "shop/get_re_event_shop_stock_info":
 		payload = map[string]any{"result": map[string]any{
-			"re_event_goods": []any{},
+			"re_event_goods": buildReEventGoods(),
 		}}
 	case "shop/exchange_bulk":
 		payload = map[string]any{"result": map[string]any{
@@ -3472,8 +4059,60 @@ func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p s
 		return
 
 	case "board_game/roll":
-		rollType := intField(body, 1, "roll_type", "rollType")
+		rollTypeStr := strings.ToUpper(strField(body, "roll_type", "rollType"))
 		limNum := intField(body, 0, "limited_dice_number", "limitedDiceNumber")
+		rawItemID := strField(body, "master_item_id", "masterItemId")
+		// Official JP 5.1.0 client (Assembly-CSharp__59.cpp + global-metadata.dat):
+		// - Regular dice sends roll_type="Regular" (limited_dice_number=0), with master_item_id=""
+		//   when using daily free rolls or master_item_id="Item_Dice_Regular_*" when consuming a dice item.
+		// - Limited dice sends roll_type="Limited" with limited_dice_number=1..6.
+		// - Response roll_type enum (BoardGameUseCase.cs:552,568 / LegerokuDiceButtonViewItemModel.cs:104):
+		//   0 = Free Regular, 1 = Limited, 2 = Regular Item/Paid.
+		// Existing tests send integer roll_type=1 (regular) or roll_type=2+limited_dice_number (limited).
+		isLimited := strings.Contains(rollTypeStr, "LIMITED") ||
+			strings.Contains(strings.ToUpper(rawItemID), "LIMITED") ||
+			(limNum >= 1 && limNum <= 6 && !strings.Contains(rollTypeStr, "REGULAR"))
+		forceItemRegular := !isLimited && strings.Contains(strings.ToUpper(rawItemID), "REGULAR")
+		diceItemID := rawItemID
+		if diceItemID == "" {
+			diceItemID = boardGameDiceItemID(bgID, isLimited)
+		}
+		// Free regular cap = Regular_Dice_Receive_Today_Receivable_Count (3) + BoardGameCampaign #100019 (3) = 6.
+		freeCap := 0
+		if !isLimited {
+			freeCap = gs.groundRuleIntLocked("Regular_Dice_Receive_Today_Receivable_Count", 3) +
+				activeCampaignValue(gs.Catalog, "board_game", "100019", 3)
+		}
+		freeUsed := toInt(bgs["daily_free_roll_used"], 0)
+		respRollType := 0
+		respDailyCnt := 0
+		if !isLimited && !forceItemRegular && freeUsed < freeCap {
+			freeUsed++
+			bgs["daily_free_roll_used"] = freeUsed
+			respRollType = 0
+			respDailyCnt = freeUsed
+		} else {
+			if gs.isFreshModeLocked() {
+				if gs.itemAmountLocked(diceItemID) < 1 {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "insufficient dice: "+diceItemID)
+					gs.addLog(r.Method, "/v1/"+p+" [insufficient "+diceItemID+"]", 200)
+					return
+				}
+				gs.consumeItemLocked(diceItemID, 1)
+			}
+			if isLimited {
+				limUsed := toInt(bgs["daily_limited_roll_used"], 0) + 1
+				bgs["daily_limited_roll_used"] = limUsed
+				respRollType = 1
+				respDailyCnt = limUsed
+			} else {
+				paidUsed := toInt(bgs["daily_paid_roll_used"], 0) + 1
+				bgs["daily_paid_roll_used"] = paidUsed
+				respRollType = 2
+				respDailyCnt = paidUsed
+			}
+		}
 		firstDice := limNum
 		if firstDice < 1 || firstDice > 6 {
 			firstDice = rand.Intn(6) + 1
@@ -3751,8 +4390,8 @@ func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p s
 		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"boardGame": bgObj,
 			"boardGameDailyRolledCount": map[string]any{
-				"roll_type":          rollType,
-				"daily_rolled_count": dailyCnt,
+				"roll_type":          respRollType,
+				"daily_rolled_count": respDailyCnt,
 			},
 			"fragmentReceiveCountIncrease":      map[string]any{"increased_count": fragIncrease},
 			"boardGameResultValueObjectList":    voList,
@@ -3773,7 +4412,6 @@ func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p s
 	default:
 		// board_game/update
 		bgObj := makeBoardGameObj()
-		dailyCnt := toInt(bgs["daily_rolled_count"], 0)
 		effectsOut, _ := bgs["effects"].([]any)
 		if effectsOut == nil {
 			effectsOut = []any{}
@@ -3781,8 +4419,9 @@ func (gs *GameState) handleBoardGame(w http.ResponseWriter, r *http.Request, p s
 		raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{
 			"boardGame": bgObj,
 			"boardGameDailyRolledCountList": []any{
-				map[string]any{"roll_type": 1, "daily_rolled_count": dailyCnt},
-				map[string]any{"roll_type": 2, "daily_rolled_count": 0},
+				map[string]any{"roll_type": 0, "daily_rolled_count": toInt(bgs["daily_free_roll_used"], 0)},
+				map[string]any{"roll_type": 1, "daily_rolled_count": toInt(bgs["daily_limited_roll_used"], 0)},
+				map[string]any{"roll_type": 2, "daily_rolled_count": toInt(bgs["daily_paid_roll_used"], 0)},
 			},
 			"fragmentReceiveCountIncrease": map[string]any{"increased_count": 0},
 			"boardGameEffectEventList":     effectsOut,

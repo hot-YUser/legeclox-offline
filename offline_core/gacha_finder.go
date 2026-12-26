@@ -347,6 +347,46 @@ func (gs *GameState) queryGachaPoolsLocked(cat, ver, sortMode, query string) []*
 	return matched
 }
 
+// hasAnyGachaPoolLocked checks whether at least one pool matches the filter
+// with zero slice allocation, zero sorting, and early exit on the first hit.
+func (gs *GameState) hasAnyGachaPoolLocked(cat, ver, sortMode, query string) bool {
+	if gs.GachaIdx == nil || len(gs.GachaIdx.Pools) == 0 {
+		return false
+	}
+	cat = normalizeGachaCat(cat)
+	ver = normalizeGachaVer(ver)
+	sortMode = normalizeGachaSort(sortMode)
+
+	var pinSet map[string]bool
+	if sortMode == "pinned" {
+		if len(gs.Cfg.GachaPinnedIDs) == 0 {
+			return false
+		}
+		pinSet = make(map[string]bool, len(gs.Cfg.GachaPinnedIDs))
+		for _, pid := range gs.Cfg.GachaPinnedIDs {
+			pinSet[pid] = true
+		}
+	}
+
+	for i := range gs.GachaIdx.Pools {
+		p := &gs.GachaIdx.Pools[i]
+		if sortMode == "pinned" && !pinSet[p.ID] {
+			continue
+		}
+		if cat != "" && p.Cat != cat {
+			continue
+		}
+		if ver != "" && !matchGachaVersion(p, ver) {
+			continue
+		}
+		if query != "" && !matchGachaQuery(p, query) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // activeGachaOrderLocked computes the ordered active pool ID list based on persisted gs.Cfg,
 // guaranteeing a non-empty list (falling back to unfiltered pools if filters match 0 pools)
 // and ensuring any pending console jump_target is present in the active list.
@@ -404,7 +444,16 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 			limit = lVal
 		}
 
-		gs.mu.Lock()
+		shouldConsume := !liteMode && consumeJump
+		var cfgSnap Config
+		var cfgSeq uint64
+		needCfgWrite := false
+
+		if shouldConsume {
+			gs.mu.Lock()
+		} else {
+			gs.mu.RLock()
+		}
 		lang := gs.langKey(gs.Cfg.Language)
 		savedCat := normalizeGachaCat(gs.Cfg.GachaFilterCategory)
 		savedVer := normalizeGachaVer(gs.Cfg.GachaFilterVersion)
@@ -422,62 +471,106 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 		}
 
 		jumpTarget := strings.TrimSpace(gs.Cfg.GachaJumpTargetID)
-		if consumeJump && jumpTarget != "" {
+		if shouldConsume && jumpTarget != "" {
 			gs.Cfg.GachaJumpTargetID = ""
-			_ = gs.saveConfigLocked()
+			gs.bumpGachaGenLocked()
+			cfgSnap, cfgSeq = gs.snapshotConfigForSaveLocked()
+			needCfgWrite = true
 		}
+		gachaGen := gs.GachaGen
 
-		pinSet := make(map[string]bool, len(gs.Cfg.GachaPinnedIDs))
 		pinnedCopy := make([]string, len(gs.Cfg.GachaPinnedIDs))
 		copy(pinnedCopy, gs.Cfg.GachaPinnedIDs)
-		for _, pid := range pinnedCopy {
-			pinSet[pid] = true
-		}
 
-		matched := gs.queryGachaPoolsLocked(cat, ver, sortMode, q)
-		total := len(matched)
 		totalAll := 0
 		var versions []GachaVersionEntry
 		if gs.GachaIdx != nil {
 			totalAll = len(gs.GachaIdx.Pools)
 			versions = gs.GachaIdx.Versions
 		}
-		pages := 1
-		if total > 0 {
-			pages = (total + limit - 1) / limit
-		}
-		if page > pages {
-			page = pages
-		}
-		startIdx := (page - 1) * limit
-		endIdx := startIdx + limit
-		if endIdx > total {
-			endIdx = total
-		}
-		items := make([]map[string]any, 0, maxInt(0, endIdx-startIdx))
-		for i := startIdx; i < endIdx; i++ {
-			p := matched[i]
-			items = append(items, map[string]any{
-				"id":     p.ID,
-				"ver":    p.Version,
-				"cat":    p.Cat,
-				"pinned": pinSet[p.ID],
-				"name":   p.nameForLang(lang),
-				"chars":  gs.GachaIdx.charSummaryForLang(p, lang, 2),
-			})
-		}
 
+		var total, pages int
+		var items []map[string]any
 		var activeIDs []string
 		var isFiltered, fallbackUnfiltered bool
-		if !liteMode {
-			activeIDs, isFiltered, fallbackUnfiltered = gs.activeGachaOrderLocked(jumpTarget)
+
+		if liteMode && syncMode {
+			// Background sync signature poll: skip 976-pool sort and charSummaryForLang,
+			// while keeping is_filtered / fallback_unfiltered 100% consistent with full mode.
+			rawFiltered := savedCat != "" || savedVer != "" || savedQ != "" || savedSort == "pinned"
+			if rawFiltered {
+				if gs.hasAnyGachaPoolLocked(savedCat, savedVer, savedSort, savedQ) {
+					isFiltered = true
+				} else {
+					isFiltered = false
+					fallbackUnfiltered = totalAll > 0
+				}
+			}
+			if !rawFiltered || fallbackUnfiltered {
+				total = totalAll
+			}
+			pages = 1
+			items = []map[string]any{}
 		} else {
-			isFiltered = savedCat != "" || savedVer != "" || savedQ != "" || savedSort == "pinned"
+			pinSet := make(map[string]bool, len(pinnedCopy))
+			for _, pid := range pinnedCopy {
+				pinSet[pid] = true
+			}
+			matched := gs.queryGachaPoolsLocked(cat, ver, sortMode, q)
+			total = len(matched)
+			pages = 1
+			if total > 0 {
+				pages = (total + limit - 1) / limit
+			}
+			if page > pages {
+				page = pages
+			}
+			startIdx := (page - 1) * limit
+			endIdx := startIdx + limit
+			if endIdx > total {
+				endIdx = total
+			}
+			items = make([]map[string]any, 0, maxInt(0, endIdx-startIdx))
+			for i := startIdx; i < endIdx; i++ {
+				p := matched[i]
+				items = append(items, map[string]any{
+					"id":     p.ID,
+					"ver":    p.Version,
+					"cat":    p.Cat,
+					"pinned": pinSet[p.ID],
+					"name":   p.nameForLang(lang),
+					"chars":  gs.GachaIdx.charSummaryForLang(p, lang, 2),
+				})
+			}
+
+			if !liteMode {
+				activeIDs, isFiltered, fallbackUnfiltered = gs.activeGachaOrderLocked(jumpTarget)
+			} else {
+				rawFiltered := savedCat != "" || savedVer != "" || savedQ != "" || savedSort == "pinned"
+				if rawFiltered {
+					if gs.hasAnyGachaPoolLocked(savedCat, savedVer, savedSort, savedQ) {
+						isFiltered = true
+					} else {
+						isFiltered = false
+						fallbackUnfiltered = totalAll > 0
+					}
+				}
+			}
 		}
-		gs.mu.Unlock()
+
+		if shouldConsume {
+			gs.mu.Unlock()
+		} else {
+			gs.mu.RUnlock()
+		}
+
+		if needCfgWrite {
+			_ = gs.writeConfigSnapshot(cfgSnap, cfgSeq)
+		}
 
 		resp := map[string]any{
 			"lang":                lang,
+			"gacha_gen":           gachaGen,
 			"total_all":           totalAll,
 			"total":               total,
 			"page":                page,
@@ -531,10 +624,12 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 			gs.Cfg.GachaFilterQuery = strings.TrimSpace(req.Q)
 			gs.Cfg.GachaSort = normalizeGachaSort(req.Sort)
 		}
+		gs.bumpGachaGenLocked()
 		_ = gs.saveConfigLocked()
 		activeIDs, isFiltered, fallbackUnfiltered := gs.activeGachaOrderLocked("")
 		resp := map[string]any{
 			"ok":                  true,
+			"gacha_gen":           gs.GachaGen,
 			"cat":                 gs.Cfg.GachaFilterCategory,
 			"ver":                 gs.Cfg.GachaFilterVersion,
 			"sort":                normalizeGachaSort(gs.Cfg.GachaSort),
@@ -588,10 +683,12 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 		} else if !wantPinned && curIdx >= 0 {
 			gs.Cfg.GachaPinnedIDs = append(gs.Cfg.GachaPinnedIDs[:curIdx], gs.Cfg.GachaPinnedIDs[curIdx+1:]...)
 		}
+		gs.bumpGachaGenLocked()
 		_ = gs.saveConfigLocked()
 		activeIDs, isFiltered, fallbackUnfiltered := gs.activeGachaOrderLocked("")
 		resp := map[string]any{
 			"ok":                  true,
+			"gacha_gen":           gs.GachaGen,
 			"id":                  id,
 			"pinned":              wantPinned,
 			"pinned_ids":          append([]string{}, gs.Cfg.GachaPinnedIDs...),
@@ -699,6 +796,7 @@ func (gs *GameState) handleConsoleGachaAPI(w http.ResponseWriter, r *http.Reques
 				gs.Cfg.GachaJumpTargetID = jt
 			}
 		}
+		gs.bumpGachaGenLocked()
 		_ = gs.saveConfigLocked()
 		activeIDs, isFiltered, fallbackUnfiltered := gs.activeGachaOrderLocked(gs.Cfg.GachaJumpTargetID)
 		prefs := map[string]any{
@@ -709,9 +807,11 @@ func (gs *GameState) handleConsoleGachaAPI(w http.ResponseWriter, r *http.Reques
 			"pinned_ids":     append([]string{}, gs.Cfg.GachaPinnedIDs...),
 			"jump_target_id": strings.TrimSpace(gs.Cfg.GachaJumpTargetID),
 		}
+		gachaGen := gs.GachaGen
 		gs.mu.Unlock()
 		writeJSON(w, 200, map[string]any{
 			"ok":                  true,
+			"gacha_gen":           gachaGen,
 			"prefs":               prefs,
 			"is_filtered":         isFiltered,
 			"fallback_unfiltered": fallbackUnfiltered,

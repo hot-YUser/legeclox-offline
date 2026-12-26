@@ -212,6 +212,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			gs.invalidateTranslationCachesLocked()
 		}
 		gs.syncDefaultPlayerNameLocked()
+		gs.bumpGachaGenLocked()
 		_ = gs.saveConfigLocked()
 		gs.writeHookIniLocked()
 		mgr := gs.I18n
@@ -258,6 +259,11 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		err := gs.loadSeedLocked(mode)
 		gs.resetTransientBattleStateLocked()
 		gs.enforceInfiniteCapsLocked()
+		gs.syncDefaultPlayerNameLocked()
+		if gs.Slots != nil && gs.Slots.ActiveSlotID != "" {
+			_ = os.Remove(filepath.Join(gs.slotDir(gs.Slots.ActiveSlotID), "undo_state.json"))
+		}
+		gs.bumpGachaGenLocked()
 		_ = gs.saveUserDataLocked()
 		gs.GachaHist = []any{}
 		_ = gs.saveGachaHistLocked()

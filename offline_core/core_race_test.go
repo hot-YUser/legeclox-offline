@@ -515,3 +515,99 @@ func TestNoOpSaveSkipped(t *testing.T) {
 		t.Fatalf("expected no-op update/get_or_new to skip save (before=%v after=%v)", before.ModTime(), after.ModTime())
 	}
 }
+
+func TestGachaGenAndLiteSyncConsistency(t *testing.T) {
+	saveDir := t.TempDir()
+	gs := newTestGameState(t, saveDir)
+	h := gs.NewHandler()
+
+	// (a) /offline/slot/active returns initial gacha_gen >= 1
+	act0 := doJSONReq(t, h, "GET", "/offline/slot/active", nil)
+	gen0 := uint64(toInt(act0["gacha_gen"], 0))
+	if gen0 < 1 {
+		t.Fatalf("expected /offline/slot/active gacha_gen >= 1, got %v", act0)
+	}
+
+	// Apply filter -> gacha_gen increments
+	applyResp := doJSONReq(t, h, "POST", "/offline/gacha/apply", map[string]any{
+		"cat": "npick", "ver": "1.2.0", "q": "NO_SUCH_POOL_XYZ_999",
+	})
+	act1 := doJSONReq(t, h, "GET", "/offline/slot/active", nil)
+	gen1 := uint64(toInt(act1["gacha_gen"], 0))
+	if gen1 <= gen0 || uint64(toInt(applyResp["gacha_gen"], 0)) != gen1 {
+		t.Fatalf("expected gacha_gen to increment on apply: gen0=%d gen1=%d apply=%v", gen0, gen1, applyResp["gacha_gen"])
+	}
+
+	// (b) On 0-match filter, lite+sync must match full mode's is_filtered/fallback_unfiltered
+	full0 := doJSONReq(t, h, "GET", "/offline/gacha/state?sync=1&page=1&limit=1", nil)
+	lite0 := doJSONReq(t, h, "GET", "/offline/gacha/state?sync=1&page=1&limit=1&lite=1", nil)
+	if full0["is_filtered"] != false || full0["fallback_unfiltered"] != true {
+		t.Fatalf("expected full 0-match fallback, got is_filtered=%v fallback=%v", full0["is_filtered"], full0["fallback_unfiltered"])
+	}
+	if lite0["is_filtered"] != full0["is_filtered"] || lite0["fallback_unfiltered"] != full0["fallback_unfiltered"] {
+		t.Fatalf("lite/full mismatch on 0-match filter: lite=(%v,%v) full=(%v,%v)",
+			lite0["is_filtered"], lite0["fallback_unfiltered"], full0["is_filtered"], full0["fallback_unfiltered"])
+	}
+	if items, ok := lite0["items"].([]any); !ok || len(items) != 0 {
+		t.Fatalf("expected empty items for sync+lite poll, got %v", lite0["items"])
+	}
+
+	// Pin -> gacha_gen increments
+	doJSONReq(t, h, "POST", "/offline/gacha/pin", map[string]any{"id": "NPick00003"})
+	act2 := doJSONReq(t, h, "GET", "/offline/slot/active", nil)
+	gen2 := uint64(toInt(act2["gacha_gen"], 0))
+	if gen2 <= gen1 {
+		t.Fatalf("expected gacha_gen to increment on pin: gen1=%d gen2=%d", gen1, gen2)
+	}
+
+	// Set jump_target_id -> gacha_gen increments; consume_jump=1&lite=1 MUST NOT clear it
+	doJSONReq(t, h, "POST", "/console/api/gacha/prefs", map[string]any{"jump_target_id": "NPick00003"})
+	act3 := doJSONReq(t, h, "GET", "/offline/slot/active", nil)
+	gen3 := uint64(toInt(act3["gacha_gen"], 0))
+	if gen3 <= gen2 {
+		t.Fatalf("expected gacha_gen to increment on jump_target set: gen2=%d gen3=%d", gen2, gen3)
+	}
+
+	liteJump := doJSONReq(t, h, "GET", "/offline/gacha/state?sync=1&lite=1&consume_jump=1", nil)
+	if liteJump["jump_target"] != "NPick00003" {
+		t.Fatalf("expected lite poll to observe jump_target NPick00003, got %v", liteJump["jump_target"])
+	}
+	actAfterLite := doJSONReq(t, h, "GET", "/offline/slot/active", nil)
+	if uint64(toInt(actAfterLite["gacha_gen"], 0)) != gen3 {
+		t.Fatalf("lite poll with consume_jump=1 must not mutate gacha_gen (want %d got %v)", gen3, actAfterLite["gacha_gen"])
+	}
+
+	// Non-lite consume_jump=1 returns jump_target once, clears it, and increments gacha_gen
+	fullConsume := doJSONReq(t, h, "GET", "/offline/gacha/state?sync=1&consume_jump=1", nil)
+	if fullConsume["jump_target"] != "NPick00003" {
+		t.Fatalf("expected non-lite consume_jump to return NPick00003, got %v", fullConsume["jump_target"])
+	}
+	act4 := doJSONReq(t, h, "GET", "/offline/slot/active", nil)
+	gen4 := uint64(toInt(act4["gacha_gen"], 0))
+	if gen4 <= gen3 {
+		t.Fatalf("expected gacha_gen to increment on consume_jump clear: gen3=%d gen4=%d", gen3, gen4)
+	}
+	checkCleared := doJSONReq(t, h, "GET", "/offline/gacha/state?sync=1&lite=1", nil)
+	if checkCleared["jump_target"] != "" {
+		t.Fatalf("expected jump_target cleared after non-lite consume, got %v", checkCleared["jump_target"])
+	}
+
+	// Concurrent -race smoke check across RLock readers and Lock writers
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if id%2 == 0 {
+					doJSONReq(t, h, "GET", "/offline/slot/active", nil)
+					doJSONReq(t, h, "GET", "/offline/gacha/state?sync=1&lite=1&consume_jump=1", nil)
+				} else {
+					doJSONReq(t, h, "POST", "/offline/gacha/apply", map[string]any{"cat": "npick"})
+					doJSONReq(t, h, "POST", "/offline/gacha/apply", map[string]any{"reset": true})
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}

@@ -63,6 +63,11 @@ func TestContractsFixSuite(t *testing.T) {
 			"questId":             "Invasion_CharaExp_01_01",
 			"mainCharacterIdList": []string{"Ch000100101"},
 		}))
+		// Clear Invasion_Gold_01_01 before skipping it in normal mode.
+		validateSlots("battle/win", doJSONReq(t, h, "POST", "/v1/battle/win", map[string]any{
+			"questId":             "Invasion_Gold_01_01",
+			"mainCharacterIdList": []string{"Ch000100101"},
+		}))
 		validateSlots("quest/skip", doJSONReq(t, h, "POST", "/v1/quest/skip", map[string]any{
 			"questId":   "Invasion_Gold_01_01",
 			"skipCount": 1,
@@ -118,41 +123,44 @@ func TestContractsFixSuite(t *testing.T) {
 	t.Run("TrainingBoardStarterMaterials", func(t *testing.T) {
 		newFreshSlot(t, "BoardMatsTest")
 
-		// JP 5.1.0 Master CSV: Main_004_03_m is part=1, chapter=7, section=1 (unlocks No=4/206 & No=5/300).
-		// Main_006_01_m is part=1, chapter=12, section=1 (unlocks No=7/301).
+		// JP 5.1.0 official behavior (Q2): no extra 10x starter material top-up.
+		// First-clear rewards of Main_004_03_m (Ch 7-1) and Main_006_01_m (Ch 12-1)
+		// naturally grant Item_Material_Board_N_01 x 1 each.
 		gs.mu.Lock()
-		for _, iid := range trainingBoardStarterMaterials {
-			gs.setItemAmountLocked(iid, 0)
-		}
+		gs.setItemAmountLocked("Item_Material_Board_N_01", 0)
 		gs.setItemAmountLocked("Item_Material_Board_N_08", 25)
-		gs.recordQuestClearLocked("Main_004_03_m", 1)
-		gs.evaluateUnlockContentsLocked()
-		for _, iid := range trainingBoardStarterMaterials {
-			amt := gs.itemAmountLocked(iid)
-			if iid == "Item_Material_Board_N_08" {
-				if amt != 25 {
-					gs.mu.Unlock()
-					t.Fatalf("expected %s to stay at 25 (no reduction), got %d", iid, amt)
-				}
-			} else if amt != 10 {
-				gs.mu.Unlock()
-				t.Fatalf("expected %s to be topped up to 10 on Ch 7-1 unlock, got %d", iid, amt)
-			}
+		gs.mu.Unlock()
+
+		doJSONReq(t, h, "POST", "/v1/battle/win", map[string]any{
+			"questId":             "Main_004_03_m",
+			"mainCharacterIdList": []string{"Ch000100101"},
+		})
+		gs.mu.RLock()
+		n01After7 := gs.itemAmountLocked("Item_Material_Board_N_01")
+		n08After7 := gs.itemAmountLocked("Item_Material_Board_N_08")
+		gs.mu.RUnlock()
+		if n01After7 != 1 {
+			t.Fatalf("expected Item_Material_Board_N_01=1 from Main_004_03_m first-clear, got %d", n01After7)
+		}
+		if n08After7 != 25 {
+			t.Fatalf("expected Item_Material_Board_N_08 to stay at 25 (no starter top-up), got %d", n08After7)
 		}
 
-		// Reset and test Ch 12-1 unlock (No=7 unlock=301).
-		for _, iid := range trainingBoardStarterMaterials {
-			gs.setItemAmountLocked(iid, 0)
+		// Also verify Ch 12-1 (Main_006_01_m) naturally grants another Item_Material_Board_N_01 x 1.
+		doJSONReq(t, h, "POST", "/v1/battle/win", map[string]any{
+			"questId":             "Main_006_01_m",
+			"mainCharacterIdList": []string{"Ch000100101"},
+		})
+		gs.mu.RLock()
+		n01After12 := gs.itemAmountLocked("Item_Material_Board_N_01")
+		n08After12 := gs.itemAmountLocked("Item_Material_Board_N_08")
+		gs.mu.RUnlock()
+		if n01After12 != 2 {
+			t.Fatalf("expected Item_Material_Board_N_01=2 after Ch 7-1 + Ch 12-1 first-clears, got %d", n01After12)
 		}
-		gs.recordQuestClearLocked("Main_006_01_m", 1)
-		gs.evaluateUnlockContentsLocked()
-		for _, iid := range trainingBoardStarterMaterials {
-			if amt := gs.itemAmountLocked(iid); amt != 10 {
-				gs.mu.Unlock()
-				t.Fatalf("expected %s to be topped up to 10 on unlock=301, got %d", iid, amt)
-			}
+		if n08After12 != 25 {
+			t.Fatalf("expected Item_Material_Board_N_08 to stay at 25, got %d", n08After12)
 		}
-		gs.mu.Unlock()
 	})
 
 	t.Run("TutorialGachaDualBonusSafetyNet", func(t *testing.T) {
@@ -397,6 +405,41 @@ func TestContractsFixSuite(t *testing.T) {
 				map[string]any{"master_node_id": "Memory_Book_Class_1_PageType1_Node1", "level": 2},
 			},
 		}
+		gs.setItemAmountLocked("Item_Currency_Gold", 0)
+		gs.mu.Unlock()
+
+		// 1. In normal mode without materials, release_memories MUST be rejected.
+		errResp := doJSONReq(t, h, "POST", "/v1/memory_book/release_memories", map[string]any{
+			"master_book_id":   "Memory_Book_Class_1",
+			"master_page_type": 1,
+		})
+		if errResp["error"] == nil {
+			t.Fatalf("expected error in normal mode with insufficient memory book materials, got %#v", errResp)
+		}
+
+		// 2. Grant exact required materials and gold, then verify upgrade & deduction.
+		req1 := memoryBookNodeIDsForRequest(map[string]any{
+			"master_book_id":   "Memory_Book_Class_1",
+			"master_page_type": 1,
+		})
+		gs.mu.Lock()
+		need1 := map[string]int{}
+		for _, nid := range req1 {
+			fromLv := 0
+			if nid == "Memory_Book_Class_1_PageType1_Node1" {
+				fromLv = 2
+			}
+			for k, v := range gs.memoryBookNodeCostMapLocked(nid, fromLv, 10) {
+				need1[k] += v
+			}
+		}
+		if len(need1) == 0 {
+			gs.mu.Unlock()
+			t.Fatalf("expected non-empty memory book cost map for Memory_Book_Class_1 page 1")
+		}
+		for k, v := range need1 {
+			gs.setItemAmountLocked(k, v)
+		}
 		gs.mu.Unlock()
 
 		resp := doJSONReq(t, h, "POST", "/v1/memory_book/release_memories", map[string]any{
@@ -416,6 +459,28 @@ func TestContractsFixSuite(t *testing.T) {
 		if got["Memory_Book_Class_1_PageType1_Node1"] != 10 || got["Memory_Book_Class_1_PageType1_Node6"] != 10 {
 			t.Fatalf("expected existing and newly created nodes at level 10, got %#v", got)
 		}
+		gs.mu.RLock()
+		for k, v := range need1 {
+			if rem := gs.itemAmountLocked(k); rem != 0 {
+				gs.mu.RUnlock()
+				t.Fatalf("expected %s deducted from %d to 0, got %d", k, v, rem)
+			}
+		}
+		gs.mu.RUnlock()
+
+		// 3. Repeat for master_book_type=4: grant required costs and verify deduction.
+		req2 := memoryBookNodeIDsForRequest(map[string]any{"master_book_type": 4})
+		gs.mu.Lock()
+		need2 := map[string]int{}
+		for _, nid := range req2 {
+			for k, v := range gs.memoryBookNodeCostMapLocked(nid, 0, 10) {
+				need2[k] += v
+			}
+		}
+		for k, v := range need2 {
+			gs.setItemAmountLocked(k, v)
+		}
+		gs.mu.Unlock()
 
 		resp2 := doJSONReq(t, h, "POST", "/v1/memory_book/release_memories", map[string]any{
 			"master_book_type": 4,
@@ -430,6 +495,14 @@ func TestContractsFixSuite(t *testing.T) {
 		if !foundAttr {
 			t.Fatalf("expected master_book_type=4 to unlock Memory_Book_Class_Attribute_1_PageType1_Node1")
 		}
+		gs.mu.RLock()
+		for k, v := range need2 {
+			if rem := gs.itemAmountLocked(k); rem != 0 {
+				gs.mu.RUnlock()
+				t.Fatalf("expected %s deducted from %d to 0 for master_book_type=4, got %d", k, v, rem)
+			}
+		}
+		gs.mu.RUnlock()
 	})
 
 	t.Run("BaggageEnhanceNormalEconomy", func(t *testing.T) {

@@ -579,18 +579,32 @@ def verify_live_http_api():
         # 7. Fresh Start progression flow + sub-modes + 4.3.0 import normalizer
         st, _, exp_raw = http_req(f"{base}/console/api/save/export")
         assert st == 200 and len(exp_raw) > 100_000
+        # Verify 20 consecutive Legeroku rolls in full_max never emit invokeEventType==5 with diceNumber==0
+        for _ in range(20):
+            st, _, bg_raw = http_req(f"{base}/v1/board_game/roll", "POST", {"master_board_game_id": "BoardGame_2026_10", "roll_type": 1})
+            assert st == 200
+            bg_resp = json.loads(bg_raw)
+            assert bg_resp.get("result") is not None, f"full_max board_game/roll returned error: {bg_resp}"
+            for vo in bg_resp["result"]["boardGameResultValueObjectList"]:
+                assert not (vo.get("invokeEventType") == 5 and vo.get("diceNumber", 0) == 0), f"Legeroku #14 deadlock event: {vo}"
         st, _, act0 = http_req(f"{base}/offline/slot/active")
         assert st == 200 and "slot_id" in json.loads(act0) and json.loads(act0)["prefs_epoch"] >= 1
         ep_before = json.loads(act0)["prefs_epoch"]
         st, _, _ = http_req(f"{base}/console/api/save/reset", "POST", {"mode": "fresh"})
         assert st == 200
         st, _, act1 = http_req(f"{base}/offline/slot/active")
-        assert st == 200 and json.loads(act1)["prefs_epoch"] == ep_before + 1, "save/reset must bump prefs_epoch"
+        act1_json = json.loads(act1)
+        assert st == 200 and act1_json["prefs_epoch"] == ep_before + 1, "save/reset must bump prefs_epoch"
+        assert act1_json.get("gacha_gen", 0) >= 1, f"/offline/slot/active must include gacha_gen >= 1, got {act1_json}"
         st, _, st_after = http_req(f"{base}/console/api/status")
         assert json.loads(st_after)["config"]["unlimited_stamina"] is True, "Confirmed spec: unlimited_stamina stays True in fresh mode"
         st, _, fresh_raw = http_req(f"{base}/v1/user/load_user_data", "POST", {})
         fresh_ud = json.loads(fresh_raw)["result"]
         assert len(fresh_ud["CharacterList"]["mainCharacterList"]) == 2 and len(fresh_ud["CharacterList"]["supportCharacterList"]) == 0
+        assert len(fresh_ud["ItemList"]["EquipmentList"]) == 0, "Fresh EquipmentList must be empty"
+        assert len(fresh_ud["ItemList"]["amulet_list"]) == 0, "Fresh amulet_list must be empty"
+        assert all(it.get("master_item_id") != "Item_MyPageBGM_0000" for it in fresh_ud["ItemList"]["AllItemList"]), "Fresh AllItemList must not contain Item_MyPageBGM_0000"
+        assert fresh_ud["UserData"].get("profileMessage", "") == "", "Fresh profileMessage must be empty"
         assert fresh_ud["UserData"]["stamina"] == 9999, "Fresh stamina must be capped at 9999"
         assert fresh_ud["SubQuestSkipFilter"]["chapter_selections"] == [], "Fresh SubQuestSkipFilter.chapter_selections must be []"
         paid_fresh = next((it["amount"] for it in fresh_ud["ItemList"]["AllItemList"] if it["master_item_id"] == "Item_Stone_Paid"), 0)
@@ -632,12 +646,37 @@ def verify_live_http_api():
         for sub_ep in ("abyssal_maze/update", "slot/play"):
             st, _, _ = http_req(f"{base}/v1/{sub_ep}", "POST", {})
             assert st == 200
-        # Verify 20 consecutive Legeroku rolls never emit invokeEventType==5 with diceNumber==0
-        for _ in range(20):
+        # Verify official daily free regular rolls (3 + 3 = 6) in fresh mode, spend any RNG-earned dice, then confirm 0-dice roll returns error 2001
+        def _dice_amt(all_items):
+            return next((it.get("amount", 0) for it in all_items if it.get("master_item_id") == "Item_Dice_Regular_202610"), 0)
+
+        last_bg_items = post_skip_ud["ItemList"]["AllItemList"]
+        for i in range(6):
             st, _, bg_raw = http_req(f"{base}/v1/board_game/roll", "POST", {"master_board_game_id": "BoardGame_2026_10", "roll_type": 1})
             assert st == 200
-            for vo in json.loads(bg_raw)["result"]["boardGameResultValueObjectList"]:
+            bg_resp = json.loads(bg_raw)
+            assert bg_resp.get("result") is not None, f"fresh free roll {i+1}/6 failed: {bg_resp}"
+            for vo in bg_resp["result"]["boardGameResultValueObjectList"]:
                 assert not (vo.get("invokeEventType") == 5 and vo.get("diceNumber", 0) == 0), f"Legeroku #14 deadlock event: {vo}"
+            last_bg_items = bg_resp["result"]["player_all_asset"]["AllItemList"]
+
+        # Spend any dice earned from board spaces/gauge rewards during the free rolls (bounded loop)
+        for _ in range(30):
+            rem_dice = _dice_amt(last_bg_items)
+            st, _, bg_raw_x = http_req(f"{base}/v1/board_game/roll", "POST", {"master_board_game_id": "BoardGame_2026_10", "roll_type": 1})
+            assert st == 200
+            bg_resp_x = json.loads(bg_raw_x)
+            if rem_dice == 0:
+                assert bg_resp_x.get("result") is None and (bg_resp_x.get("error") or {}).get("code") == 2001, (
+                    f"Expected fresh roll with 0 dice (after 6 free rolls) to return result=None & error.code=2001, got {bg_resp_x}"
+                )
+                break
+            assert bg_resp_x.get("result") is not None, f"Expected fresh roll with {rem_dice} dice to succeed, got {bg_resp_x}"
+            for vo in bg_resp_x["result"]["boardGameResultValueObjectList"]:
+                assert not (vo.get("invokeEventType") == 5 and vo.get("diceNumber", 0) == 0), f"Legeroku #14 deadlock event: {vo}"
+            last_bg_items = bg_resp_x["result"]["player_all_asset"]["AllItemList"]
+        else:
+            raise AssertionError("Fresh board_game/roll did not hit 0 dice error 2001 within 30 extra rolls")
         # Friend / Guild / Abyssal Maze / Offline Guild Ex & Event Switcher / Multi-Slot
         st, _, raw = http_req(f"{base}/v1/friend/search_friend_candidate", "POST", {})
         assert st == 200 and "user_list" in json.loads(raw)["result"]

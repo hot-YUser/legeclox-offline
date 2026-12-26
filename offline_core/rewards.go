@@ -2,6 +2,7 @@ package offlinecore
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"net/http"
 	"sort"
@@ -18,19 +19,6 @@ const (
 )
 
 var offlineJST = time.FixedZone("JST", 9*3600)
-
-// trainingBoardStarterMaterials lists all 8 JP 5.1.0 beginner training board materials
-// shared across SoldierType 1..8 (TrainingBoard/NodeLevelUpRequestTag.csv + Item/ItemList.csv).
-var trainingBoardStarterMaterials = []string{
-	"Item_Material_Board_N_01",
-	"Item_Material_Board_N_02",
-	"Item_Material_Board_N_03",
-	"Item_Material_Board_N_04",
-	"Item_Material_Board_N_05",
-	"Item_Material_Board_N_06",
-	"Item_Material_Board_N_07",
-	"Item_Material_Board_N_08",
-}
 
 // contentTutorialUnlockTypes lists UnlockContent enum values that have a Content_* tutorial
 // in JP 5.1.0 Tutorial/TutorialCondition.csv (Flag=True, IsMyPage=False; excludes MyPage_MasterRank=700).
@@ -70,17 +58,6 @@ func (gs *GameState) buildInvasionQuestSlotsLocked() []any {
 		})
 	}
 	return out
-}
-
-// ensureTrainingBoardStarterMaterialsLocked ensures every beginner training board material
-// (Item_Material_Board_N_01..08) has at least minCount (10) without reducing higher stacks.
-func (gs *GameState) ensureTrainingBoardStarterMaterialsLocked() {
-	const minStarterCount = 10
-	for _, iid := range trainingBoardStarterMaterials {
-		if gs.itemAmountLocked(iid) < minStarterCount {
-			gs.setItemAmountLocked(iid, minStarterCount)
-		}
-	}
 }
 
 // rolloverPeriodicCountersLocked resets daily/weekly/monthly offline counters on JST (UTC+9) boundaries.
@@ -169,8 +146,13 @@ func (gs *GameState) rolloverPeriodicCountersLocked(now time.Time) bool {
 		}
 		if bgs, ok := res["board_game_state"].(map[string]any); ok && bgs != nil {
 			bgs["daily_rolled_count"] = 0
+			bgs["daily_free_roll_used"] = 0
+			bgs["daily_limited_roll_used"] = 0
+			bgs["daily_paid_roll_used"] = 0
 			bgs["daily_dice_num"] = 0
 		}
+		res["daily_reward_received_list"] = []any{}
+		res["shop_daily_update_counts"] = map[string]any{}
 	}
 
 	if dayChanged || weekChanged || monthChanged {
@@ -401,7 +383,239 @@ func writeGameAPIError(w http.ResponseWriter, errCode int, msg string) {
 	})
 }
 
-// addAmuletInstanceLocked adds count instances of masterID to ItemList.amulet_list.
+func halfUpInt(v float64) int {
+	return int(math.Floor(v + 0.5))
+}
+
+func addStatusTypeFloat(acc map[string]float64, statusType int, val float64) {
+	switch statusType {
+	case 1:
+		acc["Hp"] += val
+	case 2:
+		acc["PhysicalAttack"] += val
+	case 3:
+		acc["PhysicalDefence"] += val
+	case 4:
+		acc["MagicalAttack"] += val
+	case 5:
+		acc["MagicalDefence"] += val
+	case 6:
+		acc["Technique"] += val
+	case 8:
+		acc["PhysicalAttack"] += val
+		acc["MagicalAttack"] += val
+	case 9:
+		acc["PhysicalDefence"] += val
+		acc["MagicalDefence"] += val
+	}
+}
+
+func computeItemStatusFromCatalogSection(cat map[string]any, section, masterID string, level int) map[string]any {
+	if level < 1 {
+		level = 1
+	}
+	acc := map[string]float64{
+		"Hp":              0,
+		"PhysicalAttack":  0,
+		"PhysicalDefence": 0,
+		"MagicalAttack":   0,
+		"MagicalDefence":  0,
+		"Technique":       0,
+	}
+	if sec, ok := cat[section].(map[string]any); ok {
+		if entry, ok2 := sec[masterID].(map[string]any); ok2 {
+			steps := float64(level - 1)
+			st1 := toInt(entry["status_type_1"], 0)
+			if st1 > 0 {
+				addStatusTypeFloat(acc, st1, toFloat64(entry["init_status_1"], 0)+steps*toFloat64(entry["up_status_1"], 0))
+			}
+			st2 := toInt(entry["status_type_2"], 0)
+			if st2 > 0 {
+				addStatusTypeFloat(acc, st2, toFloat64(entry["init_status_2"], 0)+steps*toFloat64(entry["up_status_2"], 0))
+			}
+		}
+	}
+	return map[string]any{
+		"Hp":              halfUpInt(acc["Hp"]),
+		"PhysicalAttack":  halfUpInt(acc["PhysicalAttack"]),
+		"PhysicalDefence": halfUpInt(acc["PhysicalDefence"]),
+		"MagicalAttack":   halfUpInt(acc["MagicalAttack"]),
+		"MagicalDefence":  halfUpInt(acc["MagicalDefence"]),
+		"Technique":       halfUpInt(acc["Technique"]),
+	}
+}
+
+func computeEquipmentStatusFromCatalog(cat map[string]any, masterID string, level int) map[string]any {
+	return computeItemStatusFromCatalogSection(cat, "equipment_catalog", masterID, level)
+}
+
+func computeAmuletStatusFromCatalog(cat map[string]any, masterID string, level int) map[string]any {
+	return computeItemStatusFromCatalogSection(cat, "amulet_catalog", masterID, level)
+}
+
+func itemMaxLevelForBreakLimit(cat map[string]any, section, masterID string, bl int) int {
+	if bl < 1 {
+		bl = 1
+	}
+	if sec, ok := cat[section].(map[string]any); ok {
+		if entry, ok2 := sec[masterID].(map[string]any); ok2 {
+			if byBL, ok3 := entry["max_level_by_break_limit"].(map[string]any); ok3 {
+				if lv := toInt(byBL[fmt.Sprint(bl)], 0); lv > 0 {
+					return lv
+				}
+			}
+		}
+	}
+	lv := bl * 10
+	if lv > 50 {
+		lv = 50
+	}
+	if lv < 10 {
+		lv = 10
+	}
+	return lv
+}
+
+func equipmentMaxLevelForBreakLimit(cat map[string]any, masterID string, bl int) int {
+	return itemMaxLevelForBreakLimit(cat, "equipment_catalog", masterID, bl)
+}
+
+func amuletMaxLevelForBreakLimit(cat map[string]any, masterID string, bl int) int {
+	return itemMaxLevelForBreakLimit(cat, "amulet_catalog", masterID, bl)
+}
+
+func itemMaxExpForLevel(cat map[string]any, section, masterID string, maxLv int) int {
+	if maxLv < 1 {
+		maxLv = 1
+	}
+	if sec, ok := cat[section].(map[string]any); ok {
+		if entry, ok2 := sec[masterID].(map[string]any); ok2 {
+			if tbl, ok3 := entry["exp_table"].([]any); ok3 && len(tbl) > 0 {
+				idx := maxLv - 1
+				if idx >= len(tbl) {
+					idx = len(tbl) - 1
+				}
+				if exp := toInt(tbl[idx], 0); exp > 0 {
+					return exp
+				}
+			}
+			if exp := toInt(entry["max_exp"], 0); exp > 0 {
+				return exp
+			}
+		}
+	}
+	return maxLv * 100
+}
+
+func equipmentMaxExpForLevel(cat map[string]any, masterID string, maxLv int) int {
+	return itemMaxExpForLevel(cat, "equipment_catalog", masterID, maxLv)
+}
+
+func amuletMaxExpForLevel(cat map[string]any, masterID string, maxLv int) int {
+	return itemMaxExpForLevel(cat, "amulet_catalog", masterID, maxLv)
+}
+
+func activeCampaignValue(cat map[string]any, kind string, id string, fallback int) int {
+	ac, _ := cat["active_campaigns"].(map[string]any)
+	if ac == nil {
+		return fallback
+	}
+	var bucketKey string
+	switch kind {
+	case "quest":
+		bucketKey = "quest_campaigns"
+	case "fragment":
+		bucketKey = "receive_fragment_campaigns"
+	case "board_game":
+		bucketKey = "board_game_campaigns"
+	default:
+		return fallback
+	}
+	bucket, _ := ac[bucketKey].(map[string]any)
+	if bucket == nil {
+		return fallback
+	}
+	entry, _ := bucket[id].(map[string]any)
+	if entry == nil {
+		return fallback
+	}
+	if raw, ok := entry["content_fixed_value"]; ok {
+		return toInt(raw, fallback)
+	}
+	if raw, ok := entry["value"]; ok {
+		return toInt(raw, fallback)
+	}
+	return fallback
+}
+
+func addPresentItemLocked(res map[string]any, title, desc, itemID string, amount, sheetType int) int {
+	if res == nil || itemID == "" || amount <= 0 {
+		return 0
+	}
+	if sheetType <= 0 {
+		sheetType = 1
+	}
+	maxID := 0
+	list, _ := res["present_list"].([]any)
+	for _, it := range list {
+		if m, ok := it.(map[string]any); ok {
+			if id := toInt(m["id"], 0); id > maxID {
+				maxID = id
+			}
+		}
+	}
+	if hist, ok := res["present_history_list"].([]any); ok {
+		for _, it := range hist {
+			if m, ok2 := it.(map[string]any); ok2 {
+				if id := toInt(m["presentId"], toInt(m["id"], 0)); id > maxID {
+					maxID = id
+				}
+			}
+		}
+	}
+	nextID := maxID + 1
+	msg := desc
+	if msg == "" {
+		msg = title
+	}
+	now := time.Now().Unix()
+	entry := map[string]any{
+		"id":                nextID,
+		"sheetType":         sheetType,
+		"masterContentId":   itemID,
+		"amount":            amount,
+		"message":           msg,
+		"reservedAt":        now,
+		"receiptDeadlineAt": now + 9999*86400,
+	}
+	res["present_list"] = append(list, entry)
+	return nextID
+}
+
+// groundRuleIntLocked reads a JP 5.1.0 GroundRule.csv constant exported to growth_rules.ground_rule.
+func (gs *GameState) groundRuleIntLocked(key string, fallback int) int {
+	if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+		if rules, ok2 := gr["ground_rule"].(map[string]any); ok2 {
+			if raw, exists := rules[key]; exists {
+				return toInt(raw, fallback)
+			}
+		}
+	}
+	return fallback
+}
+
+func (gs *GameState) groundRuleStringLocked(key string, fallback string) string {
+	if gr, ok := gs.Catalog["growth_rules"].(map[string]any); ok {
+		if rules, ok2 := gr["ground_rule"].(map[string]any); ok2 {
+			if s, ok3 := rules[key].(string); ok3 && s != "" {
+				return s
+			}
+		}
+	}
+	return fallback
+}
+
+// addAmuletInstanceLocked adds count instances of masterID to ItemList.amulet_list using official amulet_catalog stats.
 func (gs *GameState) addAmuletInstanceLocked(masterID string, count int) {
 	if masterID == "" || count <= 0 {
 		return
@@ -421,20 +635,43 @@ func (gs *GameState) addAmuletInstanceLocked(masterID string, count int) {
 			}
 		}
 	}
+	initBL := 1
+	maxBL := 5
+	if ac, ok := gs.Catalog["amulet_catalog"].(map[string]any); ok {
+		if entry, ok2 := ac[masterID].(map[string]any); ok2 {
+			if bl := toInt(entry["initial_break_limit"], 0); bl > 0 {
+				initBL = bl
+			}
+			if mb := toInt(entry["max_break_limit"], 0); mb > 0 {
+				maxBL = mb
+			}
+		}
+	}
+	maxLv := amuletMaxLevelForBreakLimit(gs.Catalog, masterID, initBL)
+	maxExp := amuletMaxExpForLevel(gs.Catalog, masterID, maxLv)
+	baseStatus := computeAmuletStatusFromCatalog(gs.Catalog, masterID, 1)
 	now := time.Now().Unix()
 	for i := 0; i < count; i++ {
-		st1 := map[string]any{"type": 1, "Hp": 200, "PhysicalAttack": 20, "PhysicalDefence": 15, "MagicalAttack": 20, "MagicalDefence": 15, "Technique": 10}
+		st1 := map[string]any{
+			"type":            1,
+			"Hp":              baseStatus["Hp"],
+			"PhysicalAttack":  baseStatus["PhysicalAttack"],
+			"PhysicalDefence": baseStatus["PhysicalDefence"],
+			"MagicalAttack":   baseStatus["MagicalAttack"],
+			"MagicalDefence":  baseStatus["MagicalDefence"],
+			"Technique":       baseStatus["Technique"],
+		}
 		st2 := map[string]any{"type": 2, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0}
 		st3 := map[string]any{"type": 3, "Hp": 0, "PhysicalAttack": 0, "PhysicalDefence": 0, "MagicalAttack": 0, "MagicalDefence": 0, "Technique": 0}
 		arr = append(arr, map[string]any{
 			"id":                       maxID,
 			"master_amulet_id":         masterID,
-			"max_level":                10,
+			"max_level":                maxLv,
 			"current_level":            1,
-			"max_exp":                  1000,
+			"max_exp":                  maxExp,
 			"current_exp":              0,
-			"max_break_limit_count":    5,
-			"break_limit":              0,
+			"max_break_limit_count":    maxBL,
+			"break_limit":              initBL,
 			"owner_character_category": 0,
 			"owner_character_id":       nil,
 			"has_locked":               false,
@@ -442,9 +679,9 @@ func (gs *GameState) addAmuletInstanceLocked(masterID string, count int) {
 			"skill_id":                 nil,
 			"skill_effect_value":       0,
 			"skill_effect_grade":       0,
-			"status_type":              2,
-			"status_effect_value":      5,
-			"status_effect_grade":      1,
+			"status_type":              0,
+			"status_effect_value":      0,
+			"status_effect_grade":      0,
 			"status_list":              []any{st1, st2, st3},
 		})
 		maxID++
@@ -452,22 +689,34 @@ func (gs *GameState) addAmuletInstanceLocked(masterID string, count int) {
 	il["amulet_list"] = arr
 }
 
-// fragmentForDuplicateCharLocked returns (fragmentItemID, fragmentCount) from official FragmentList & FragmentExchange.
+// fragmentForDuplicateCharLocked returns (fragmentItemID, fragmentCount) from official Character.csv FragmentCount.
+// Prioritizes fragments.by_character[cid] (respecting explicit 0 for starter/welfare characters),
+// then falls back to fragments.by_rarity[rarity] (SSR=50, SR=20, R=5, N/UR=0).
 func (gs *GameState) fragmentForDuplicateCharLocked(cid string) (string, int) {
 	frags, _ := gs.Catalog["fragments"].(map[string]any)
 	if frags == nil {
 		return "", 0
 	}
 	byChar, _ := frags["by_char"].(map[string]any)
+	byCharacter, _ := frags["by_character"].(map[string]any)
 	byRar, _ := frags["by_rarity"].(map[string]any)
 	fragID := strField(byChar, cid)
 	if fragID == "" {
 		return "", 0
 	}
+	if byCharacter != nil {
+		if raw, ok := byCharacter[cid]; ok {
+			cnt := toInt(raw, 0)
+			if cnt <= 0 {
+				return "", 0
+			}
+			return fragID, cnt
+		}
+	}
 	_, _, rar := gs.charCatalogEntryLocked(cid)
-	cnt := toInt(byRar[strconv.Itoa(rar)], 10)
-	if cnt < 1 {
-		cnt = 1
+	cnt := toInt(byRar[strconv.Itoa(rar)], 0)
+	if cnt <= 0 {
+		return "", 0
 	}
 	return fragID, cnt
 }
@@ -1189,7 +1438,6 @@ func (gs *GameState) evaluateUnlockContentsLocked() []int {
 	}
 
 	newly := []int{}
-	needStarterBoardMats := false
 	for _, it := range rules {
 		rm, ok := it.(map[string]any)
 		if !ok {
@@ -1220,14 +1468,7 @@ func (gs *GameState) evaluateUnlockContentsLocked() []int {
 			alreadyNo[no] = true
 			newly = append(newly, no)
 			cleanPending = append(cleanPending, no)
-			// ReleaseContentsSetting.csv: Ch 7-1 unlocks 206 (SubQuest) & 300 (Main TrainingBoard); Ch 12-1 unlocks 301 (Support TrainingBoard).
-			if uc == 201 || uc == 206 || uc == 300 || uc == 301 {
-				needStarterBoardMats = true
-			}
 		}
-	}
-	if needStarterBoardMats {
-		gs.ensureTrainingBoardStarterMaterialsLocked()
 	}
 	if len(cleanPending) > 1 {
 		sort.SliceStable(cleanPending, func(i, j int) bool {

@@ -450,6 +450,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			gs.syncDefaultPlayerNameLocked()
 			_ = gs.saveUserDataLocked()
 			gs.refreshActiveSlotSummaryLocked()
+			gs.bumpGachaGenLocked()
 			_ = gs.saveConfigLocked()
 			gs.writeHookIniLocked()
 		}
@@ -595,6 +596,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			}
 			gs.Cfg.SaveMode = target.Mode
 			gs.Cfg.UnlimitedStamina = true
+			gs.bumpGachaGenLocked()
 			_ = gs.saveConfigLocked()
 			gs.writeHookIniLocked()
 		}
@@ -677,6 +679,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			gs.syncDefaultPlayerNameLocked()
 			_ = gs.saveUserDataLocked()
 			gs.refreshActiveSlotSummaryLocked()
+			gs.bumpGachaGenLocked()
 			_ = gs.saveConfigLocked()
 			gs.writeHookIniLocked()
 		}
@@ -717,6 +720,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 		if gs.Slots.ActiveSlotID == targetID {
 			gs.Slots.ActiveSlotID = kept[0].ID
 			_ = gs.loadActiveSlotFromDiskLocked()
+			gs.bumpGachaGenLocked()
 		}
 		_ = gs.saveSlotsIndexLocked()
 		list := gs.listSlotsLocked()
@@ -787,6 +791,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 		if targetID == gs.Slots.ActiveSlotID {
 			gs.UserData = norm
 			gs.resetTransientBattleStateLocked()
+			gs.bumpGachaGenLocked()
 		}
 		_ = gs.saveSlotsIndexLocked()
 		list := gs.listSlotsLocked()

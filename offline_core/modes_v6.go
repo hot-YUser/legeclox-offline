@@ -383,6 +383,7 @@ func (gs *GameState) handleOfflineInGameAPI(w http.ResponseWriter, r *http.Reque
 			"slot_id":     slotID,
 			"prefs_epoch": epoch,
 			"mode":        mode,
+			"gacha_gen":   gs.GachaGen,
 		})
 		gs.mu.RUnlock()
 		writeRawJSON(w, 200, raw)

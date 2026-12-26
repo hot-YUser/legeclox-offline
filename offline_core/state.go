@@ -189,6 +189,11 @@ type GameState struct {
 	gameDoneCh       chan struct{}
 	needsGameRestart bool
 
+	GachaGen      uint64 // monotonically bumped on gacha filter/pin/jump/lang/active-slot changes
+	cfgWriteMu    sync.Mutex
+	cfgSaveSeq    uint64
+	cfgWrittenSeq uint64
+
 	Cfg                 Config
 	MasterMeta     MasterMeta
 	Overlay        OverlayManifest
@@ -289,6 +294,7 @@ func NewGameState(opts Options) (*GameState, error) {
 		ActiveBtl:         map[string]string{},
 		LogBuf:            make([]RequestLogEntry, 0, 200),
 		MasterCache:       map[string][]byte{},
+		GachaGen:          1,
 		MinMutationRTT:    minMutRTT,
 		TutorialGachaRTT:  tutGachaRTT,
 	}
@@ -645,12 +651,39 @@ func (gs *GameState) loadSeedLocked(mode string) error {
 	return gs.saveUserDataLocked()
 }
 
-func (gs *GameState) saveConfigLocked() error {
-	b, err := json.MarshalIndent(gs.Cfg, "", "  ")
+func (gs *GameState) bumpGachaGenLocked() {
+	gs.GachaGen++
+}
+
+func (gs *GameState) snapshotConfigForSaveLocked() (Config, uint64) {
+	gs.cfgSaveSeq++
+	snap := gs.Cfg
+	if snap.GachaPinnedIDs != nil {
+		snap.GachaPinnedIDs = append([]string(nil), snap.GachaPinnedIDs...)
+	}
+	return snap, gs.cfgSaveSeq
+}
+
+func (gs *GameState) writeConfigSnapshot(cfg Config, seq uint64) error {
+	gs.cfgWriteMu.Lock()
+	defer gs.cfgWriteMu.Unlock()
+	if seq < gs.cfgWrittenSeq {
+		return nil
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(gs.SaveDir, "config.json"), b)
+	if err := writeAtomic(filepath.Join(gs.SaveDir, "config.json"), b); err != nil {
+		return err
+	}
+	gs.cfgWrittenSeq = seq
+	return nil
+}
+
+func (gs *GameState) saveConfigLocked() error {
+	snap, seq := gs.snapshotConfigForSaveLocked()
+	return gs.writeConfigSnapshot(snap, seq)
 }
 
 func (gs *GameState) saveUserDataLocked() error {
