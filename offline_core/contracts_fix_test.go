@@ -82,7 +82,7 @@ func TestContractsFixSuite(t *testing.T) {
 		res := gs.resultMapLocked()
 		ud := res["UserData"].(map[string]any)
 		ud["level"] = 100
-		// Seed legacy polluted No=29 (unlock=700) to confirm it is filtered out too.
+		// Seed No=29 (unlock=700) to confirm evaluateUnlockContentsLocked filters it out.
 		res["unlock_content_list"] = []any{29}
 		newly := gs.evaluateUnlockContentsLocked()
 		pending, _ := res["unlock_content_list"].([]any)

@@ -1,49 +1,48 @@
-# Legend Clover X v6.0.0 Offline Edition
+# Legend Clover X Offline
 
-《れじぇくろ！X指定 / 傳奇四葉草 X / Legend Clover X》真離線最終紀念版（`v6.0.0`），將純日服 `5.1.0`、繁中服（常規升版至 `5.1.0`）與英文服（常規升版至 `5.1.0`）合體為單一 Windows x64 可攜包與單一 Android APK（提供同包名與 `.offline` 共存雙套件）。
+《れじぇくろ！X指定／傳奇四葉草 X／Legend Clover X》單機離線版（`v6.0.1`），整合日文、繁體中文、英文官方內容，支援 Windows x64 與 Android ARM64 雙平台遊玩。
 
-## 功能特色
+## 主要特色
 
-- **三服純淨 5.1.0 單一合體**：日、繁、英三語皆使用各自官方來源的內建核心（`data.unity3d`、`global-metadata.dat`）、官方啟動免責聲明／音效提示／片頭影片、官方標題 Logo 與完整 UI 貼圖／Prefab，零自譯、零執行期文字替換。日服 4.4–5.1 領先內容（包含 61 個官方轉蛋）以日文官方原貌呈現。
-- **原汁 5.1.0 標題與全功能離線**：還原日服 `5.1.0` 五週年動態標題畫面與專屬曲目；預設「全解鎖」模式（全 439 名角色滿等滿突滿好感、全強化盤／星力、全 1,294 篇劇情與親密動態演出、全 993 個官方轉蛋池常駐、零紅點提示），並可切換至「從零開荒」模式或以 JSON 匯出／匯入存檔。
-- **無期限開放**：活動、轉蛋、商店、任務與道具期限延展至 `9999-12-30`，跟隨裝置現實時鐘。
-- **雙端統一單一核心與 `.lcpack` 分包**：Windows 與 Android 100% 共用同一份 Go 核心引擎（`offline_core/`）與原生 Hook 核心（`hook_common/`）；22 包語義化 `.lcpack` 嚴格低於 1.95 GiB，純資料與媒體於雙端共用單一份，繁／英語言包拆為獨立 `lang-{zh-tw,en}-{common,winr,dgs}.lcpack`，支援 6 連線並行下載與按需邊玩邊載。
-- **跨平台與雙套件隔離**：
-  - Windows：`LegecloOffline.exe`（內建 Web 控制台與 `core_data.zip`，零依賴獨立可攜）搭配 `version.dll` 毫秒切換三語核心。
-  - Android：獨立 `:core` 背景服務行程載入 `liblegeclo_core.so` 搭配原生 Material Design 3 控制台，單一 APK 動態掛載三語核心，提供同包名（`jp.co.dmm.dmmgames.legeclox`）與共存版（`jp.co.dmm.dmmgames.legeclox.offline`），共享唯讀外部資產並各自隔離存檔。
+- **日／繁／英三語內建與社群翻譯連動**：保留日、繁、英三語官方文本、貼圖、音效與影片，未涵蓋的新增段落維持日文原文。玩家也可於控制台連動社群翻譯倉 [legeclox-translations](https://github.com/hot-YUser/legeclox-translations)，一鍵下載或手動匯入翻譯包。
+- **全功能單機遊玩**：支援「全解鎖」與「從零開荒」兩種預設模式，內建多格存檔管理、進度編輯器、角色與道具調整，並支援 JSON 匯出與匯入。
+- **公會 Ex 年代切換與轉蛋篩選**：可切換各期公會 Ex 年代與活動狀態，並透過轉蛋篩選面板快速尋找與抽取常駐化轉蛋池。
+- **分包按需下載**：遊戲資源拆分為 22 個 `.lcpack` 語義化資源包（標籤 `v6.0-assets`），雙端共用純資料與媒體，支援多連線續傳與按需下載。
 
 ## 快速開始
 
 ### Windows
 
-1. 取得 `out/windows_v6.0.0/`（獨立可攜目錄，含 `core_data.zip`）。
-2. 執行 `LegecloOffline.exe`（監聽 `127.0.0.1:18590` 並自動開啟 `http://127.0.0.1:18590/ui`）。
-3. 首次使用於控制台下載 `.lcpack` 資源包（或指定既有歸檔目錄 `-archive`），選擇 `日本語`、`繁體中文` 或 `English` 與存檔模式後點擊 **啟動遊戲**。
-4. 升級覆蓋 Windows 版本時，請保留 `legeclox_cl_Data/PlayerPrefs/` 與 `legeclox_cl_Data/user_data/`（以及存檔目錄），避免遺失本地設定與登入狀態。
+本專案提供兩種發行包：
+
+- **安裝版（`legeclo-v6.0.1-win64-setup.exe`）**：執行安裝精靈並建立桌面／開始選單捷徑，適合首次使用。
+- **免安裝版（`legeclo-v6.0.1-win64-portable.zip`）**：完整解壓縮至無特殊權限的資料夾即可使用，升級時請保留存檔目錄。
+
+使用步驟：
+
+1. 雙擊 `legeclox_cl.exe` 啟動（會自動拉起本機離線核心與控制台視窗）。
+2. 首次啟動於控制台下載 `v6.0-assets` 資源包，若已有本機資源可略過下載。
+3. 選擇遊戲語言（日本語／繁體中文／English）與存檔模式，點擊 **啟動遊戲**。
 
 ### Android
 
-1. 安裝 `out/legeclo-v6.0.0-arm64.apk`（同包名）或 `out/legeclo-v6.0.0-offline-arm64.apk`（共存版）。
-2. 首次開啟依首頁提示授予共用儲存存取權限，從控制台下載 `.lcpack` 資源包（或沿用已部署於 `/sdcard/Download/LegecloOffline/` 的既有資源）。
-3. 選擇語言與模式後點擊 **啟動遊戲**；遊戲內隨時可點右側半透明 `≡` 返回控制台。
+本專案提供兩個 ARM64 套件：
 
-## 建置與驗證
+- **標準版（`legeclo-v6.0.1-arm64.apk`）**：套件名稱 `jp.co.dmm.dmmgames.legeclox`。
+- **共存版（`legeclo-v6.0.1-offline-arm64.apk`）**：套件名稱 `jp.co.dmm.dmmgames.legeclox.offline`，可與其他版本同時安裝。
 
-```bash
-# 1. 建置三語 5.1.0 內建核心、外部覆蓋層、最小聯集清單、Master、種子與 22 包 .lcpack 索引
-python3 tools/build_localized_metadata.py
-python3 tools/build_localized_unity3d.py
-python3 tools/build_winr_overlay.py
-python3 tools/build_asset_union.py
-python3 tools/build_master_i18n.py
-python3 tools/build_server_seed.py
-python3 tools/build_lcpacks.py --manifest-only
+使用步驟：
 
-# 2. 建置 Windows 可攜包與 Android 雙套件 APK
-python3 tools/build_windows.py
-LEGECLO_KS_PASS=<keystore_password> python3 tools/build_apk.py
+1. 安裝對應的 APK，首次開啟依畫面提示授予儲存權限。
+2. 於控制台首頁或「資源」分頁下載 `v6.0-assets` 資源包。兩個套件共用外部唯讀資源，並各自隔離存檔。
+3. 選擇語言與模式後點擊 **啟動遊戲**。遊玩時點擊右側半透明按鈕 `≡` 可返回控制台。
 
-# 3. 執行核心單元測試與完整 6 項發布驗證
-go test -v ./offline_core/...
-python3 tools/verify_release.py
-```
+## 存檔與翻譯
+
+- **多格存檔**：在控制台「存檔」分頁可建立、切換、刪除或匯出多組存檔槽，亦可隨時開啟進度編輯器調整角色、資源與通關狀態。
+- **社群翻譯**：控制台預設支援官方模式，也可切換至社群翻譯層並輸入或同步 [legeclox-translations](https://github.com/hot-YUser/legeclox-translations) 發布的 `.lctrans.gz` 檔案。
+
+## 開發與文件
+
+- 建置環境變數、雙平台打包與發版檢查請參閱 [docs/BUILD.md](docs/BUILD.md)。
+- 安全邊界與漏洞回報方式請參閱 [SECURITY.md](SECURITY.md)。

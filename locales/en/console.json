@@ -1,6 +1,6 @@
 {
   "app_title": "Legend Clover X Offline",
-  "version_label": "v6.0.0",
+  "version_label": "v6.0.1",
   "tab_home": "Home",
   "tab_save": "Saves",
   "tab_assets": "Assets",
@@ -183,6 +183,7 @@
   "msg_trans_import_err": "Failed to import translation file",
   "dl_downloading": "Downloading...",
   "dl_extracting": "Extracting...",
+  "pack_download_failed": "Asset pack download failed",
   "btn_back": "Back",
   "btn_apply_level": "Apply Rank",
   "btn_engage_all": "Engage All (244)",

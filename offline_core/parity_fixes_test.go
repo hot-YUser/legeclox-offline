@@ -388,7 +388,7 @@ func TestCommunityURLAutoFillAndExplicitClearAndTranslationAPIs(t *testing.T) {
 
 	// 1. Initial ja -> CommunityTransURL empty; switching to zh-TW via /console/api/config immediately fills default URL
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/config", strings.NewReader(`{"language":"zh-TW"}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config", strings.NewReader(`{"language":"zh-TW"}`)))
 	if rec.Code != 200 {
 		t.Fatalf("config switch status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -398,7 +398,7 @@ func TestCommunityURLAutoFillAndExplicitClearAndTranslationAPIs(t *testing.T) {
 
 	// 2. Explicit clear via POST /console/api/translations/config sets cleared flag and persists across restart
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/config", strings.NewReader(`{"community_trans_url":""}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/config", strings.NewReader(`{"community_trans_url":""}`)))
 	if rec.Code != 200 {
 		t.Fatalf("translations/config clear failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -427,7 +427,7 @@ func TestCommunityURLAutoFillAndExplicitClearAndTranslationAPIs(t *testing.T) {
 	// Set custom URL -> clears CommunityTransURLCleared
 	customURL := "https://example.com/custom_zh_tw.lctrans.gz"
 	rec = httptest.NewRecorder()
-	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/config", strings.NewReader(`{"community_trans_url":"`+customURL+`"}`)))
+	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/config", strings.NewReader(`{"community_trans_url":"`+customURL+`"}`)))
 	if rec.Code != 200 || gs2.Cfg.CommunityTransURL != customURL || gs2.Cfg.CommunityTransURLCleared {
 		t.Fatalf("translations/config custom set failed: code=%d url=%q cleared=%v", rec.Code, gs2.Cfg.CommunityTransURL, gs2.Cfg.CommunityTransURLCleared)
 	}
@@ -450,7 +450,7 @@ func TestCommunityURLAutoFillAndExplicitClearAndTranslationAPIs(t *testing.T) {
 	_ = gw.Close()
 
 	rec = httptest.NewRecorder()
-	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/import_ai", bytes.NewReader(gzBuf.Bytes())))
+	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/import_ai", bytes.NewReader(gzBuf.Bytes())))
 	if rec.Code != 200 {
 		t.Fatalf("translations/import_ai failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -466,7 +466,7 @@ func TestCommunityURLAutoFillAndExplicitClearAndTranslationAPIs(t *testing.T) {
 
 	// 4. POST /console/api/translations/clear removes ai layer cleanly
 	rec = httptest.NewRecorder()
-	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/clear", strings.NewReader(`{"layer":"ai"}`)))
+	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/clear", strings.NewReader(`{"layer":"ai"}`)))
 	if rec.Code != 200 {
 		t.Fatalf("translations/clear failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -595,7 +595,7 @@ func TestLaunchLifecycleDuplicateGuardNeedsRestartAndDesktopEndpoints(t *testing
 
 	// 1. Status exposes webview2_ready=false, game_running=false, needs_game_restart=false
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/console/api/status", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18590/console/api/status", nil))
 	var st map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &st)
 	if st["webview2_ready"] != false || st["game_running"] != false || st["needs_game_restart"] != false {
@@ -604,26 +604,26 @@ func TestLaunchLifecycleDuplicateGuardNeedsRestartAndDesktopEndpoints(t *testing
 
 	// 2. First launch succeeds
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/launch", strings.NewReader(`{}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/launch", strings.NewReader(`{}`)))
 	if rec.Code != 200 {
 		t.Fatalf("first launch failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 3. Duplicate launch without restart=true returns 409 GAME_ALREADY_RUNNING
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/launch", strings.NewReader(`{}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/launch", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "GAME_ALREADY_RUNNING") {
 		t.Fatalf("duplicate launch expected 409 GAME_ALREADY_RUNNING, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. Switching language while game running sets needs_game_restart=true
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/config", strings.NewReader(`{"language":"zh-TW"}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config", strings.NewReader(`{"language":"zh-TW"}`)))
 	if rec.Code != 200 {
 		t.Fatalf("config update failed: %d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/console/api/status", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18590/console/api/status", nil))
 	_ = json.Unmarshal(rec.Body.Bytes(), &st)
 	if st["game_running"] != true || st["needs_game_restart"] != true {
 		t.Fatalf("expected game_running=true and needs_game_restart=true, got %v %v", st["game_running"], st["needs_game_restart"])
@@ -631,7 +631,7 @@ func TestLaunchLifecycleDuplicateGuardNeedsRestartAndDesktopEndpoints(t *testing
 
 	// 5. Launch with restart=true stops old process, launches new PID, clears needs_game_restart
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/launch", strings.NewReader(`{"restart":true}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/launch", strings.NewReader(`{"restart":true}`)))
 	if rec.Code != 200 {
 		t.Fatalf("restart launch failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -647,13 +647,13 @@ func TestLaunchLifecycleDuplicateGuardNeedsRestartAndDesktopEndpoints(t *testing
 
 	// 6. Desktop open_dir + shutdown endpoints
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/open_dir", strings.NewReader(`{"target":"save"}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/open_dir", strings.NewReader(`{"target":"save"}`)))
 	if rec.Code != 200 || openedDir != gs.SaveDir {
 		t.Fatalf("open_dir(save) failed: code=%d openedDir=%q", rec.Code, openedDir)
 	}
 
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/shutdown", strings.NewReader(`{}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/shutdown", strings.NewReader(`{}`)))
 	if rec.Code != 200 {
 		t.Fatalf("shutdown failed: %d", rec.Code)
 	}
@@ -679,7 +679,7 @@ func TestLaunchLifecycleDuplicateGuardNeedsRestartAndDesktopEndpoints(t *testing
 	hAnd := gsAnd.NewHandler()
 
 	rec = httptest.NewRecorder()
-	hAnd.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/console/api/status", nil))
+	hAnd.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18593/console/api/status", nil))
 	var stAnd map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &stAnd)
 	if stAnd["webview2_ready"] != true {
@@ -687,7 +687,7 @@ func TestLaunchLifecycleDuplicateGuardNeedsRestartAndDesktopEndpoints(t *testing
 	}
 	for _, ep := range []string{"/console/api/open_dir", "/console/api/shutdown"} {
 		rec = httptest.NewRecorder()
-		hAnd.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, ep, strings.NewReader(`{"target":"save"}`)))
+		hAnd.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18593"+ep, strings.NewReader(`{"target":"save"}`)))
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("Android %s expected 400, got %d", ep, rec.Code)
 		}

@@ -47,6 +47,9 @@ func (gs *GameState) remoteServerURL() string {
 // tryForwardRemote forwards a /v1/* request to baseURL. If the remote server is unreachable,
 // it restores r.Body so the caller can seamlessly fall back to the local offline core.
 func (gs *GameState) tryForwardRemote(w http.ResponseWriter, r *http.Request, baseURL, p string) bool {
+	if err := validateExternalURL(baseURL); err != nil {
+		return false
+	}
 	target := strings.TrimRight(baseURL, "/") + "/v1/" + strings.TrimPrefix(p, "/")
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery

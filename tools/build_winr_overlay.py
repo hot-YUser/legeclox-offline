@@ -48,8 +48,8 @@ try:
 except ImportError:
     blu = None
 
-_DEFAULT_ARCHIVE = r"$LEGECLO_ARCHIVE_DIR" if os.name == "nt" else "$LEGECLO_ARCHIVE_DIR"
-ARCHIVE = Path(os.environ.get("LEGECLO_ARCHIVE", _DEFAULT_ARCHIVE))
+_archive_env = os.environ.get("LEGECLO_ARCHIVE_DIR") or os.environ.get("LEGECLO_ARCHIVE") or ""
+ARCHIVE = Path(_archive_env) if _archive_env else (REPO.parent / "archive")
 WINR_OUT_ROOT = REPO / "generated" / "winr_overlay"
 DGS_OUT_ROOT = REPO / "generated" / "dgs_overlay"
 

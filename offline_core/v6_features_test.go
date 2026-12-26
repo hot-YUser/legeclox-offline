@@ -44,6 +44,7 @@ func doJSONReq(t *testing.T, h http.Handler, method, path string, body any) map[
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
 	req := httptest.NewRequest(method, path, &buf)
+	req.Host = "127.0.0.1:18590"
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -218,68 +219,24 @@ func TestAbyssalMazeAndSlotAndTutorialFlow(t *testing.T) {
 	}
 }
 
-func TestMultiSlotSavesAndLosslessMigration(t *testing.T) {
+func TestMultiSlotSavesAndSwitching(t *testing.T) {
 	saveDir := t.TempDir()
-	// Seed a legacy root save_state.json with 153 BGMs and 99999 dice to test migration + auto-repair
-	bgms := make([]string, 15)
-	for i := range bgms {
-		bgms[i] = "Item_MyPageBGM_0001"
-	}
-	legacy := map[string]any{
-		"result": map[string]any{
-			"UserData": map[string]any{
-				"id": 100001, "name": "マスター", "level": 100,
-			},
-			"UserMyPageBackgroundList": map[string]any{
-				"background_id": []string{"Item_MyPageBackground_0000"},
-				"bgm_id":        bgms,
-			},
-			"ItemList": map[string]any{
-				"EquipmentList": []any{},
-				"amulet_list":   []any{},
-				"AllItemList": []any{
-					map[string]any{"master_item_id": "Item_Dice_Regular", "amount": 99999},
-				},
-			},
-		},
-	}
-	raw, _ := json.Marshal(legacy)
-	_ = os.WriteFile(filepath.Join(saveDir, "save_state.json"), raw, 0o644)
-
 	gs := newTestGameState(t, saveDir)
 	h := gs.NewHandler()
 
-	// Verify legacy save migrated to slot_1, BGM reset to default, dice capped at 9999, name localized to 隊長
+	// Verify initial full_max slot_1 has localized default name 隊長, empty default BGM [], and populated missions/shop
 	ud := doJSONReq(t, h, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
 	if ud["UserData"].(map[string]any)["name"] != "隊長" {
 		t.Fatalf("expected localized default name 隊長, got %v", ud["UserData"].(map[string]any)["name"])
 	}
 	gotBgms := ud["UserMyPageBackgroundList"].(map[string]any)["bgm_id"].([]any)
 	if len(gotBgms) != 0 {
-		t.Fatalf("expected repaired default BGM [], got %#v", gotBgms)
+		t.Fatalf("expected default BGM [], got %#v", gotBgms)
 	}
-	diceItem := ud["ItemList"].(map[string]any)["AllItemList"].([]any)[0].(map[string]any)
-	if toInt(diceItem["amount"], 0) != 9999 {
-		t.Fatalf("expected dice capped at 9999, got %v", diceItem["amount"])
-	}
-	// Verify missions & shop services were backfilled with exact official IL2CPP DTO types!
 	mpList := ud["MissionProgressList"].([]any)
 	lmList := ud["limited_mission_progress_list"].([]any)
 	if len(mpList) == 0 || len(lmList) == 0 || len(ud["shop_service_available_list"].([]any)) == 0 {
 		t.Fatalf("expected full_max missions and shop services to remain populated")
-	}
-	begFound := false
-	for _, it := range mpList {
-		mm := it.(map[string]any)
-		if mid, _ := mm["MissionId"].(string); len(mid) > 15 && mid[:16] == "BeginnerMission_" {
-			begFound = true
-			if toInt(mm["MissionType"], 0) != 3 {
-				t.Fatalf("BeginnerMission %s must have MissionType=3, got %v", mid, mm["MissionType"])
-			}
-		}
-	}
-	if !begFound {
-		t.Fatalf("expected BeginnerMission_* entries in MissionProgressList")
 	}
 	lm0 := lmList[0].(map[string]any)
 	if _, isNum := lm0["group_id"].(float64); !isNum {
@@ -303,9 +260,23 @@ func TestMultiSlotSavesAndLosslessMigration(t *testing.T) {
 		t.Fatalf("slot_1 custom name was lost after switching slots: %v", ud1Again["UserData"].(map[string]any)["name"])
 	}
 
-	// Delete slot_2 succeeds, deleting last remaining slot_1 must be rejected (400)
+	// Delete active slot_2 after switching to it -> config.json save_mode must sync back to slot_1's mode!
+	doJSONReq(t, h, "POST", "/console/api/slots/select", map[string]any{"slot_id": slot2ID})
 	doJSONReq(t, h, "POST", "/console/api/slots/delete", map[string]any{"slot_id": slot2ID})
-	req := httptest.NewRequest("POST", "/console/api/slots/delete", bytes.NewBufferString(`{"slot_id":"slot_1"}`))
+	cfgRaw, err := os.ReadFile(filepath.Join(saveDir, "config.json"))
+	if err != nil {
+		t.Fatalf("read config.json after active slot delete: %v", err)
+	}
+	var cfgSaved Config
+	if err := json.Unmarshal(cfgRaw, &cfgSaved); err != nil {
+		t.Fatalf("parse config.json: %v", err)
+	}
+	if cfgSaved.SaveMode != "full_max" {
+		t.Fatalf("expected config.json save_mode=full_max after deleting active fresh slot, got %q", cfgSaved.SaveMode)
+	}
+
+	// Deleting last remaining slot_1 must be rejected (400)
+	req := httptest.NewRequest("POST", "http://127.0.0.1:18590/console/api/slots/delete", bytes.NewBufferString(`{"slot_id":"slot_1"}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 400 {
@@ -594,36 +565,6 @@ func TestExactStatusFormulaAndGuildEx8SystemEraRollback(t *testing.T) {
 		t.Fatalf("Permanent save mutated after Guild Ex era projection: before=(%d,%d,%d) after=(%d,%d,%d)",
 			ch0LvBefore, ch0HpBefore, ch0AtkBefore, ch0LvAfter, ch0HpAfter, ch0AtkAfter)
 	}
-
-	// 5. Verify legacy rough-multiplier save auto-migration
-	legacySave := map[string]any{
-		"result": map[string]any{
-			"UserData": map[string]any{"id": 100001, "name": "隊長", "level": 100, "master_rank": 20},
-			"CharacterList": map[string]any{
-				"mainCharacterList": []any{
-					map[string]any{
-						"id": 10000, "master_character_id": "Ch000100101",
-						"level": 120, "break_limit": 6, "favorability_level": 20, "class_level": 4,
-						"StatusList": map[string]any{"TotalStatus": map[string]any{"Hp": 99999, "PhysicalAttack": 9999}},
-					},
-				},
-				"supportCharacterList": []any{},
-			},
-			"TrainingNode": []any{},
-		},
-	}
-	gs.mu.Lock()
-	migrated := gs.normalizeImportedSaveLocked(legacySave)
-	gs.mu.Unlock()
-	mRes := migrated["result"].(map[string]any)
-	if toInt(mRes["offline_status_formula_ver"], 0) != 2 {
-		t.Fatalf("expected migrated save offline_status_formula_ver=2, got %v", mRes["offline_status_formula_ver"])
-	}
-	mCh0 := mRes["CharacterList"].(map[string]any)["mainCharacterList"].([]any)[0].(map[string]any)
-	mAtk := toInt(mCh0["StatusList"].(map[string]any)["TotalStatus"].(map[string]any)["PhysicalAttack"], 0)
-	if mAtk == 9999 || mAtk <= 0 {
-		t.Fatalf("legacy save migration failed to recompute exact status: atk=%d", mAtk)
-	}
 }
 
 func TestAllGachaProvidingRatiosNeverFreeze(t *testing.T) {
@@ -848,29 +789,16 @@ func TestAllGachaProvidingRatiosNeverFreeze(t *testing.T) {
 	}
 }
 
-func TestMyPageBgmMigrationAndChangeContract(t *testing.T) {
-	// 1. Legacy save with hardcoded ["Item_MyPageBGM_0000"] migrates once to [] and sets flag.
+func TestMyPageBgmChangeContract(t *testing.T) {
 	saveDir := t.TempDir()
-	legacy := map[string]any{
-		"result": map[string]any{
-			"UserData": map[string]any{"id": 100001, "name": "隊長", "level": 100},
-			"UserMyPageBackgroundList": map[string]any{
-				"background_id": []string{"Item_MyPageBackground_0000"},
-				"still_id":      []string{},
-				"story_id":      []string{},
-				"bgm_id":        []string{"Item_MyPageBGM_0000"},
-			},
-		},
-	}
-	raw, _ := json.Marshal(legacy)
-	_ = os.WriteFile(filepath.Join(saveDir, "save_state.json"), raw, 0o644)
-
 	gs := newTestGameState(t, saveDir)
 	h := gs.NewHandler()
+
+	// 1. Default clean save starts with bgm_id=[] and background_id=["Item_MyPageBackground_0000"].
 	ud := doJSONReq(t, h, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
 	bg := ud["UserMyPageBackgroundList"].(map[string]any)
 	if got := strSliceFromAny(bg["bgm_id"]); len(got) != 0 {
-		t.Fatalf("expected one-time migration to reset legacy Item_MyPageBGM_0000 to [], got %#v", got)
+		t.Fatalf("expected default bgm_id=[], got %#v", got)
 	}
 
 	// 2. Setting bgm_id must NOT wipe background_id, and survives reload (including choosing Item_MyPageBGM_0000 explicitly).
@@ -923,7 +851,7 @@ func TestMyPageBgmMigrationAndChangeContract(t *testing.T) {
 		t.Fatalf("expected background_id preserved when clearing BGM with ['none'], got %#v", got)
 	}
 
-	// 5. Explicitly choosing Item_MyPageBGM_0000 after migration must NOT be wiped back to [].
+	// 5. Explicitly choosing Item_MyPageBGM_0000 survives reload.
 	doJSONReq(t, h2, "POST", "/v1/user/change_mypage_background", map[string]any{
 		"bgm_id": []any{"Item_MyPageBGM_0000"},
 	})
@@ -997,32 +925,6 @@ func TestMyPageBgmMigrationAndChangeContract(t *testing.T) {
 	}
 	if got := strSliceFromAny(bgStory2["bgm_id"]); len(got) != 1 || got[0] != "Item_MyPageBGM_0000" {
 		t.Fatalf("expected bgm_id preserved when switching back to story_id, got %#v", got)
-	}
-
-	// 6. Corrupted slot_3 scenario: background_id=[], still_id=[], story_id=[], bgm_id=["none"] auto-heals.
-	saveDirSlot3 := t.TempDir()
-	corrupt := map[string]any{
-		"result": map[string]any{
-			"UserData": map[string]any{"id": 100001, "name": "隊長", "level": 1},
-			"UserMyPageBackgroundList": map[string]any{
-				"background_id": []string{},
-				"still_id":      []string{},
-				"story_id":      []string{},
-				"bgm_id":        []string{"none"},
-			},
-		},
-	}
-	rawCorrupt, _ := json.Marshal(corrupt)
-	_ = os.WriteFile(filepath.Join(saveDirSlot3, "save_state.json"), rawCorrupt, 0o644)
-	gsCorrupt := newTestGameState(t, saveDirSlot3)
-	hCorrupt := gsCorrupt.NewHandler()
-	udCorrupt := doJSONReq(t, hCorrupt, "POST", "/v1/user/load_user_data", nil)["result"].(map[string]any)
-	bgCorrupt := udCorrupt["UserMyPageBackgroundList"].(map[string]any)
-	if got := strSliceFromAny(bgCorrupt["bgm_id"]); len(got) != 0 {
-		t.Fatalf("expected corrupted ['none'] bgm_id to heal to [], got %#v", got)
-	}
-	if got := strSliceFromAny(bgCorrupt["background_id"]); len(got) != 1 || got[0] != "Item_MyPageBackground_0000" {
-		t.Fatalf("expected empty background_id to heal to Item_MyPageBackground_0000, got %#v", got)
 	}
 }
 

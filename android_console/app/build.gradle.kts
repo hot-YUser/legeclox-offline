@@ -4,6 +4,15 @@ plugins {
     alias(libs.plugins.detekt)
 }
 
+val releaseVersionCode = (project.findProperty("legecloVersionCode") as? String)
+    ?.trim()
+    ?.toIntOrNull()
+    ?: 186001
+val releaseVersionName = (project.findProperty("legecloVersionName") as? String)
+    ?.trim()
+    ?.ifEmpty { null }
+    ?: "6.0.1"
+
 android {
     namespace = "com.legeclo.offline.console"
     compileSdk {
@@ -17,8 +26,8 @@ android {
         applicationId = "com.legeclo.offline.console"
         minSdk = 26
         targetSdk = 35
-        versionCode = 186000
-        versionName = "6.0.0"
+        versionCode = releaseVersionCode
+        versionName = releaseVersionName
     }
 
     buildTypes {

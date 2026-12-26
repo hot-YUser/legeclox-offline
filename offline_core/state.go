@@ -29,6 +29,8 @@ import (
 )
 
 const (
+	// ReleaseVersion is the public release version shared by offline_core and launchers.
+	ReleaseVersion = "6.0.1"
 	// DefaultCommunityTransURL points to the public rolling community zh-TW translation pack release.
 	DefaultCommunityTransURL = "https://github.com/hot-YUser/legeclox-translations/releases/download/community-latest/community_zh_tw.lctrans.gz"
 )
@@ -41,9 +43,8 @@ type Config struct {
 	ShowAllGachas            bool     `json:"show_all_gachas"`                       // always true in offline console
 	UnlimitedStamina         bool     `json:"unlimited_stamina"`                     // always true in offline console
 	SkipOpeningMovie         bool     `json:"skip_opening_movie"`                    // optional: skip cold-start OP video
-	ShowConsoleShortcut      bool     `json:"show_console_shortcut"`                 // deprecated legacy flag (kept for JSON compat)
 	AutoDownload             bool     `json:"auto_download"`                         // on-demand .lcpack fetch
-	AssetsBaseURL            string   `json:"assets_base_url,omitempty"`             // override GitHub Release v6.0 base URL
+	AssetsBaseURL            string   `json:"assets_base_url,omitempty"`             // override GitHub Release v6.0-assets base URL
 	SocialServerURL          string   `json:"social_server_url,omitempty"`           // optional future private server for Friend/Guild/Chat/Ranking
 	RemoteServerURL          string   `json:"remote_server_url,omitempty"`           // optional future full private server URL
 	GachaFilterCategory      string   `json:"gacha_filter_category,omitempty"`       // "", "free", "npick", "select", "pick", "step", "ticket", "sp", "other"
@@ -76,11 +77,10 @@ func DefaultConfig(sysLang, sysConsoleLang string) Config {
 		SaveMode:            "full_max",
 		HideRedDots:         true,
 		ShowAllGachas:       true,
-		UnlimitedStamina:    true,
-		SkipOpeningMovie:    false,
-		ShowConsoleShortcut: false,
-		AutoDownload:        true,
-		CommunityTransURL:   commURL,
+		UnlimitedStamina:  true,
+		SkipOpeningMovie:  false,
+		AutoDownload:      true,
+		CommunityTransURL: commURL,
 	}
 }
 
@@ -153,7 +153,7 @@ type Options struct {
 	CoreDataSource    string // directory (with generated/ or core_data.zip) OR path to base.apk / core_data.zip
 	DataDir           string // optional dev directory containing generated/core_lang or generated/*_overlay
 	AssetsRoot        string // unified writable assets root containing common/, winr/ or dgs/, lcpack_state.json
-	ArchiveDir        string // optional legacy read-only $LEGECLO_ARCHIVE_DIR or /sdcard/Download/LegecloOffline
+	ArchiveDir        string // optional read-only external archive directory (e.g. via LEGECLO_ARCHIVE_DIR)
 	SaveDir           string // writable save/config directory
 	LocalResDir       string // game-local writable resource dir for seeding root manifest ("winr" / "dgs")
 	ClientResourceDir string // game-local resource cache dir for PurgeStaleCachedOverlayFiles (defaults to LocalResDir)
@@ -171,6 +171,7 @@ type Options struct {
 	OnFocus           func()
 	OnFocusGame       func() bool
 	LaunchGameFn      func(exe string) (pid int, waitFn func(), killFn func() error, err error)
+	csrfToken         string
 }
 
 type GameState struct {
@@ -198,6 +199,7 @@ type GameState struct {
 	OnFocus           func()
 	OnFocusGame       func() bool
 	LaunchGameFn      func(exe string) (pid int, waitFn func(), killFn func() error, err error)
+	csrfToken         string
 
 	launchTickets   map[string]time.Time
 	launchTicketTTL time.Duration
@@ -301,6 +303,11 @@ func NewGameState(opts Options) (*GameState, error) {
 		minMutRTT = 0
 		tutGachaRTT = 0
 	}
+	csrfTok, err := generateCSRFToken()
+	if err != nil {
+		_ = coreFS.Close()
+		return nil, err
+	}
 	gs := &GameState{
 		Platform:          plat,
 		CoreFS:            coreFS,
@@ -325,6 +332,7 @@ func NewGameState(opts Options) (*GameState, error) {
 		OnFocus:           opts.OnFocus,
 		OnFocusGame:       opts.OnFocusGame,
 		LaunchGameFn:      opts.LaunchGameFn,
+		csrfToken:         csrfTok,
 		launchTickets:     map[string]time.Time{},
 		launchTicketTTL:   45 * time.Second,
 		nowFn:             time.Now,
@@ -391,15 +399,6 @@ func NewGameState(opts Options) (*GameState, error) {
 		_ = json.Unmarshal(b, &gs.Cfg)
 		gs.Cfg.Language = gs.langKey(gs.Cfg.Language)
 		gs.Cfg.CommunityTransURL = strings.TrimSpace(gs.Cfg.CommunityTransURL)
-		var rawCfg map[string]any
-		_ = json.Unmarshal(b, &rawCfg)
-		if rawVal, hasExplicitCommURL := rawCfg["community_trans_url"]; hasExplicitCommURL {
-			if s, ok := rawVal.(string); ok && strings.TrimSpace(s) == "" && gs.Cfg.Language == "zh-TW" {
-				if _, hasClearedFlag := rawCfg["community_trans_url_cleared"]; !hasClearedFlag {
-					gs.Cfg.CommunityTransURLCleared = true
-				}
-			}
-		}
 		if gs.Cfg.Language == "zh-TW" && gs.Cfg.CommunityTransURL == "" && !gs.Cfg.CommunityTransURLCleared {
 			gs.Cfg.CommunityTransURL = DefaultCommunityTransURL
 		}
@@ -412,13 +411,12 @@ func NewGameState(opts Options) (*GameState, error) {
 		gs.Cfg.HideRedDots = true
 		gs.Cfg.ShowAllGachas = true
 		gs.Cfg.UnlimitedStamina = true
-		gs.Cfg.ShowConsoleShortcut = false
 		gs.Cfg.TranslationMode = normalizeTranslationMode(gs.Cfg.TranslationMode)
 	} else {
 		_ = gs.saveConfigLocked()
 	}
 
-	// Initialize multi-slot save system (auto-migrates legacy root save_state.json -> slot_1 losslessly)
+	// Initialize multi-slot save system
 	if err := gs.initSlotsLocked(); err != nil {
 		_ = coreFS.Close()
 		return nil, err
@@ -449,7 +447,7 @@ func (gs *GameState) NewHandler() http.Handler {
 		p := r.URL.Path
 		switch {
 		case p == "/" || p == "/ui" || p == "/ui/":
-			gs.serveConsoleUI(w, r)
+			gs.handleConsoleUI(w, r)
 		case strings.HasPrefix(p, "/console/api/"):
 			gs.handleConsoleAPI(w, r)
 		case strings.HasPrefix(p, "/offline/i18n/"):

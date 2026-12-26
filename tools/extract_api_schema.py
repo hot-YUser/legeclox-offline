@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Extract the complete catalog of all RemoteAPI endpoints from the PC JP 5.1.0
-il2cppOutput + global-metadata.dat into $LEGECLO_OFFLINE_DIR\server_core\api_catalog.json.
+il2cppOutput + global-metadata.dat into a JSON catalog (default: out/api_catalog.json).
 
 Each entry contains:
   - class_name
@@ -12,20 +12,25 @@ Each entry contains:
   - request_fields (from RequestParameter / Parameter / TempParam structs if found nearby)
   - response_fields (from Response / TemporaryResponse / ApiResult structs if found nearby)
 """
+import argparse
 import glob
 import hashlib
 import json
 import os
 import re
 import struct
+from pathlib import Path
 
-META = "$LEGECLO_ARCHIVE_DIR/pc_jp/legeclox_cl/legeclox_cl_Data/il2cpp_data/Metadata/global-metadata.dat"
-IL2CPP = "$LEGECLO_ARCHIVE_DIR/pc_jp/legeclox_cl/legeclox_cl_BackUpThisFolder_ButDontShipItWithYourGame/il2cppOutput"
-OUT = "$LEGECLO_OFFLINE_DIR/server_core/api_catalog.json"
+REPO = Path(__file__).resolve().parent.parent
 
 
-def load_string_literals():
-    with open(META, "rb") as f:
+def _default_archive() -> Path:
+    val = os.environ.get("LEGECLO_ARCHIVE_DIR") or os.environ.get("LEGECLO_ARCHIVE") or ""
+    return Path(val) if val else (REPO.parent / "archive")
+
+
+def load_string_literals(meta_path: str):
+    with open(meta_path, "rb") as f:
         meta = f.read()
     sl_off, sl_size, sld_off, sld_size = struct.unpack_from("<IIII", meta, 8)
     by_sha1 = {}
@@ -37,7 +42,26 @@ def load_string_literals():
 
 
 def main():
-    by_sha1 = load_string_literals()
+    archive = _default_archive()
+    ap = argparse.ArgumentParser(description="Extract RemoteAPI endpoint catalog from il2cppOutput.")
+    ap.add_argument(
+        "--meta",
+        default=str(archive / "pc_jp" / "legeclox_cl" / "legeclox_cl_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat"),
+        help="Path to global-metadata.dat",
+    )
+    ap.add_argument(
+        "--il2cpp",
+        default=str(archive / "pc_jp" / "legeclox_cl" / "legeclox_cl_BackUpThisFolder_ButDontShipItWithYourGame" / "il2cppOutput"),
+        help="Path to il2cppOutput directory",
+    )
+    ap.add_argument(
+        "--out",
+        default=str(REPO / "out" / "api_catalog.json"),
+        help="Output JSON path (default: out/api_catalog.json)",
+    )
+    args = ap.parse_args()
+
+    by_sha1 = load_string_literals(args.meta)
     pat_cls = re.compile(r"struct\s+([A-Za-z0-9_]+Api)_t[0-9A-F]{40}\s*:\s*public\s+([A-Za-z0-9_]+)_t[0-9A-F]{40}")
     pat_apiname = re.compile(
         r"IL2CPP_EXTERN_C IL2CPP_METHOD_ATTR String_t\*\s+([A-Za-z0-9_]+Api)_get_ApiName_m[0-9A-F]{40}\s*\([^{]+\{([^}]+(?:\{[^}]*\}[^}]*)*)\}",
@@ -46,7 +70,7 @@ def main():
     pat_src = re.compile(r"Assets/Scripts/(Common/Network/RemoteAPI/[^:\n]+\.cs)")
 
     apis = {}
-    for p in sorted(glob.glob(os.path.join(IL2CPP, "Assembly-CSharp*.cpp"))):
+    for p in sorted(glob.glob(os.path.join(args.il2cpp, "Assembly-CSharp*.cpp"))):
         with open(p, "r", encoding="utf-8", errors="ignore") as f:
             t = f.read()
         for m in pat_cls.finditer(t):
@@ -79,10 +103,11 @@ def main():
         ent["method"] = "GET" if ent["base"] in get_bases else "POST"
         catalog.append(ent)
 
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8") as f:
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
         json.dump({"total": len(catalog), "apis": catalog}, f, indent=2, ensure_ascii=False)
-    print(f"Extracted {len(catalog)} APIs to {OUT}")
+    print(f"Extracted {len(catalog)} APIs to {out_path}")
     by_method = {"GET": 0, "POST": 0}
     no_path = []
     for a in catalog:

@@ -1,4 +1,4 @@
-// Legend Clover X v6.0.0 Offline - Windows x64 Platform Hook Shell (version.dll)
+// Legend Clover X v6 Offline - Windows x64 Platform Hook Shell (version.dll)
 // Thin Win64 platform adapter over hook_common/il2cpp_hooks.c + localized core IAT VFS redirect.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -1017,8 +1017,15 @@ static void init_config(HMODULE self, int override_port) {
     }
 
     snprintf(g_hcfg.assets_root, sizeof(g_hcfg.assets_root), "%.500sassets", g_base_dir);
-    snprintf(g_hcfg.archive_dir, sizeof(g_hcfg.archive_dir), "$LEGECLO_ARCHIVE_DIR");
-    snprintf(g_hcfg.data_dir, sizeof(g_hcfg.data_dir), "$LEGECLO_OFFLINE_DIR");
+    g_hcfg.archive_dir[0] = '\0';
+    g_hcfg.data_dir[0] = '\0';
+    {
+        wchar_t wenv[512];
+        DWORD elen = GetEnvironmentVariableW(L"LEGECLO_ARCHIVE_DIR", wenv, 512);
+        if (elen > 0 && elen < 512) {
+            wide_to_utf8(wenv, g_hcfg.archive_dir, (int)sizeof(g_hcfg.archive_dir));
+        }
+    }
 
     FILE* f = open_offline_ini_read();
     if (f) {

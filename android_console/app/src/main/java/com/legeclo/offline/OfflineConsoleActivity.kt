@@ -12,12 +12,17 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.legeclo.offline.ui.ConsoleApp
 import com.legeclo.offline.ui.ConsoleViewModel
 import com.legeclo.offline.ui.model.ConsoleAction
 import com.legeclo.offline.ui.model.ConsoleHostCallbacks
+import com.legeclo.offline.ui.model.ConsoleUiEvent
 import com.legeclo.offline.ui.theme.LegecloOfflineTheme
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -65,6 +70,18 @@ class OfflineConsoleActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         lastStoragePerm = OfflineConfig.hasStorageAccess()
         viewModel.bootstrapAndRefresh(forceRestartCore = false)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.events.collect { event ->
+                    when (event) {
+                        ConsoleUiEvent.RelaunchProcess -> relaunchConsoleProcess()
+                        is ConsoleUiEvent.ShowErrorToast ->
+                            Toast.makeText(this@OfflineConsoleActivity, event.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
 
         val callbacks = ConsoleHostCallbacks(
             onGrantStorage = ::openStoragePermissionSettings,
@@ -138,15 +155,21 @@ class OfflineConsoleActivity : ComponentActivity() {
     private fun changeGameLanguage(langCode: String) {
         val current = viewModel.state.value.status.config.language
         if (langCode == current) return
-        viewModel.dispatch(ConsoleAction.UpdateConfig { put("language", langCode) })
-        if (NativeHook.isArmed()) {
-            val relaunch = Intent(this, OfflineConsoleActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-            }
-            startActivity(relaunch)
-            finishAffinity()
-            Process.killProcess(Process.myPid())
+        viewModel.dispatch(
+            ConsoleAction.ChangeGameLanguage(
+                langCode = langCode,
+                needsProcessRestart = NativeHook.isArmed(),
+            )
+        )
+    }
+
+    private fun relaunchConsoleProcess() {
+        val relaunch = Intent(this, OfflineConsoleActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         }
+        startActivity(relaunch)
+        finishAffinity()
+        Process.killProcess(Process.myPid())
     }
 
     private fun launchUnityGame() {

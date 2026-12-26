@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Legend Clover X v6.0.0 dual-package Android APKs (standard & .offline)."""
+"""Build Legend Clover X dual-package Android APKs (standard & .offline)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -17,8 +18,29 @@ from pathlib import Path
 ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
 
 REPO = Path(__file__).resolve().parent.parent
-ARCHIVE = Path(os.environ.get("LEGECLO_ARCHIVE", "$LEGECLO_ARCHIVE_DIR"))
-BASE_APK = ARCHIVE / "server_data" / "apks" / "jp_dmm_x_5.1.0.apk"
+DEFAULT_RELEASE_VERSION = "6.0.1"
+DEFAULT_VERSION_CODE = 186001
+
+
+def _resolve_archive_dir() -> Path | None:
+    for env_key in ("LEGECLO_ARCHIVE_DIR", "LEGECLO_ARCHIVE"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return Path(val)
+    return None
+
+
+def _require_archive_dir() -> Path:
+    arch = _resolve_archive_dir()
+    if arch is None:
+        raise RuntimeError(
+            "Archive directory not configured. Set LEGECLO_ARCHIVE_DIR to the local game archive root."
+        )
+    return arch
+
+
+ARCHIVE = _resolve_archive_dir()
+BASE_APK = (ARCHIVE / "server_data" / "apks" / "jp_dmm_x_5.1.0.apk") if ARCHIVE else None
 CONSOLE_DIR = REPO / "android_console"
 CONSOLE_RELEASE_APK = CONSOLE_DIR / "app" / "build" / "outputs" / "apk" / "release" / "app-release-unsigned.apk"
 
@@ -34,15 +56,82 @@ def _find_android_sdk() -> Path:
     return Path.home() / "Android" / "Sdk"
 
 
-def _find_cache_tool(env_key: str, filename: str) -> Path:
-    v = os.environ.get(env_key)
-    if v:
-        return Path(v)
+def _find_cache_tool(env_keys: str | tuple[str, ...], filename: str) -> Path:
+    if isinstance(env_keys, str):
+        env_keys = (env_keys,)
+    for env_key in env_keys:
+        v = os.environ.get(env_key, "").strip()
+        if v:
+            return Path(v)
+    tools_root = os.environ.get("LEGECLO_TOOLS_ROOT", "").strip()
+    if tools_root:
+        cand = Path(tools_root) / filename
+        if cand.is_file():
+            return cand
     cache_root = Path.home() / ".cache"
     for cand in sorted(cache_root.glob(f"*/{filename}")):
         if cand.is_file():
             return cand
     return cache_root / "legeclo_tools" / filename
+
+
+def _find_go_bin() -> Path:
+    env_go = os.environ.get("LEGECLO_GO_BIN", "").strip()
+    if env_go:
+        p = Path(env_go)
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"LEGECLO_GO_BIN does not exist: {env_go}")
+    tools_root = os.environ.get("LEGECLO_TOOLS_ROOT", "").strip()
+    if tools_root:
+        cand = Path(tools_root) / "go" / "bin" / "go"
+        if cand.is_file():
+            return cand
+    found = shutil.which("go")
+    if found:
+        return Path(found)
+    raise FileNotFoundError("Go compiler not found. Install Go or set LEGECLO_GO_BIN / LEGECLO_TOOLS_ROOT.")
+
+
+def _find_ndk_clang() -> Path:
+    clang_rel = Path("toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang")
+    for env_key in ("LEGECLO_NDK_DIR", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            cand = Path(val) / clang_rel
+            if cand.is_file():
+                return cand
+    tools_root = os.environ.get("LEGECLO_TOOLS_ROOT", "").strip()
+    if tools_root:
+        for cand in sorted((Path(tools_root) / "ndk").glob(f"*/{clang_rel}")):
+            if cand.is_file():
+                return cand
+    for cand in sorted((ANDROID_SDK / "ndk").glob(f"*/{clang_rel}")):
+        if cand.is_file():
+            return cand
+    found = shutil.which("aarch64-linux-android29-clang")
+    if found:
+        return Path(found)
+    raise FileNotFoundError(
+        "Android NDK aarch64 clang not found. Set LEGECLO_NDK_DIR or LEGECLO_TOOLS_ROOT."
+    )
+
+
+def _resolve_keystore_pass() -> str:
+    env_pass = os.environ.get("LEGECLO_KEYSTORE_PASS") or os.environ.get("LEGECLO_KS_PASS")
+    if env_pass:
+        return env_pass
+    pass_file = os.environ.get("LEGECLO_KEYSTORE_PASS_FILE", "").strip()
+    if pass_file:
+        p = Path(pass_file)
+        if not p.is_file():
+            raise FileNotFoundError(f"LEGECLO_KEYSTORE_PASS_FILE does not exist: {pass_file}")
+        val = p.read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    raise RuntimeError(
+        "Set LEGECLO_KEYSTORE_PASS (or LEGECLO_KEYSTORE_PASS_FILE) environment variable for APK signing."
+    )
 
 
 def _find_win_gradle_bat() -> str:
@@ -55,21 +144,55 @@ def _find_win_gradle_bat() -> str:
     raise FileNotFoundError("Windows gradle.bat (9.x) not found under C:\\Users\\*\\.gradle\\wrapper\\dists")
 
 
+def _parse_jdk_major(jdk_dir: Path) -> int | None:
+    rel_file = jdk_dir / "release"
+    if not rel_file.is_file():
+        return None
+    try:
+        text = rel_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = re.search(r'^JAVA_VERSION="(\d+)(?:\.(\d+))?', text, re.M)
+    if not m:
+        return None
+    major = int(m.group(1))
+    if major == 1 and m.group(2):
+        return int(m.group(2))
+    return major
+
+
 def _find_win_jdk_home() -> str:
-    env_jdk = os.environ.get("LEGECLO_WIN_JAVA_HOME")
-    if env_jdk:
-        return env_jdk
-    # 8.3 short path avoids cmd.exe / gradle.bat space-quoting bugs in Program Files
-    if Path("/mnt/c/Program Files/BellSoft/LibericaJDK-23/bin/java.exe").is_file():
-        return r"C:\PROGRA~1\BellSoft\LibericaJDK-23"
-    for cand in sorted(Path("/mnt/c/Program Files").glob("*/*jdk*/bin/java.exe")):
-        return to_win_path(cand.parent.parent)
-    raise FileNotFoundError("Windows JDK 17/21/23 not found; set LEGECLO_WIN_JAVA_HOME")
+    for env_key in ("LEGECLO_JAVA_HOME", "LEGECLO_WIN_JAVA_HOME", "JAVA_HOME"):
+        env_jdk = os.environ.get(env_key, "").strip()
+        if env_jdk:
+            if os.name == "posix" and env_jdk.startswith("/"):
+                return to_win_path(Path(env_jdk))
+            return env_jdk
+    preferred_vendors = ("bellsoft", "adoptium", "temurin", "microsoft", "corretto", "zulu", "java")
+    ide_tokens = ("netbeans", "jetbrains", "intellij", "android studio")
+    candidates: list[tuple[tuple[int, int, int, str], Path]] = []
+    search_root = Path("/mnt/c/Program Files")
+    if search_root.is_dir():
+        for java_exe in sorted(search_root.glob("*/*/bin/java.exe")):
+            jdk_dir = java_exe.parent.parent
+            if not (jdk_dir / "bin" / "javac.exe").is_file():
+                continue
+            major = _parse_jdk_major(jdk_dir)
+            if major is None or not (17 <= major <= 25):
+                continue
+            low = str(jdk_dir).lower()
+            is_ide = 1 if any(tok in low for tok in ide_tokens) else 0
+            is_pref = 0 if any(tok in low for tok in preferred_vendors) else 1
+            candidates.append(((is_ide, is_pref, -major, low), jdk_dir))
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        return to_win_path(candidates[0][1])
+    raise FileNotFoundError("Windows JDK 17-25 not found; set LEGECLO_JAVA_HOME or LEGECLO_WIN_JAVA_HOME")
 
 
 ANDROID_SDK = _find_android_sdk()
 APKTOOL_JAR = _find_cache_tool("LEGECLO_APKTOOL_JAR", "apktool.jar")
-KEYSTORE = _find_cache_tool("LEGECLO_KEYSTORE", "offline_release.jks")
+KEYSTORE = _find_cache_tool(("LEGECLO_KEYSTORE_PATH", "LEGECLO_KEYSTORE"), "offline_release.jks")
 _bt_dirs = sorted((ANDROID_SDK / "build-tools").glob("*"))
 BUILD_TOOLS = _bt_dirs[-1] if _bt_dirs else ANDROID_SDK / "build-tools" / "37.0.0"
 APKSIGNER_JAR = BUILD_TOOLS / "lib" / "apksigner.jar"
@@ -77,10 +200,6 @@ ZIPALIGN_EXE = BUILD_TOOLS / ("zipalign.exe" if (BUILD_TOOLS / "zipalign.exe").i
 AAPT2_EXE = BUILD_TOOLS / ("aapt2.exe" if (BUILD_TOOLS / "aapt2.exe").is_file() else "aapt2")
 
 WORK_ROOT = Path("/tmp/legeclo_apk_build")
-LINUX_GO = Path("$LEGECLO_TOOLS_ROOT/go/bin/go")
-NDK_CLANG = Path(
-    "$LEGECLO_TOOLS_ROOT/ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
-)
 
 
 def run(cmd, cwd=None, timeout=180):
@@ -121,15 +240,21 @@ def to_win_path(p: Path) -> str:
 
 def build_native_libs():
     """Compile unified Android ARM64 native libraries (libv6hook.so + liblegeclo_core.so), both 16KB aligned."""
-    if not NDK_CLANG.is_file():
-        raise FileNotFoundError(f"Android NDK clang not found: {NDK_CLANG}")
+    ndk_clang = _find_ndk_clang()
+    go_bin = _find_go_bin()
+    repo_root_str = str(REPO.resolve())
+    prefix_map_flags = [
+        f"-ffile-prefix-map={repo_root_str}=.",
+        f"-fmacro-prefix-map={repo_root_str}=.",
+    ]
 
     hook_so = REPO / "android_hook" / "libv6hook.so"
     run(
         [
-            str(NDK_CLANG),
+            str(ndk_clang),
             "-shared", "-fPIC", "-O2",
             "-Wall", "-Wextra", "-Werror",
+            *prefix_map_flags,
             "-Wl,-z,max-page-size=16384",
             "-o", str(hook_so),
             str(REPO / "android_hook" / "v6hook.c"),
@@ -141,19 +266,21 @@ def build_native_libs():
     )
     print(f"[native] Built {hook_so} ({hook_so.stat().st_size:,} B)", flush=True)
 
-    if not LINUX_GO.is_file():
-        raise FileNotFoundError(f"Cached Linux Go toolchain not found: {LINUX_GO}")
     core_so = REPO / "android_hook" / "liblegeclo_core.so"
     env = os.environ.copy()
     env["CGO_ENABLED"] = "1"
     env["GOOS"] = "android"
     env["GOARCH"] = "arm64"
-    env["CC"] = str(NDK_CLANG)
-    print(f"+ {LINUX_GO} build -buildmode=c-shared -o {core_so} ./cmd/android_core", flush=True)
+    env["CC"] = str(ndk_clang)
+    cgo_prefix = " ".join(prefix_map_flags)
+    env["CGO_CFLAGS"] = f"{env.get('CGO_CFLAGS', '')} {cgo_prefix}".strip()
+    env["CGO_LDFLAGS"] = f"{env.get('CGO_LDFLAGS', '')} {cgo_prefix}".strip()
+    print(f"+ {go_bin} build -trimpath -buildmode=c-shared -o {core_so} ./cmd/android_core", flush=True)
     res = subprocess.run(
         [
-            str(LINUX_GO),
+            str(go_bin),
             "build",
+            "-trimpath",
             "-buildmode=c-shared",
             "-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384",
             "-o", str(core_so),
@@ -172,22 +299,61 @@ def build_native_libs():
     print(f"[native] Built {core_so} ({core_so.stat().st_size:,} B)", flush=True)
 
 
-def build_android_console_apk(skip_gradle: bool = False) -> Path:
+def _run_win_cmd_script(lines: list[str], timeout: int = 300):
+    """Run Windows batch lines via a temporary .cmd file under out/ to avoid WSL interop quote escaping."""
+    if os.name == "nt":
+        script_dir = Path(tempfile.gettempdir())
+    else:
+        script_dir = REPO / "out"
+        script_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".win_gradle_", suffix=".cmd", dir=str(script_dir))
+    tmp_cmd = Path(tmp_name)
+    try:
+        content = "@echo off\r\n" + "\r\n".join(lines) + "\r\nexit /b %ERRORLEVEL%\r\n"
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        run(["cmd.exe", "/c", to_win_path(tmp_cmd)], timeout=timeout)
+    finally:
+        tmp_cmd.unlink(missing_ok=True)
+
+
+def _gradle_cmd_lines(
+    gradle_bat: str,
+    jdk_home: str,
+    sdk_win: str,
+    console_win: str,
+    release_version: str,
+    version_code: int,
+) -> list[str]:
+    jdk_home_slash = jdk_home.replace("\\", "/")
+    return [
+        f'set "JAVA_HOME={jdk_home}"',
+        f'set "ANDROID_HOME={sdk_win}"',
+        f'cd /d "{console_win}"',
+        "if errorlevel 1 exit /b %ERRORLEVEL%",
+        (
+            f'call "{gradle_bat}" "-Dorg.gradle.java.home={jdk_home_slash}" '
+            f'-PlegecloVersionName={release_version} -PlegecloVersionCode={version_code} '
+            "detekt testDebugUnitTest assembleRelease --no-daemon"
+        ),
+    ]
+
+
+def build_android_console_apk(
+    skip_gradle: bool = False,
+    release_version: str = DEFAULT_RELEASE_VERSION,
+    version_code: int = DEFAULT_VERSION_CODE,
+) -> Path:
     """Run Phase 4 Gradle gate (detekt + Konsist tests + R8 release APK) for android_console/."""
     if not skip_gradle:
         gradle_bat = _find_win_gradle_bat()
         jdk_home = _find_win_jdk_home()
-        jdk_home_slash = jdk_home.replace("\\", "/")
         sdk_win = to_win_path(ANDROID_SDK)
         console_win = to_win_path(CONSOLE_DIR)
-        cmd_str = (
-            f"set JAVA_HOME={jdk_home}&& "
-            f"set ANDROID_HOME={sdk_win}&& "
-            f"cd /d {console_win} && "
-            f"{gradle_bat} -Dorg.gradle.java.home={jdk_home_slash} "
-            f"detekt testDebugUnitTest assembleRelease --no-daemon"
+        _run_win_cmd_script(
+            _gradle_cmd_lines(gradle_bat, jdk_home, sdk_win, console_win, release_version, version_code),
+            timeout=300,
         )
-        run(["cmd.exe", "/c", cmd_str], timeout=300)
     if not CONSOLE_RELEASE_APK.is_file():
         raise FileNotFoundError(f"Compose release APK not found: {CONSOLE_RELEASE_APK}")
     print(f"[compose] Using {CONSOLE_RELEASE_APK} ({CONSOLE_RELEASE_APK.stat().st_size:,} B)", flush=True)
@@ -496,7 +662,11 @@ def patch_smali(base_dir: Path):
     print("[smali] Patched DmmGamesStoreSdkBridgeActivity.smali", flush=True)
 
 
-def inject_assets_and_libs(base_dir: Path):
+def inject_assets_and_libs(
+    base_dir: Path,
+    release_version: str = DEFAULT_RELEASE_VERSION,
+    version_code: int = DEFAULT_VERSION_CODE,
+):
     nsc = base_dir / "res" / "xml" / "network_security_config.xml"
     nsc.parent.mkdir(parents=True, exist_ok=True)
     nsc.write_text(
@@ -561,11 +731,15 @@ def inject_assets_and_libs(base_dir: Path):
     ) as fout:
         shutil.copyfileobj(fin, fout)
 
-    for sub, src_dir in (
-        ("jp_misc", REPO / "assets_rescued" / "jp_misc"),
-        ("el_tw_misc", ARCHIVE / "server_data" / "misc_static" / "el_tw_misc"),
-        ("el_en_misc", ARCHIVE / "server_data" / "misc_static" / "el_en_misc"),
-    ):
+    misc_sources = [("jp_misc", REPO / "assets_rescued" / "jp_misc")]
+    if ARCHIVE is not None:
+        misc_sources.extend(
+            [
+                ("el_tw_misc", ARCHIVE / "server_data" / "misc_static" / "el_tw_misc"),
+                ("el_en_misc", ARCHIVE / "server_data" / "misc_static" / "el_en_misc"),
+            ]
+        )
+    for sub, src_dir in misc_sources:
         if not src_dir.is_dir():
             continue
         misc_dst = base_dir / "assets" / "offline_misc" / sub
@@ -615,8 +789,8 @@ def inject_assets_and_libs(base_dir: Path):
 
     yml_path = base_dir / "apktool.yml"
     yml = yml_path.read_text(encoding="utf-8")
-    yml = re.sub(r"versionCode:\s*\d+", "versionCode: 186000", yml)
-    yml = re.sub(r"versionName:\s*[^\n]+", "versionName: 6.0.0", yml)
+    yml = re.sub(r"versionCode:\s*\d+", f"versionCode: {version_code}", yml)
+    yml = re.sub(r"versionName:\s*[^\n]+", f"versionName: {release_version}", yml)
     yml_path.write_text(yml, encoding="utf-8")
     print("[assets] Injected libv6hook.so, liblegeclo_core.so, data.unity3d, masters, seeds, editor_catalog, locales", flush=True)
 
@@ -776,6 +950,7 @@ def build_variant(
     app_label: str,
     out_apk: Path,
     ks_pass: str,
+    key_alias: str | None = None,
 ):
     manifest_path = base_dir / "AndroidManifest.xml"
     orig_manifest = manifest_path.read_text(encoding="utf-8")
@@ -800,22 +975,26 @@ def build_variant(
         )
 
         out_apk.parent.mkdir(parents=True, exist_ok=True)
-        run(
+        sign_cmd = [
+            "java",
+            "-jar", str(APKSIGNER_JAR),
+            "sign",
+            "--ks", str(KEYSTORE),
+            "--ks-pass", f"pass:{ks_pass}",
+            "--key-pass", f"pass:{ks_pass}",
+        ]
+        if key_alias:
+            sign_cmd.extend(["--ks-key-alias", key_alias])
+        sign_cmd.extend(
             [
-                "java",
-                "-jar", str(APKSIGNER_JAR),
-                "sign",
-                "--ks", str(KEYSTORE),
-                "--ks-pass", f"pass:{ks_pass}",
-                "--key-pass", f"pass:{ks_pass}",
                 "--v1-signing-enabled", "true",
                 "--v2-signing-enabled", "true",
                 "--v3-signing-enabled", "true",
                 "--out", str(out_apk),
                 str(stage_al),
-            ],
-            timeout=120,
+            ]
         )
+        run(sign_cmd, timeout=120)
         run(["java", "-jar", str(APKSIGNER_JAR), "verify", "--print-certs", str(out_apk)], timeout=60)
         shutil.rmtree(stage_dir, ignore_errors=True)
         verify_built_apk(out_apk, expected_res)
@@ -826,25 +1005,33 @@ def build_variant(
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release versionName (default: 6.0.1)")
+    parser.add_argument("--version-code", type=int, default=DEFAULT_VERSION_CODE, help="Android versionCode (default: 186001)")
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--skip-gradle", action="store_true", help="Reuse existing android_console release APK")
     args = parser.parse_args()
 
-    ks_pass = os.environ.get("LEGECLO_KS_PASS") or os.environ.get("LEGECLO_KEYSTORE_PASS")
-    if not ks_pass:
-        raise RuntimeError("Set LEGECLO_KS_PASS (or LEGECLO_KEYSTORE_PASS) environment variable for signing")
+    release_version = args.release_version.strip()
+    version_code = args.version_code
+    ks_pass = _resolve_keystore_pass()
+    key_alias = os.environ.get("LEGECLO_KEY_ALIAS", "").strip() or None
+    base_apk = _require_archive_dir() / "server_data" / "apks" / "jp_dmm_x_5.1.0.apk"
 
     shutil.rmtree(WORK_ROOT, ignore_errors=True)
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
 
     build_native_libs()
-    console_apk = build_android_console_apk(skip_gradle=args.skip_gradle)
+    console_apk = build_android_console_apk(
+        skip_gradle=args.skip_gradle,
+        release_version=release_version,
+        version_code=version_code,
+    )
 
     base_dir = WORK_ROOT / "base"
-    run(["java", "-Xmx4g", "-jar", str(APKTOOL_JAR), "d", "-f", "-o", str(base_dir), str(BASE_APK)], timeout=240)
+    run(["java", "-Xmx4g", "-jar", str(APKTOOL_JAR), "d", "-f", "-o", str(base_dir), str(base_apk)], timeout=240)
     patch_smali(base_dir)
     expected_res = merge_compose_console(base_dir, console_apk)
-    inject_assets_and_libs(base_dir)
+    inject_assets_and_libs(base_dir, release_version=release_version, version_code=version_code)
 
     out_dir = REPO / "out"
     build_variant(
@@ -852,21 +1039,23 @@ def main():
         expected_res,
         pkg_name="jp.co.dmm.dmmgames.legeclox",
         app_label="れじぇくろ！X",
-        out_apk=out_dir / "legeclo-v6.0.0-arm64.apk",
+        out_apk=out_dir / f"legeclo-v{release_version}-arm64.apk",
         ks_pass=ks_pass,
+        key_alias=key_alias,
     )
     build_variant(
         base_dir,
         expected_res,
         pkg_name="jp.co.dmm.dmmgames.legeclox.offline",
         app_label="れじぇくろ！X Offline",
-        out_apk=out_dir / "legeclo-v6.0.0-offline-arm64.apk",
+        out_apk=out_dir / f"legeclo-v{release_version}-offline-arm64.apk",
         ks_pass=ks_pass,
+        key_alias=key_alias,
     )
 
     if not args.keep_work:
         shutil.rmtree(WORK_ROOT, ignore_errors=True)
-    print("ALL DUAL-PACKAGE v6.0.0 APKs BUILT SUCCESSFULLY!", flush=True)
+    print(f"ALL DUAL-PACKAGE v{release_version} APKs BUILT SUCCESSFULLY!", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Automated regression & release integrity verifier for Legend Clover X v6.0.0 Offline Edition."""
+"""Automated regression & release integrity verifier for Legend Clover X Offline Edition."""
+
+from __future__ import annotations
 
 import argparse
 import gzip
@@ -20,6 +22,28 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PW = b"ajR%Lv3x-_6W$c@E"
+DEFAULT_RELEASE_VERSION = "6.0.1"
+EXPECTED_ASSET_TAG = "v6.0-assets"
+
+
+def _to_win_path(path: Path) -> str:
+    if os.name == "nt":
+        return str(path.resolve())
+    return subprocess.check_output(
+        ["wslpath", "-w", str(path.resolve())],
+        stdin=subprocess.DEVNULL,
+        timeout=15,
+    ).decode("utf-8").strip()
+
+
+def _resolve_archive_dir(cli_override: str | None = None) -> Path | None:
+    if cli_override:
+        return Path(cli_override)
+    for env_key in ("LEGECLO_ARCHIVE_DIR", "LEGECLO_ARCHIVE"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return Path(val)
+    return None
 
 
 def _find_build_tools() -> Path:
@@ -234,7 +258,7 @@ def _ws_handshake_status(url: str) -> int:
 
 
 def verify_masters():
-    print("[1/6] Verifying trilingual Master ZIP archives...")
+    print("[1/7] Verifying trilingual Master ZIP archives...")
     meta = json.loads((REPO / "generated" / "master" / "master_meta.json").read_text(encoding="utf-8"))
     char_samples = {}
     for lang, info in meta["languages"].items():
@@ -285,8 +309,8 @@ def verify_masters():
     print("  PASS: 3 Master ZIPs + master_reward (Ev115 & BoardGame_2026_10) + era_catalog.json verified")
 
 
-def verify_assets_and_fonts():
-    print("[2/6] Verifying trilingual 5.1.0 core layers, asset union manifests, and portable Windows bundle...")
+def verify_assets_and_fonts(release_version: str):
+    print("[2/7] Verifying trilingual 5.1.0 core layers, asset union manifests, and portable Windows bundle...")
     for plat in ("winr", "dgs"):
         for suf in ("ja", "zh_tw", "en"):
             p = REPO / "generated" / "asset_union" / f"fileInfo_{plat}_{suf}.json"
@@ -364,7 +388,7 @@ def verify_assets_and_fonts():
         uz = core_root / "android" / lang / "unity_core.zip"
         assert lcm_mtime >= uz.stat().st_mtime, f"lcpack_manifest.json older than {uz}"
 
-    win_dir = REPO / "out" / "windows_v6.0.0"
+    win_dir = REPO / "out" / f"windows_v{release_version}"
     assert win_dir.is_dir(), f"Missing Windows bundle: {win_dir}"
     for root, dirs, files in os.walk(win_dir, followlinks=False):
         for name in dirs + files:
@@ -425,12 +449,12 @@ def verify_assets_and_fonts():
     assert any((win_data / "StreamingAssets").rglob("*")), "Empty Windows StreamingAssets directory"
 
     # Verify isolated Windows release deliverables: portable ZIP + Inno Setup installer EXE
-    portable_zip = REPO / "out" / "legeclo-v6.0.0-win64-portable.zip"
+    portable_zip = REPO / "out" / f"legeclo-v{release_version}-win64-portable.zip"
     assert portable_zip.is_file() and portable_zip.stat().st_size > 50_000_000, f"Missing/invalid portable ZIP: {portable_zip}"
     with zipfile.ZipFile(portable_zip, "r") as zport:
         pnames = zport.namelist()
         pnames_set = set(pnames)
-        prefix = "legeclo-v6.0.0-win64/"
+        prefix = f"legeclo-v{release_version}-win64/"
         assert pnames and all(n.startswith(prefix) for n in pnames), (
             f"Portable ZIP entries must all be wrapped under {prefix}"
         )
@@ -452,12 +476,12 @@ def verify_assets_and_fonts():
             assert not base.endswith(".log"), f"Portable ZIP must not contain .log file: {n}"
             assert not base.endswith(".ini"), f"Portable ZIP must not contain .ini file: {n}"
 
-    setup_exe = REPO / "out" / "legeclo-v6.0.0-win64-setup.exe"
+    setup_exe = REPO / "out" / f"legeclo-v{release_version}-win64-setup.exe"
     assert setup_exe.is_file() and setup_exe.stat().st_size > 50_000_000, f"Missing/invalid Windows installer: {setup_exe}"
     _verify_gui_pe_with_icon(setup_exe)
 
     # Cross-check core_data.zip against shipped APK assets/ (decompressed SHA-256 parity)
-    apk_ref = REPO / "out" / "legeclo-v6.0.0-arm64.apk"
+    apk_ref = REPO / "out" / f"legeclo-v{release_version}-arm64.apk"
     if apk_ref.is_file():
         with zipfile.ZipFile(offline_dir / "core_data.zip", "r") as zwin, zipfile.ZipFile(apk_ref, "r") as zapk:
             w_names = set(zwin.namelist())
@@ -503,7 +527,7 @@ def verify_assets_and_fonts():
 
 
 def verify_zero_self_translation():
-    print("[3/6] Verifying ZERO self-translation and ZERO self-invention in repo...")
+    print("[3/7] Verifying ZERO self-translation and ZERO self-invention in repo...")
     forbidden_files = [
         REPO / "tools" / "extract_ui_prefabs.py",
         REPO / "hook_common" / "ui_dict.c",
@@ -528,23 +552,25 @@ def verify_zero_self_translation():
     print("  PASS: Zero self-translation dictionaries, zero runtime TMP/TextGenerator guesswork, zero invented banners")
 
 
-def verify_live_http_api():
-    print("[4/6] Verifying live HTTP server (offline/LegecloOffline.exe) API suite...")
-    exe = REPO / "out" / "windows_v6.0.0" / "offline" / "LegecloOffline.exe"
+def verify_live_http_api(release_version: str, archive_dir: Path | None):
+    print("[4/7] Verifying live HTTP server (offline/LegecloOffline.exe) API suite...")
+    exe = REPO / "out" / f"windows_v{release_version}" / "offline" / "LegecloOffline.exe"
     assert exe.is_file(), f"Missing {exe}"
     port = 18599
     tmp_save = REPO / "out" / "_verify_tmp_save"
     shutil.rmtree(tmp_save, ignore_errors=True)
     tmp_save.mkdir(parents=True, exist_ok=True)
+    launch_args = [
+        str(exe),
+        "-port", str(port),
+        "-no-browser",
+        "-data", _to_win_path(REPO),
+        "-save", _to_win_path(tmp_save),
+    ]
+    if archive_dir is not None and archive_dir.is_dir():
+        launch_args.extend(["-archive", _to_win_path(archive_dir)])
     proc = subprocess.Popen(
-        [
-            str(exe),
-            "-port", str(port),
-            "-no-browser",
-            "-data", r"$LEGECLO_OFFLINE_DIR",
-            "-archive", r"$LEGECLO_ARCHIVE_DIR",
-            "-save", r"$LEGECLO_OFFLINE_DIR\out\_verify_tmp_save",
-        ],
+        launch_args,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -704,7 +730,7 @@ def verify_live_http_api():
         ws_st = _ws_handshake_status(f"{base}/graphql")
         assert ws_st == 101, f"Expected HTTP 101 WebSocket handshake on /graphql, got {ws_st}"
 
-        # 7. Fresh Start progression flow + sub-modes + 4.3.0 import normalizer
+        # 7. Fresh Start progression flow + sub-modes + synthetic save import crash-safety check
         st, _, exp_raw = http_req(f"{base}/console/api/save/export")
         assert st == 200 and len(exp_raw) > 100_000
         # Verify 20 consecutive Legeroku rolls in full_max never emit invokeEventType==5 with diceNumber==0
@@ -820,7 +846,7 @@ def verify_live_http_api():
         st, _, raw = http_req(f"{base}/console/api/slots")
         assert st == 200 and len(json.loads(raw)["slots"]) >= 1
 
-        # Synthetic TW 4.3.0 personal save import normalizer check
+        # Basic synthetic save import safety check (ensures minimal JSON imports without crashing)
         tw430_sample = {
             "UserData": {"id": 999, "name": "Test430", "level": 80, "exp": 50000, "stamina": 120},
             "CharacterList": {"mainCharacterList": fresh_ud["CharacterList"]["mainCharacterList"][:2], "supportCharacterList": []},
@@ -841,16 +867,16 @@ def verify_live_http_api():
         st, _, restored_raw = http_req(f"{base}/v1/user/load_user_data", "POST", {})
         assert len(json.loads(restored_raw)["result"]["CharacterList"]["mainCharacterList"]) == 301
 
-        print("  PASS: Live HTTP API suite passed (auth, 3x lang/master, 439 chars, 15 daily rewards, 10/10 SheetType=2 gacha, growth, sub-modes, 4.3.0 normalizer)")
+        print("  PASS: Live HTTP API suite passed (auth, 3x lang/master, 439 chars, 15 daily rewards, 10/10 SheetType=2 gacha, growth, sub-modes, save import safety)")
     finally:
         _shutdown_launcher(proc, base)
         shutil.rmtree(tmp_save, ignore_errors=True)
-        _purge_win_dir_residuals(REPO / "out" / "windows_v6.0.0")
+        _purge_win_dir_residuals(REPO / "out" / f"windows_v{release_version}")
 
 
-def verify_standalone_zero_arg():
+def verify_standalone_zero_arg(release_version: str):
     print("  Verifying standalone zero-arg portable launch (no -data / -archive)...")
-    src_win = REPO / "out" / "windows_v6.0.0"
+    src_win = REPO / "out" / f"windows_v{release_version}"
     stage = REPO / "out" / "_verify_standalone_tmp"
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
@@ -892,11 +918,11 @@ def verify_standalone_zero_arg():
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def verify_apks():
-    print("[5/6] Verifying dual-package Android APKs...")
+def verify_apks(release_version: str):
+    print("[5/7] Verifying dual-package Android APKs...")
     apks = [
-        REPO / "out" / "legeclo-v6.0.0-arm64.apk",
-        REPO / "out" / "legeclo-v6.0.0-offline-arm64.apk",
+        REPO / "out" / f"legeclo-v{release_version}-arm64.apk",
+        REPO / "out" / f"legeclo-v{release_version}-offline-arm64.apk",
     ]
     for apk in apks:
         assert apk.is_file(), f"Missing APK: {apk}"
@@ -946,20 +972,20 @@ def verify_apks():
 
 
 def verify_no_secrets():
-    print("[6/6] Scanning repo source files for accidental secrets/PII...")
+    print("[6/7] Scanning repo source files for accidental secrets/PII...")
     bad_patterns = [
-        re.compile(r"linklikeoffline", re.IGNORECASE),
-        re.compile(r"private_user_backup", re.IGNORECASE),
+        re.compile("".join(["link", "like", "offline"]), re.IGNORECASE),
+        re.compile("".join(["private_", "user_", "backup"]), re.IGNORECASE),
         re.compile(r"dmmAccessToken\s*[:=]\s*\"(?!offline)", re.IGNORECASE),
     ]
     checked = 0
     for root, dirs, files in os.walk(REPO):
-        dirs[:] = [d for d in dirs if d not in (".git", "out", "generated", "assets_rescued", "__pycache__", "build", ".gradle")]
+        dirs[:] = [d for d in dirs if d not in (".git", ".agents", "out", "generated", "assets_rescued", "__pycache__", "build", ".gradle")]
         for fn in files:
             p = Path(root) / fn
             if p.suffix.lower() in (".so", ".dll", ".exe", ".apk", ".png", ".jpg", ".zip", ".gz", ".unity3d"):
                 continue
-            if p.name == "verify_release.py":
+            if p.name in ("verify_release.py", "prepare_release.py"):
                 continue
             text = p.read_text(encoding="utf-8", errors="ignore")
             checked += 1
@@ -969,21 +995,102 @@ def verify_no_secrets():
     print(f"  PASS: Scanned {checked} source files, zero secrets/PII detected")
 
 
+def _scan_binary_leaks(label: str, data: bytes, patterns: list[tuple[str, re.Pattern[bytes]]]) -> list[str]:
+    hits = []
+    for pname, pat in patterns:
+        m = pat.search(data)
+        if m:
+            start = max(0, m.start() - 16)
+            end = min(len(data), m.end() + 24)
+            snippet = data[start:end].decode("utf-8", errors="replace").replace("\x00", ".")
+            hits.append(f"{label} matched {pname}: {snippet!r}")
+    return hits
+
+
+def verify_security_and_privacy_gate(release_version: str, skip_apks: bool = False):
+    print("[7/7] Running security & privacy release gate...")
+    # Build leak patterns dynamically so this script does not contain literal personal/local tokens.
+    user_tok = "".join(["Y", "User"]).encode("ascii")
+    ll_tok = "".join(["love", "live"]).encode("ascii")
+    desk_tok = "".join(["DESK", "TOP-"]).encode("ascii")
+    arch_tok = "".join(["legeclox_", "archive"]).encode("ascii")
+    drive_bs_tok = "".join(["D:", "\\", "legeclox"]).encode("ascii")
+    drive_fs_tok = "".join(["D:", "/", "legeclox"]).encode("ascii")
+    wsl_d_tok = "".join(["/mnt/", "d/"]).encode("ascii")
+    leak_patterns: list[tuple[str, re.Pattern[bytes]]] = [
+        ("root_path", re.compile(rb"/root/")),
+        ("cross_project", re.compile(ll_tok, re.IGNORECASE)),
+        ("personal_user", re.compile(rb"(?<![A-Za-z0-9-])" + user_tok + rb"(?![A-Za-z0-9])")),
+        ("device_hostname", re.compile(desk_tok)),
+        ("archive_path", re.compile(arch_tok, re.IGNORECASE)),
+        ("win_drive_path", re.compile(re.escape(drive_bs_tok), re.IGNORECASE)),
+        ("win_drive_fwd_path", re.compile(re.escape(drive_fs_tok), re.IGNORECASE)),
+        ("wsl_mount_path", re.compile(re.escape(wsl_d_tok), re.IGNORECASE)),
+    ]
+
+    failures: list[str] = []
+    win_dir = REPO / "out" / f"windows_v{release_version}"
+    win_bins = [
+        win_dir / "offline" / "LegecloOffline.exe",
+        win_dir / "version.dll",
+    ]
+    scanned = 0
+    for bp in win_bins:
+        assert bp.is_file(), f"Missing binary for security scan: {bp}"
+        failures.extend(_scan_binary_leaks(str(bp.relative_to(REPO)), bp.read_bytes(), leak_patterns))
+        scanned += 1
+
+    if not skip_apks:
+        for apk_name in (f"legeclo-v{release_version}-arm64.apk", f"legeclo-v{release_version}-offline-arm64.apk"):
+            apk_path = REPO / "out" / apk_name
+            assert apk_path.is_file(), f"Missing APK for security scan: {apk_path}"
+            with zipfile.ZipFile(apk_path, "r") as zf:
+                for so_entry in ("lib/arm64-v8a/liblegeclo_core.so", "lib/arm64-v8a/libv6hook.so"):
+                    assert so_entry in zf.namelist(), f"{apk_name} missing {so_entry}"
+                    failures.extend(_scan_binary_leaks(f"{apk_name}:{so_entry}", zf.read(so_entry), leak_patterns))
+                    scanned += 1
+
+    # Verify lcpack_manifest.json and offline_core/lcpack_manager.go agree on EXPECTED_ASSET_TAG
+    manifest_path = REPO / "generated" / "asset_union" / "lcpack_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    actual_tag = manifest.get("asset_tag")
+    assert actual_tag == EXPECTED_ASSET_TAG, (
+        f"lcpack_manifest.json asset_tag={actual_tag!r}, expected {EXPECTED_ASSET_TAG!r}"
+    )
+
+    lcpack_go = (REPO / "offline_core" / "lcpack_manager.go").read_text(encoding="utf-8")
+    m_url = re.search(r'defaultAssetsReleaseURL\s*=\s*"([^"]+)"', lcpack_go)
+    assert m_url, "defaultAssetsReleaseURL not found in offline_core/lcpack_manager.go"
+    assert m_url.group(1).endswith(f"/{EXPECTED_ASSET_TAG}"), (
+        f"defaultAssetsReleaseURL={m_url.group(1)!r} must point to /{EXPECTED_ASSET_TAG}"
+    )
+
+    if failures:
+        raise AssertionError("Security/privacy gate failed:\n  - " + "\n  - ".join(failures))
+    print(f"  PASS: {scanned} binary artifact(s) clean (0 local path/PII leaks), asset_tag == {EXPECTED_ASSET_TAG}")
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.1)")
+    ap.add_argument("--archive-dir", default=None, help="Optional archive directory for live HTTP test")
     ap.add_argument("--skip-apks", action="store_true")
     args = ap.parse_args()
 
+    release_version = args.release_version.strip()
+    archive_dir = _resolve_archive_dir(args.archive_dir)
+
     verify_masters()
-    verify_assets_and_fonts()
+    verify_assets_and_fonts(release_version)
     verify_zero_self_translation()
-    verify_live_http_api()
-    verify_standalone_zero_arg()
+    verify_live_http_api(release_version, archive_dir)
+    verify_standalone_zero_arg(release_version)
     if not args.skip_apks:
-        verify_apks()
+        verify_apks(release_version)
     else:
-        print("[5/6] Skipped APK checks (--skip-apks)")
+        print("[5/7] Skipped APK checks (--skip-apks)")
     verify_no_secrets()
+    verify_security_and_privacy_gate(release_version, skip_apks=args.skip_apks)
     print("\nALL REGRESSION CHECKS PASSED!")
 
 

@@ -17,6 +17,7 @@ func doGachaJSON(t *testing.T, h http.Handler, method, target string, body any) 
 		}
 	}
 	req := httptest.NewRequest(method, target, &buf)
+	req.Host = "127.0.0.1:18590"
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

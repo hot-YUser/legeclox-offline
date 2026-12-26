@@ -4466,12 +4466,48 @@ func (gs *GameState) handleSubModes(w http.ResponseWriter, r *http.Request, p st
 	gs.addLog(r.Method, "/v1/"+p, 200)
 }
 
-// normalizeImportedSave upgrades older TW 4.3.0 / EN 4.3.0 personal saves to 5.1.0 schema cleanly.
-func (gs *GameState) normalizeImportedSaveLocked(parsed map[string]any) map[string]any {
-	return gs.normalizeImportedSaveForModeLocked(parsed, gs.activeSlotModeLocked())
+// refreshSaveSessionFieldsLocked updates login timestamps, clears deleted flag,
+// and keeps untranslated default player names aligned with the active language.
+func (gs *GameState) refreshSaveSessionFieldsLocked(res map[string]any) {
+	if res == nil {
+		return
+	}
+	if ud, ok := res["UserData"].(map[string]any); ok {
+		nowTime := time.Now()
+		now := nowTime.Unix()
+		ud["loginTime"] = now
+		ud["lastStaminaRecoverUnixTime"] = now
+		ud["lastLoginTime"] = formatLastLoginJST(nowTime)
+		if ud["isDeleted"] == true {
+			ud["isDeleted"] = false
+		}
+		custom, _ := res["offline_custom_player_name"].(bool)
+		if !custom && isDefaultPlayerName(strField(ud, "name")) {
+			ud["name"] = defaultNameForLang(gs.Cfg.Language)
+		}
+	}
 }
 
-func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, slotMode string) map[string]any {
+// ensureAllOwnedInitialSkillsLocked ensures every owned character carries its official InitialSkillId in SetSkillList.
+func (gs *GameState) ensureAllOwnedInitialSkillsLocked(res map[string]any) {
+	if cl, ok := res["CharacterList"].(map[string]any); ok && cl != nil {
+		for _, ck := range []string{"mainCharacterList", "supportCharacterList"} {
+			if arr, ok2 := cl[ck].([]any); ok2 {
+				for _, it := range arr {
+					if ch, ok3 := it.(map[string]any); ok3 {
+						if cid := strField(ch, "master_character_id"); cid != "" {
+							gs.ensureInitialSkillsLocked(cid)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// sanitizeImportedSaveLocked fills missing structural defaults in externally imported JSON saves
+// so Unity client deserialization does not encounter null fields or invalid timestamps.
+func (gs *GameState) sanitizeImportedSaveLocked(parsed map[string]any) map[string]any {
 	res, ok := parsed["result"].(map[string]any)
 	if !ok || res == nil {
 		res = parsed
@@ -4496,72 +4532,11 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 		"hard_skip_count":              0,
 		"hard_assault_skip_count":      5,
 	})
-	// Migrate legacy wrong SubQuestSkipFilter field names, int values & poisoned 1-based [1,2,3,4] chapter_selections
-	if sqf, ok := res["SubQuestSkipFilter"].(map[string]any); ok && sqf != nil {
-		if arr, ok2 := sqf["chapter_selections"].([]any); ok2 && len(arr) == 4 &&
-			toInt(arr[0], -1) == 1 && toInt(arr[1], -1) == 2 && toInt(arr[2], -1) == 3 && toInt(arr[3], -1) == 4 {
-			sqf["chapter_selections"] = []any{}
-		}
-		if _, hasNew := sqf["item_tool_stamina_enabled_r"]; !hasNew {
-			if old, ok2 := sqf["item_tool_stamina_r_enabled"]; ok2 {
-				sqf["item_tool_stamina_enabled_r"] = boolFromAny(old, true)
-			} else {
-				sqf["item_tool_stamina_enabled_r"] = true
-			}
-		}
-		if _, hasNew := sqf["item_tool_stamina_enabled_sr"]; !hasNew {
-			if old, ok2 := sqf["item_tool_stamina_sr_enabled"]; ok2 {
-				sqf["item_tool_stamina_enabled_sr"] = boolFromAny(old, true)
-			} else {
-				sqf["item_tool_stamina_enabled_sr"] = true
-			}
-		}
-		delete(sqf, "item_tool_stamina_r_enabled")
-		delete(sqf, "item_tool_stamina_sr_enabled")
-	}
-	// Strip unimplemented LegendMastery Group 3 / Node 40 placeholder lock node (EffectID 999999999)
-	// to prevent official LegendMasteryPageBehaviour.OnUpdateState() FirstOrDefault()==0 NRE.
-	if lm, ok := res["legend_mastery_list"].(map[string]any); ok && lm != nil {
-		if arr, ok := lm["legend_enhance_info_list"].([]any); ok {
-			kept := make([]any, 0, len(arr))
-			for _, it := range arr {
-				if em, ok := it.(map[string]any); ok {
-					if toInt(em["legend_mastery_group_id"], 0) == 3 && toInt(em["legend_mastery_node_id"], 0) == 40 {
-						continue
-					}
-				}
-				kept = append(kept, it)
-			}
-			lm["legend_enhance_info_list"] = kept
-		}
-	}
-	// Auto-repair FavoriteUserCharacter if corrupted into a map object by legacy character/favorite handler
-	switch fv := res["FavoriteUserCharacter"].(type) {
-	case []any:
-		// valid
-	case map[string]any:
-		if cid := strField(fv, "master_character_id", "characterId"); cid != "" {
-			res["FavoriteUserCharacter"] = []any{cid}
-		} else {
-			res["FavoriteUserCharacter"] = []any{}
-		}
-	default:
+	if _, ok := res["FavoriteUserCharacter"].([]any); !ok {
 		res["FavoriteUserCharacter"] = []any{}
 	}
-	// Ensure MonthlyPurchased is an object (not legacy []) and UserAssetBoxGachaGroupList is [] (not null)
 	if _, ok := res["MonthlyPurchased"].(map[string]any); !ok {
 		res["MonthlyPurchased"] = map[string]any{"ageType": 0, "amount": 0}
-	}
-	// Reset persisted SelectPick re-selection counters on save load so existing saves immediately
-	// unlock unlimited re-selection (paired with select_reset_limit=999 and runtime wrap-around).
-	if spArr, ok := res["UserAssetSelectPickCharacterList"].([]any); ok {
-		for _, it := range spArr {
-			if m, ok2 := it.(map[string]any); ok2 {
-				if toInt(m["select_pick_reset_count"], 0) != 0 {
-					m["select_pick_reset_count"] = 0
-				}
-			}
-		}
 	}
 	setDef("UserAssetBoxGachaGroupList", []any{})
 	setDef("xgHttpStatus", 200)
@@ -4601,25 +4576,26 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 	setDef("userQuestTreasureBox", []any{})
 	setDef("SetSkillList", []any{})
 
-	// Backfill all_character_max_status_list / all_equipment_max_status_list from 5.1.0 seed if missing
+	// Backfill encyclopedia max status arrays from seed if absent in imported JSON
 	if res["all_character_max_status_list"] == nil || res["all_equipment_max_status_list"] == nil {
-		if b, err := gs.CoreFS.ReadFile("seed", "full_max_user_data.json"); err == nil {
-			var seed map[string]any
-			if json.Unmarshal(b, &seed) == nil {
-				if sr, ok := seed["result"].(map[string]any); ok {
-					if res["all_character_max_status_list"] == nil && sr["all_character_max_status_list"] != nil {
-						res["all_character_max_status_list"] = sr["all_character_max_status_list"]
-					}
-					if res["all_equipment_max_status_list"] == nil && sr["all_equipment_max_status_list"] != nil {
-						res["all_equipment_max_status_list"] = sr["all_equipment_max_status_list"]
+		if gs.CoreFS != nil {
+			if b, err := gs.CoreFS.ReadFile("seed", "full_max_user_data.json"); err == nil {
+				var seed map[string]any
+				if json.Unmarshal(b, &seed) == nil {
+					if sr, ok := seed["result"].(map[string]any); ok {
+						if res["all_character_max_status_list"] == nil && sr["all_character_max_status_list"] != nil {
+							res["all_character_max_status_list"] = sr["all_character_max_status_list"]
+						}
+						if res["all_equipment_max_status_list"] == nil && sr["all_equipment_max_status_list"] != nil {
+							res["all_equipment_max_status_list"] = sr["all_equipment_max_status_list"]
+						}
 					}
 				}
 			}
 		}
 	}
 
-	// Sanitize ticket/dice expired_at so GachaPageBehaviour.Setup() Int64.Parse never fails,
-	// and cap Legeroku dice at 9999 ("9,999") so the 5-char counter never wraps in UI.
+	// Ensure ticket/dice expired_at is valid Int64 and cap Legeroku dice at 9999 so UI counters never wrap.
 	if il, ok := res["ItemList"].(map[string]any); ok {
 		if arr, ok := il["AllItemList"].([]any); ok {
 			for _, it := range arr {
@@ -4638,248 +4614,15 @@ func (gs *GameState) normalizeImportedSaveForModeLocked(parsed map[string]any, s
 		}
 	}
 
-	// Auto-repair legacy UserMyPageBackgroundList saves:
-	// - Empty bgm_id is the official default (per-tab BGM); ["Item_MyPageBGM_0000"] locks all tabs to bgm_page_0002.
-	// - Strip "none" sent by older clients / SaveMyPageBgmItemIdList.
-	// - Run one-time migration for legacy hardcoded ["Item_MyPageBGM_0000"] unless the user explicitly chose a BGM.
-	// - Backfill default background if background_id/still_id/story_id are all empty (e.g. wiped by older change_mypage_background).
-	if bgMap, ok := res["UserMyPageBackgroundList"].(map[string]any); ok {
-		if bgms, ok := bgMap["bgm_id"].([]any); ok {
-			if len(bgms) > 10 {
-				bgMap["bgm_id"] = []any{}
-			} else if cleaned, provided := sanitizeMyPageIDList(bgms); provided {
-				bgMap["bgm_id"] = cleaned
-			}
-		}
-		if res["offline_bgm_default_migrated"] != true && res["offline_user_chose_bgm"] != true {
-			if bgms, ok := bgMap["bgm_id"].([]any); ok && len(bgms) == 1 && bgms[0] == "Item_MyPageBGM_0000" {
-				bgMap["bgm_id"] = []any{}
-			}
-			res["offline_bgm_default_migrated"] = true
-		}
-		if bgs, ok := bgMap["background_id"].([]any); ok && len(bgs) > 10 {
-			bgMap["background_id"] = []any{"Item_MyPageBackground_0000"}
-		}
-		if !hasNonEmptyMyPageID(bgMap["background_id"]) && !hasNonEmptyMyPageID(bgMap["still_id"]) && !hasNonEmptyMyPageID(bgMap["story_id"]) {
-			bgMap["background_id"] = []any{"Item_MyPageBackground_0000"}
-		}
-	}
+	gs.refreshSaveSessionFieldsLocked(res)
 
-	if ud, ok := res["UserData"].(map[string]any); ok {
-		nowTime := time.Now()
-		now := nowTime.Unix()
-		ud["loginTime"] = now
-		ud["lastStaminaRecoverUnixTime"] = now
-		ud["lastLoginTime"] = formatLastLoginJST(nowTime)
-		if ud["isDeleted"] == true {
-			ud["isDeleted"] = false
-		}
-		custom, _ := res["offline_custom_player_name"].(bool)
-		if !custom && isDefaultPlayerName(strField(ud, "name")) {
-			ud["name"] = defaultNameForLang(gs.Cfg.Language)
-		}
-	}
-
-	// Auto-upgrade existing full_max saves to true JP 5.1.0 progression caps AND backfill completed missions / shop services
-	// so top-left MyPage entrances stay visible with 0 red dots without wiping existing saves:
-	if normalizeSlotMode(slotMode) == "full_max" {
-		needSeedBackfill := false
-		needLimitedRefresh := false
-		needQuestRewardBackfill := false
-		for _, k := range []string{"MissionProgressList", "limited_mission_progress_list", "mission_total_reward_list", "shop_service_available_list"} {
-			if arr, ok := res[k].([]any); !ok || len(arr) == 0 {
-				needSeedBackfill = true
-				break
-			}
-		}
-		// Detect legacy full_max saves missing SubQuest/MainQuest stars, trials, or secret treasure boxes
-		subAchCnt, subTriCnt, subBoxCnt, mainBoxCnt := 0, 0, 0, 0
-		if arr, ok := res["AchievementList"].([]any); ok {
-			for _, it := range arr {
-				if m, ok2 := it.(map[string]any); ok2 && toInt(m["quest_type"], 0) == 2 {
-					subAchCnt++
-				}
-			}
-		}
-		if arr, ok := res["TrialList"].([]any); ok {
-			for _, it := range arr {
-				if m, ok2 := it.(map[string]any); ok2 && toInt(m["quest_type"], 0) == 2 {
-					subTriCnt++
-				}
-			}
-		}
-		if arr, ok := res["userQuestTreasureBox"].([]any); ok {
-			for _, it := range arr {
-				if m, ok2 := it.(map[string]any); ok2 {
-					switch toInt(m["quest_type"], 0) {
-					case 1:
-						mainBoxCnt++
-					case 2:
-						subBoxCnt++
-					}
-				}
-			}
-		}
-		if subAchCnt < 504 || subTriCnt < 336 || subBoxCnt < 120 || mainBoxCnt < 109 {
-			needQuestRewardBackfill = true
-		}
-		// Detect legacy limited_mission_progress_list with string group_id or numeric start_at
-		if lmArr, ok := res["limited_mission_progress_list"].([]any); ok && len(lmArr) > 0 {
-			if m0, ok2 := lmArr[0].(map[string]any); ok2 {
-				if _, isStrGid := m0["group_id"].(string); isStrGid {
-					needLimitedRefresh = true
-				}
-				if _, isStrStart := m0["start_at"].(string); !isStrStart {
-					needLimitedRefresh = true
-				}
-			}
-		}
-		if needSeedBackfill || needLimitedRefresh || needQuestRewardBackfill {
-			if b, err := gs.CoreFS.ReadFile("seed", "full_max_user_data.json"); err == nil {
-				var seed map[string]any
-				if json.Unmarshal(b, &seed) == nil {
-					if sr, ok := seed["result"].(map[string]any); ok {
-						for _, k := range []string{"MissionProgressList", "limited_mission_progress_list", "mission_total_reward_list", "shop_service_available_list"} {
-							arr, ok := res[k].([]any)
-							if (!ok || len(arr) == 0) || (k == "limited_mission_progress_list" && needLimitedRefresh) {
-								if sv, ok2 := sr[k]; ok2 && sv != nil {
-									res[k] = sv
-								}
-							}
-						}
-						if needQuestRewardBackfill {
-							for _, k := range []string{"AchievementList", "TrialList", "userQuestTreasureBox"} {
-								if sv, ok2 := sr[k].([]any); ok2 && len(sv) > 0 {
-									res[k] = deepCloneAny(sv)
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		// Auto-fix BeginnerMission_* MissionType=3 (official IL2CPP _userMissionBeginnerDictionary key)
-		if mpArr, ok := res["MissionProgressList"].([]any); ok {
-			for _, it := range mpArr {
-				if mm, ok := it.(map[string]any); ok {
-					if mid, _ := mm["MissionId"].(string); strings.HasPrefix(mid, "BeginnerMission_") {
-						mm["MissionType"] = 3
-					}
-				}
-			}
-		}
-		if cl, ok := res["CharacterList"].(map[string]any); ok {
-			for _, key := range []string{"mainCharacterList", "supportCharacterList"} {
-				if arr, ok := cl[key].([]any); ok {
-					for _, it := range arr {
-						if ch, ok := it.(map[string]any); ok {
-							if toInt(ch["level"], 1) >= 120 && toInt(ch["class_level"], 0) < 4 {
-								ch["class_level"] = 4
-							}
-						}
-					}
-				}
-			}
-		}
-		if mb, ok := res["memory_book"].(map[string]any); ok {
-			if arr, ok := mb["memory_book_node_list"].([]any); ok {
-				for _, it := range arr {
-					if m, ok := it.(map[string]any); ok && toInt(m["level"], 0) < 10 {
-						m["level"] = 10
-					}
-				}
-			}
-		}
-		if il, ok := res["ItemList"].(map[string]any); ok {
-			if arr, ok := il["amulet_list"].([]any); ok {
-				for _, it := range arr {
-					if am, ok := it.(map[string]any); ok {
-						if toInt(am["max_level"], 0) < 50 {
-							am["max_level"] = 50
-						}
-						if toInt(am["current_level"], 0) < 50 {
-							am["current_level"] = 50
-						}
-						if toInt(am["max_exp"], 0) < 50000 {
-							am["max_exp"] = 50000
-							am["current_exp"] = 50000
-						}
-					}
-				}
-			}
-			if arr, ok := il["EquipmentList"].([]any); ok {
-				for _, it := range arr {
-					if eq, ok := it.(map[string]any); ok {
-						if toInt(eq["MaxLevel"], 0) < 50 {
-							eq["MaxLevel"] = 50
-						}
-						if toInt(eq["CurrentLevel"], 0) < 50 {
-							eq["CurrentLevel"] = 50
-						}
-						if toInt(eq["MaxExp"], 0) < 50000 {
-							eq["MaxExp"] = 50000
-							eq["CurrentExp"] = 50000
-						}
-					}
-				}
-			}
-		}
-	} else if normalizeSlotMode(slotMode) == "part1_clear" {
-		// Losslessly backfill stars/trials/secret boxes for legacy part1_clear saves that cleared Sub Ch 1-6 without rewards
-		hasClearedSub1 := false
-		if uqs, ok := res["UserQuestList"].([]any); ok {
-			for _, it := range uqs {
-				if m, ok2 := it.(map[string]any); ok2 && strField(m, "MasterQuestId") == "Sub_01_01_Normal_b" && toInt(m["TotalClearCount"], 0) > 0 {
-					hasClearedSub1 = true
-					break
-				}
-			}
-		}
-		hasSubAch := false
-		if arr, ok := res["AchievementList"].([]any); ok {
-			for _, it := range arr {
-				if m, ok2 := it.(map[string]any); ok2 && toInt(m["quest_type"], 0) == 2 {
-					hasSubAch = true
-					break
-				}
-			}
-		}
-		if hasClearedSub1 && !hasSubAch {
-			if b, err := gs.CoreFS.ReadFile("seed", "full_max_user_data.json"); err == nil {
-				var seed map[string]any
-				if json.Unmarshal(b, &seed) == nil {
-					if sr, ok := seed["result"].(map[string]any); ok {
-						if sv, ok2 := sr["AchievementList"].([]any); ok2 && len(sv) > 0 {
-							syncQuestRewardsForClearedQuests(res, sr, map[int]bool{1: true, questTypeSub: true})
-						}
-					}
-				}
-			}
-		}
-	}
 	if _, ok := res["preset_list"]; ok {
 		res["preset_list"] = sanitizePresetList(res["preset_list"])
 	}
-	// Always ensure master_rank_data carries the complete 20-jewel + 181-cost contract
-	// (prevents CharacterPageTopBehaviour.Setup() L299 NullReferenceException & stuck header resource bar).
-	gs.healMasterRankDataLocked(res)
-	// Losslessly upgrade legacy rough-multiplier saves to exact JP 5.1.0 official StatusList
-	gs.migrateSaveStatusFormulaLocked(res)
-	// Ensure owned characters all carry their official InitialSkillId in SetSkillList
 	if cl, ok := res["CharacterList"].(map[string]any); ok && cl != nil {
 		prevUD := gs.UserData
 		gs.UserData = parsed
-		for _, ck := range []string{"mainCharacterList", "supportCharacterList"} {
-			if arr, ok2 := cl[ck].([]any); ok2 {
-				for _, it := range arr {
-					if ch, ok3 := it.(map[string]any); ok3 {
-						if cid := strField(ch, "master_character_id"); cid != "" {
-							gs.ensureInitialSkillsLocked(cid)
-						}
-					}
-				}
-			}
-		}
+		gs.ensureAllOwnedInitialSkillsLocked(res)
 		gs.enforceInfiniteCapsLocked()
 		gs.UserData = prevUD
 	}

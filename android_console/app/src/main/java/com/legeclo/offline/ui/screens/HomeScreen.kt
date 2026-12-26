@@ -11,8 +11,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -63,6 +65,7 @@ fun HomeScreen(
     val st = uiState.status
     val activeSlot = st.slots.firstOrNull { it.active } ?: st.slots.firstOrNull()
     val isDownloading = st.packs.state == "downloading" || st.packs.state == "extracting"
+    val hasPackError = st.packs.state == "error" && st.packs.error.isNotBlank()
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -80,12 +83,19 @@ fun HomeScreen(
                     onCancel = { onAction(ConsoleAction.CancelPackDownload) },
                 )
             }
-        } else if (st.hasStoragePermission && st.coreReady && !st.assetsBaseReady) {
-            item(key = "missing") {
-                MissingAssetsCard(
-                    uiState = uiState,
-                    onDownload = { onAction(ConsoleAction.StartPackDownload(it)) },
-                )
+        } else {
+            if (hasPackError) {
+                item(key = "pack_error") {
+                    PackDownloadErrorCard(uiState = uiState, packs = st.packs)
+                }
+            }
+            if (st.hasStoragePermission && st.coreReady && !st.assetsBaseReady) {
+                item(key = "missing") {
+                    MissingAssetsCard(
+                        uiState = uiState,
+                        onDownload = { onAction(ConsoleAction.StartPackDownload(it)) },
+                    )
+                }
             }
         }
         item(key = "launcher") {
@@ -199,6 +209,62 @@ internal fun DownloadProgressCard(packs: PacksStatus, cancelLabel: String, onCan
                 style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+internal fun PackDownloadErrorCard(
+    uiState: ConsoleUiState,
+    packs: PacksStatus,
+    modifier: Modifier = Modifier,
+) {
+    val detail = if (packs.currentPack.isNotEmpty()) {
+        "${packs.currentPack}: ${packs.error}"
+    } else {
+        packs.error
+    }
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        ),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Rounded.ErrorOutline, contentDescription = null)
+                Text(
+                    text = uiState.t("pack_download_failed", "資源包下載失敗"),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+    }
+}
+
+internal fun LazyListScope.packTransferBannerItem(
+    uiState: ConsoleUiState,
+    onAction: (ConsoleAction) -> Unit,
+) {
+    val packs = uiState.status.packs
+    val isDownloading = packs.state == "downloading" || packs.state == "extracting"
+    val hasPackError = packs.state == "error" && packs.error.isNotBlank()
+    if (isDownloading) {
+        item(key = "dl") {
+            DownloadProgressCard(
+                packs = packs,
+                cancelLabel = uiState.t("btn_cancel_download", "取消下載"),
+                onCancel = { onAction(ConsoleAction.CancelPackDownload) },
+            )
+        }
+    } else if (hasPackError) {
+        item(key = "pack_error") {
+            PackDownloadErrorCard(uiState = uiState, packs = packs)
         }
     }
 }

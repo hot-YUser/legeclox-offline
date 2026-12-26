@@ -1967,7 +1967,9 @@ func (gs *GameState) handleGrowthV2(w http.ResponseWriter, r *http.Request, p st
 		// Exact ReleaseJewelApi contract:
 		// Req:  {"master_cost_id_list": string[]}
 		// Resp: {"result": {user_data, target_cost_id_list, before_master_rank, after_master_rank, master_rank_data, player_all_items, mission_progress_list, limited_mission_progress_list, userCharacterList}}
-		gs.healMasterRankDataLocked(res)
+		if res["master_rank_data"] == nil {
+			res["master_rank_data"] = gs.buildCanonicalMasterRankDataLocked(0, nil)
+		}
 		mrd, _ := res["master_rank_data"].(map[string]any)
 		beforeMR := toInt(mrd["master_rank"], 0)
 		costIDs := strSliceFromAny(body["master_cost_id_list"])
@@ -2929,12 +2931,8 @@ func (gs *GameState) handleSubQuestSkipFilter(w http.ResponseWriter, r *http.Req
 	}
 	if v, ok := body["item_tool_stamina_enabled_r"]; ok {
 		cur["item_tool_stamina_enabled_r"] = boolFromAny(v, true)
-	} else if v, ok := body["item_tool_stamina_r_enabled"]; ok {
-		cur["item_tool_stamina_enabled_r"] = boolFromAny(v, true)
 	}
 	if v, ok := body["item_tool_stamina_enabled_sr"]; ok {
-		cur["item_tool_stamina_enabled_sr"] = boolFromAny(v, true)
-	} else if v, ok := body["item_tool_stamina_sr_enabled"]; ok {
 		cur["item_tool_stamina_enabled_sr"] = boolFromAny(v, true)
 	}
 	for _, k := range []string{"normal_skip_count", "normal_assault_skip_count", "hard_skip_count", "hard_assault_skip_count"} {
@@ -2942,9 +2940,6 @@ func (gs *GameState) handleSubQuestSkipFilter(w http.ResponseWriter, r *http.Req
 			cur[k] = toInt(v, 0)
 		}
 	}
-	// Strip legacy wrong keys if present
-	delete(cur, "item_tool_stamina_r_enabled")
-	delete(cur, "item_tool_stamina_sr_enabled")
 	res["SubQuestSkipFilter"] = cur
 	_ = gs.saveUserDataLocked()
 	raw, _ := marshalJSONLocked(map[string]any{"result": map[string]any{

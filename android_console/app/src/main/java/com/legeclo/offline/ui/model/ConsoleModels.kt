@@ -53,6 +53,7 @@ data class PacksStatus(
     val currentPack: String = "",
     val doneBytes: Long = 0L,
     val totalBytes: Long = 0L,
+    val error: String = "",
     val packs: List<PackEntry> = emptyList(),
 )
 
@@ -260,12 +261,18 @@ data class ConsoleHostCallbacks(
     val onGameLanguageChanged: (String) -> Unit,
 )
 
+sealed interface ConsoleUiEvent {
+    data object RelaunchProcess : ConsoleUiEvent
+    data class ShowErrorToast(val message: String) : ConsoleUiEvent
+}
+
 sealed interface ConsoleAction {
     data class SelectTab(val tab: PrimaryTab) : ConsoleAction
     data object OpenSettings : ConsoleAction
     data object NavigateBack : ConsoleAction
     data class OpenSaveEditor(val slotId: String?) : ConsoleAction
     data class UpdateConfig(val patch: JSONObject.() -> Unit) : ConsoleAction
+    data class ChangeGameLanguage(val langCode: String, val needsProcessRestart: Boolean) : ConsoleAction
     data class CreateSlot(val mode: String, val name: String) : ConsoleAction
     data class SelectSlot(val slotId: String) : ConsoleAction
     data class DuplicateSlot(val slotId: String) : ConsoleAction
@@ -423,6 +430,7 @@ internal object ConsoleJsonParser {
             currentPack = obj.optString("active_pack", ""),
             doneBytes = obj.optLong("downloaded_bytes", 0L),
             totalBytes = obj.optLong("total_bytes", 0L),
+            error = obj.optString("error", ""),
             packs = list,
         )
     }

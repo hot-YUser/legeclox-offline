@@ -21,6 +21,7 @@ func doRawReq(h http.Handler, method, path string, body any) (int, []byte, time.
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
 	req := httptest.NewRequest(method, path, &buf)
+	req.Host = "127.0.0.1:18590"
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	start := time.Now()

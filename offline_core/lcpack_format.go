@@ -213,13 +213,30 @@ func UnpackLcpack(packPath, assetsRoot, targetPlat string, onProgress func(int64
 	var targetLE [4]byte
 	binary.LittleEndian.PutUint32(targetLE[:], targetVal)
 
+	absAssetsRoot, err := filepath.Abs(assetsRoot)
+	if err != nil {
+		return 0, fmt.Errorf("resolve assets root: %w", err)
+	}
+
 	buf := make([]byte, 256*1024)
 	dirCache := make(map[string]bool, 128)
 	unpacked := 0
 
 	for _, e := range idx.Entries {
-		cleanRel := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(e.Path, "\\", "/")), "/")
-		if cleanRel == "" || strings.HasPrefix(cleanRel, "..") || strings.Contains(cleanRel, "/../") {
+		if e.Offset < 0 || e.Size < 0 {
+			return unpacked, fmt.Errorf("invalid entry bounds for %q: off=%d size=%d", e.Path, e.Offset, e.Size)
+		}
+		rawRel := strings.ReplaceAll(e.Path, "\\", "/")
+		if strings.Contains(rawRel, "\x00") || strings.Contains(rawRel, ":") {
+			return unpacked, fmt.Errorf("unsafe entry path: %q", e.Path)
+		}
+		for _, seg := range strings.Split(rawRel, "/") {
+			if seg == ".." {
+				return unpacked, fmt.Errorf("unsafe entry path: %q", e.Path)
+			}
+		}
+		cleanRel := strings.TrimPrefix(path.Clean("/"+rawRel), "/")
+		if cleanRel == "" || cleanRel == "." || strings.HasPrefix(cleanRel, "..") || strings.Contains(cleanRel, "/../") {
 			return unpacked, fmt.Errorf("unsafe entry path: %q", e.Path)
 		}
 		subDir := e.TargetDir
@@ -229,7 +246,21 @@ func UnpackLcpack(packPath, assetsRoot, targetPlat string, onProgress func(int64
 		if subDir == "" {
 			subDir = "common"
 		}
-		dst := filepath.Join(assetsRoot, filepath.FromSlash(subDir), filepath.FromSlash(cleanRel))
+		switch subDir {
+		case "common", "winr", "dgs":
+		default:
+			return unpacked, fmt.Errorf("unsafe lcpack target_dir/tier: %q", subDir)
+		}
+		dst := filepath.Join(absAssetsRoot, subDir, filepath.FromSlash(cleanRel))
+		absDst, err := filepath.Abs(dst)
+		if err != nil {
+			return unpacked, fmt.Errorf("resolve unpack destination %q: %w", cleanRel, err)
+		}
+		rel, err := filepath.Rel(absAssetsRoot, absDst)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return unpacked, fmt.Errorf("unpack destination escapes assets root: %q", e.Path)
+		}
+		dst = absDst
 		parent := filepath.Dir(dst)
 		if !dirCache[parent] {
 			if err := os.MkdirAll(parent, 0o755); err != nil {

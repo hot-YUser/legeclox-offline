@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Build trilingual 5.1.0 Master Data ZIP archives (master_ja.zip, master_zh_tw.zip, master_en.zip)
-for Legend Clover X v6.0.0 Offline Edition.
+for Legend Clover X v6 Offline Edition.
 
 Strategy:
   - Base schema & rows: JP 5.1.0 (410 CSVs, all 883 characters, 126 events, 498 main quests,
@@ -30,12 +30,16 @@ import struct
 import zipfile
 import zlib
 
-ARCHIVE_ROOT = "$LEGECLO_ARCHIVE_DIR/server_data"
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+_archive_env = os.environ.get("LEGECLO_ARCHIVE_DIR") or os.environ.get("LEGECLO_ARCHIVE") or ""
+ARCHIVE_ROOT = os.path.join(_archive_env if _archive_env else str(REPO.parent / "archive"), "server_data")
 JP_ZIP = os.path.join(ARCHIVE_ROOT, "jp/master_jp_bc7b8e3c-061c-4342-9c53-29eface791f0.zip")
 TW_ZIP = os.path.join(ARCHIVE_ROOT, "master/apk1_cf_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
 EN_ZIP = os.path.join(ARCHIVE_ROOT, "en/master_en_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
 
-OUT_DIR = "$LEGECLO_OFFLINE_DIR/generated/master"
+OUT_DIR = str(REPO / "generated" / "master")
 PW = b"ajR%Lv3x-_6W$c@E"
 
 # Language slot indices used to derive deterministic content-hashed UUIDv4 MasterDataVersionGuids

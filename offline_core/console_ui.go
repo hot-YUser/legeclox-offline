@@ -570,6 +570,8 @@ details summary::marker{display:none}
       </div>
     </div>
 
+    <div class="card card-warn" id="pack-err-banner" style="display:none" role="alert"></div>
+
     <div class="card card-warn" id="missing-banner" style="display:none">
       <div class="list-title" data-i18n="assets_missing_title">尚未下載離線資源包</div>
       <div class="list-sub" style="color:inherit;opacity:.88;margin:4px 0 12px" data-i18n="assets_missing_msg"></div>
@@ -715,6 +717,7 @@ details summary::marker{display:none}
           <button class="btn btn-outlined btn-sm" onclick="startDownload('all')" data-i18n="btn_download_all">下載全部資源</button>
         </div>
       </div>
+      <div class="card card-warn" id="packs-err-box" style="display:none;margin:0 0 12px;padding:12px 14px;border-radius:14px" role="alert"></div>
       <div id="packs-list"></div>
     </div>
   </div>
@@ -1114,6 +1117,15 @@ details summary::marker{display:none}
 <div class="snackbar" id="snackbar"></div>
 
 <script>
+const CSRF_TOKEN = "__LEGECLO_CSRF_TOKEN__";
+const CSRF_PLACEHOLDER = '__LEGECLO_' + 'CSRF_TOKEN__';
+function apiHeaders(extra){
+  const h = Object.assign({}, extra || {});
+  if (CSRF_TOKEN && CSRF_TOKEN !== CSRF_PLACEHOLDER) {
+    h['X-Legeclo-CSRF'] = CSRF_TOKEN;
+  }
+  return h;
+}
 let ST = null, I18N = {}, INSP = null, CAT = null, TR = null;
 let ACTIVE_VIEW = 'home';
 let ED_SLOT_ID = '', ED_PART = 1, ED_ITEM_GROUP = 'all';
@@ -1122,7 +1134,7 @@ let RENAME_TARGET_SLOT = '', MENU_TARGET_SLOT = '';
 let PENDING_CONFIRM_FN = null;
 let EDIT_CHAR_ID = '', EDIT_ITEM_ID = '';
 let dlTimer = null, SERVER_OFFLINE = false, INITIAL_VIEW_HANDLED = false;
-let LAST_CAP_SLOT = '';
+let LAST_CAP_SLOT = '', LAST_PACK_ERR_SIG = '';
 
 function t(k, fb){ return I18N[k] || fb || k; }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -1234,7 +1246,7 @@ function showEditorSub(name, btn){
 }
 
 async function apiGet(url){
-  const r = await fetch(url);
+  const r = await fetch(url, {headers: apiHeaders()});
   const data = await r.json().catch(() => null);
   if (!r.ok){
     const err = new Error((data && data.error) || ('HTTP ' + r.status));
@@ -1246,7 +1258,7 @@ async function apiGet(url){
 }
 async function apiPost(url, obj){
   try {
-    const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(obj||{})});
+    const r = await fetch(url, {method:'POST', headers: apiHeaders({'Content-Type':'application/json'}), body:JSON.stringify(obj||{})});
     const data = await r.json().catch(() => ({}));
     return {ok: r.ok, status: r.status, data};
   } catch (e) {
@@ -1257,7 +1269,7 @@ async function apiPost(url, obj){
 
 async function fetchTranslationsSafe(){
   try {
-    const r = await fetch('/console/api/translations/status');
+    const r = await fetch('/console/api/translations/status', {headers: apiHeaders()});
     if (!r.ok) return null;
     return await r.json();
   } catch (_e) {
@@ -1653,7 +1665,7 @@ async function uploadTransPackFile(ev, endpoint, btnId, okKey){
     const buf = await f.arrayBuffer();
     const r = await fetch(endpoint, {
       method:'POST',
-      headers:{'Content-Type':'application/octet-stream'},
+      headers: apiHeaders({'Content-Type':'application/octet-stream'}),
       body:buf
     });
     const data = await r.json().catch(() => ({}));
@@ -1697,6 +1709,25 @@ async function clearTranslations(layer){
 function renderPacks(pk){
   const el = document.getElementById('packs-list');
   const dlBanner = document.getElementById('dl-banner');
+  const errBanner = document.getElementById('pack-err-banner');
+  const errBox = document.getElementById('packs-err-box');
+  const hasErr = !!(pk && pk.state === 'error' && pk.error);
+  if (hasErr){
+    const detail = (pk.active_pack ? (pk.active_pack + ': ') : '') + pk.error;
+    const errHtml = '<div class="list-title">' + esc(t('pack_download_failed')) + '</div>' +
+      '<div class="list-sub" style="color:inherit;opacity:.9;margin-top:4px;word-break:break-word">' + esc(detail) + '</div>';
+    if (errBanner){ errBanner.innerHTML = errHtml; errBanner.style.display = 'block'; }
+    if (errBox){ errBox.innerHTML = errHtml; errBox.style.display = 'block'; }
+    const errSig = (pk.active_pack || '') + '|' + pk.error;
+    if (errSig !== LAST_PACK_ERR_SIG){
+      LAST_PACK_ERR_SIG = errSig;
+      snack(t('pack_download_failed') + ': ' + detail);
+    }
+  } else {
+    LAST_PACK_ERR_SIG = '';
+    if (errBanner){ errBanner.style.display = 'none'; errBanner.innerHTML = ''; }
+    if (errBox){ errBox.style.display = 'none'; errBox.innerHTML = ''; }
+  }
   if (!pk || !pk.packs || !pk.packs.length){
     el.innerHTML = '<div class="small">' + esc(t('status_ready')) + '</div>';
     dlBanner.style.display = 'none';
@@ -1738,6 +1769,7 @@ async function pollPacks(){
   }
 }
 async function startDownload(scope){
+  LAST_PACK_ERR_SIG = '';
   const {ok, data, networkError} = await apiPost('/console/api/packs/download', {scope});
   if (!ok){
     snack(networkError ? t('err_network') : localizeError(data && data.error));
@@ -1905,7 +1937,7 @@ async function doImportFile(ev){
   try {
     const txt = await f.text();
     const r = await fetch('/console/api/slots/import?slot_id=' + encodeURIComponent(IMPORT_TARGET_SLOT), {
-      method:'POST', headers:{'Content-Type':'application/json'}, body:txt
+      method:'POST', headers: apiHeaders({'Content-Type':'application/json'}), body:txt
     });
     snack(r.ok ? t('msg_import_ok') : t('msg_import_err'));
     await loadAll();

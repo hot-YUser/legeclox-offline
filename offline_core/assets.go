@@ -408,7 +408,7 @@ func (gs *GameState) serveMisc(w http.ResponseWriter, r *http.Request) {
 	}
 	gs.addLog(r.Method, r.URL.Path+" (fallback)", 200)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte("<!doctype html><html><body style='font-family:sans-serif;padding:24px'><h3>Legend Clover X v6.0.0 Offline</h3></body></html>"))
+	_, _ = w.Write([]byte("<!doctype html><html><body style='font-family:sans-serif;padding:24px'><h3>Legend Clover X v" + ReleaseVersion + " Offline</h3></body></html>"))
 }
 
 func renderOfflineNotificationFallbackHTML(lang string) []byte {

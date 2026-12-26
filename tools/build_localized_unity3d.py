@@ -47,7 +47,8 @@ import UnityPy
 from UnityPy.enums import TextureFormat
 
 REPO = Path(__file__).resolve().parent.parent
-ARCHIVE = Path(os.environ.get("LEGECLO_ARCHIVE", "$LEGECLO_ARCHIVE_DIR"))
+_archive_env = os.environ.get("LEGECLO_ARCHIVE_DIR") or os.environ.get("LEGECLO_ARCHIVE") or ""
+ARCHIVE = Path(_archive_env) if _archive_env else (REPO.parent / "archive")
 
 JP_APK = ARCHIVE / "server_data" / "apks" / "jp_dmm_x_5.1.0.apk"
 TW_APK = ARCHIVE / "server_data" / "apks" / "tw_erolabs_el_tw_4.3.0.apk"
@@ -56,7 +57,25 @@ JP_PC_U3D = ARCHIVE / "pc_jp" / "legeclox_cl" / "legeclox_cl_Data" / "data.unity
 
 OUT_ROOT = REPO / "generated" / "core_lang"
 
-FONT_CACHE = Path("$LEGECLO_TOOLS_ROOT/fonts/subset_cache")
+def _find_font_cache() -> Path:
+    env_dir = os.environ.get("LEGECLO_FONT_CACHE", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    tools_root = os.environ.get("LEGECLO_TOOLS_ROOT", "").strip()
+    if tools_root:
+        cand = Path(tools_root) / "fonts" / "subset_cache"
+        if cand.is_dir():
+            return cand
+    cache_root = Path.home() / ".cache"
+    if cache_root.is_dir():
+        for entry in sorted(cache_root.iterdir()):
+            cand = entry / "fonts" / "subset_cache"
+            if cand.is_dir():
+                return cand
+    return cache_root / "legeclo_tools" / "fonts" / "subset_cache"
+
+
+FONT_CACHE = _find_font_cache()
 NOTO_BOLD = FONT_CACHE / "NotoSansCJKjp-Bold_93f0a75edcaa35fb3e75d0a5.otf"
 NOTO_REG = FONT_CACHE / "NotoSansCJKjp-Regular_ade60009d3637bb518165299.otf"
 

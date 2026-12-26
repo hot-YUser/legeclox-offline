@@ -157,7 +157,7 @@ func TestPackManagerParallelDownloadAndOnDemand(t *testing.T) {
 
 	manifest := LcpackManifest{
 		Version:    1,
-		AssetTag:   "v6.0",
+		AssetTag:   "v6.0-assets",
 		ReleaseURL: srv.URL,
 		Packs: []LcpackMeta{
 			{ID: "common-core", File: "common-core.lcpack", Platform: "common", Tier: "common", Scope: "required", Size: p1Sz, SHA256: p1Sha, FileCount: 1, Files: []string{"sound/native/se/se_ui.acb.bytes"}},
@@ -284,7 +284,7 @@ func TestUnifiedCoreAPIWithRealSeed(t *testing.T) {
 
 	// Verify /console/api/ui_dict returns empty JSON (runtime dictionary permanently purged)
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/console/api/ui_dict?lang=zh-TW", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18593/console/api/ui_dict?lang=zh-TW", nil))
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != "{}" {
 		t.Fatalf("ui_dict should return {}, got code=%d body=%q", rec.Code, rec.Body.String())
 	}
@@ -363,41 +363,6 @@ func TestUnifiedCoreAPIWithRealSeed(t *testing.T) {
 		if rec.Code != 200 || !strings.Contains(bodyStr, "/misc/contents/script/jquery.min.js") || strings.Contains(bodyStr, "googleapis.com") {
 			t.Fatalf("gacha_info.html offline rewrite failed: code=%d len=%d", rec.Code, len(bodyStr))
 		}
-	}
-}
-
-func TestFullMaxSaveAutoUpgradeCaps(t *testing.T) {
-	gs := &GameState{Cfg: Config{SaveMode: "full_max"}}
-	legacy := map[string]any{
-		"result": map[string]any{
-			"CharacterList": map[string]any{
-				"mainCharacterList":    []any{map[string]any{"master_character_id": "Ch1", "level": float64(120), "class_level": float64(3)}},
-				"supportCharacterList": []any{map[string]any{"master_character_id": "Ch2", "level": float64(120), "class_level": float64(3)}},
-			},
-			"memory_book": map[string]any{
-				"memory_book_node_list": []any{map[string]any{"master_node_id": "N1", "level": float64(5)}},
-			},
-			"ItemList": map[string]any{
-				"amulet_list":   []any{map[string]any{"id": float64(1), "max_level": float64(20), "current_level": float64(20), "max_exp": float64(4940), "current_exp": float64(4940)}},
-				"EquipmentList": []any{map[string]any{"Id": float64(1), "MaxLevel": float64(30), "CurrentLevel": float64(30), "MaxExp": float64(10000), "CurrentExp": float64(10000)}},
-			},
-		},
-	}
-	out := gs.normalizeImportedSaveLocked(legacy)
-	res := out["result"].(map[string]any)
-	mc := res["CharacterList"].(map[string]any)["mainCharacterList"].([]any)[0].(map[string]any)
-	sc := res["CharacterList"].(map[string]any)["supportCharacterList"].([]any)[0].(map[string]any)
-	mn := res["memory_book"].(map[string]any)["memory_book_node_list"].([]any)[0].(map[string]any)
-	am := res["ItemList"].(map[string]any)["amulet_list"].([]any)[0].(map[string]any)
-	eq := res["ItemList"].(map[string]any)["EquipmentList"].([]any)[0].(map[string]any)
-	if toInt(mc["class_level"], 0) != 4 || toInt(sc["class_level"], 0) != 4 {
-		t.Fatalf("expected class_level=4, got main=%v supp=%v", mc["class_level"], sc["class_level"])
-	}
-	if toInt(mn["level"], 0) != 10 {
-		t.Fatalf("expected memory_book node level=10, got %v", mn["level"])
-	}
-	if toInt(am["current_level"], 0) != 50 || toInt(eq["CurrentLevel"], 0) != 50 {
-		t.Fatalf("expected amulet=50 eq=50, got am=%v eq=%v", am["current_level"], eq["CurrentLevel"])
 	}
 }
 

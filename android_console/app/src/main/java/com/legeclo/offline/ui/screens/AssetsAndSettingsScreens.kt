@@ -72,22 +72,13 @@ fun AssetsScreen(
     val st = uiState.status
     val readyText = uiState.t("status_ready", "就緒")
     val missingText = uiState.t("status_missing", "未配置")
-    val isDownloading = st.packs.state == "downloading" || st.packs.state == "extracting"
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (isDownloading) {
-            item(key = "dl") {
-                DownloadProgressCard(
-                    packs = st.packs,
-                    cancelLabel = uiState.t("btn_cancel_download", "取消下載"),
-                    onCancel = { onAction(ConsoleAction.CancelPackDownload) },
-                )
-            }
-        }
+        packTransferBannerItem(uiState = uiState, onAction = onAction)
         item(key = "game_language") {
             GameLanguageCard(
                 uiState = uiState,
@@ -405,7 +396,7 @@ private fun AssetsScreenPreview() {
                             aiPack = TranslationPackInfo(
                                 installed = true,
                                 source = "local",
-                                version = "v6.0.0-ai1",
+                                version = "v6.0.1",
                                 scenarioLines = SAMPLE_AI_SCENARIO_LINES,
                                 masterCells = SAMPLE_AI_MASTER_CELLS,
                                 gachaFields = SAMPLE_AI_GACHA_FIELDS,

@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	defaultAssetsReleaseURL = "https://github.com/hot-YUser/legeclox-offline/releases/download/v6.0"
+	defaultAssetsReleaseURL = "https://github.com/hot-YUser/legeclox-offline/releases/download/v6.0-assets"
 	rangeWorkers            = 6
-	minRangeSize            = 4 << 20 // 4 MiB
+	minRangeSize            = 4 << 20                       // 4 MiB
+	maxLcpackSize     int64 = (22 * (1 << 30)) / 10         // 2.2 GiB safety cap
 )
 
 var errRangeNotSupported = errors.New("server ignored Range header and returned 200 OK")
@@ -42,7 +43,7 @@ type LcpackMeta struct {
 // LcpackManifest is the semantic pack index shared across Windows and Android.
 type LcpackManifest struct {
 	Version    int          `json:"version"`
-	AssetTag   string       `json:"asset_tag"` // e.g. "v6.0"
+	AssetTag   string       `json:"asset_tag"` // e.g. "v6.0-assets"
 	ReleaseURL string       `json:"release_url,omitempty"`
 	Packs      []LcpackMeta `json:"packs"`
 }
@@ -528,6 +529,9 @@ func (pm *PackManager) EnsurePackForAsset(relSlash string) bool {
 
 func (pm *PackManager) fetchAndInstallPack(ctx context.Context, baseURL, tmpDir string, p LcpackMeta, trackGlobal bool) error {
 	url := strings.TrimRight(baseURL, "/") + "/" + p.File
+	if err := validateExternalURL(url); err != nil {
+		return fmt.Errorf("invalid asset download URL: %w", err)
+	}
 	partPath := filepath.Join(tmpDir, p.File+".part")
 
 	if err := pm.downloadFileHighSpeed(ctx, url, partPath, p.Size, trackGlobal); err != nil {
@@ -566,16 +570,14 @@ func (pm *PackManager) fetchAndInstallPack(ctx context.Context, baseURL, tmpDir 
 func (pm *PackManager) downloadFileHighSpeed(ctx context.Context, url, dstPath string, expectedSize int64, trackGlobal bool) error {
 	client := getDownloadHTTPClient()
 
-	// Check if server supports Range and get authoritative Content-Length
-	contentLen := expectedSize
+	// Check if server supports Range and verify HEAD Content-Length matches manifest p.Size
+	var headLen int64 = -1
 	supportsRange := false
 	if req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil); err == nil {
 		if resp, err := client.Do(req); err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				if resp.ContentLength > 0 {
-					contentLen = resp.ContentLength
-				}
+				headLen = resp.ContentLength
 				if strings.Contains(strings.ToLower(resp.Header.Get("Accept-Ranges")), "bytes") {
 					supportsRange = true
 				}
@@ -583,23 +585,32 @@ func (pm *PackManager) downloadFileHighSpeed(ctx context.Context, url, dstPath s
 		}
 	}
 
-	if supportsRange && contentLen >= minRangeSize {
-		err := pm.downloadParallelRange(ctx, client, url, dstPath, contentLen, trackGlobal)
+	if supportsRange && expectedSize >= minRangeSize && expectedSize <= maxLcpackSize && headLen == expectedSize {
+		err := pm.downloadParallelRange(ctx, client, url, dstPath, expectedSize, trackGlobal)
 		if errors.Is(err, errRangeNotSupported) {
 			_ = os.Remove(dstPath)
-			return pm.downloadSingleStream(ctx, client, url, dstPath, trackGlobal)
+			return pm.downloadSingleStream(ctx, client, url, dstPath, expectedSize, trackGlobal)
 		}
 		return err
 	}
-	return pm.downloadSingleStream(ctx, client, url, dstPath, trackGlobal)
+	return pm.downloadSingleStream(ctx, client, url, dstPath, expectedSize, trackGlobal)
 }
 
 func (pm *PackManager) downloadParallelRange(ctx context.Context, client *http.Client, url, dstPath string, totalSize int64, trackGlobal bool) error {
+	if totalSize <= 0 || totalSize > maxLcpackSize {
+		return fmt.Errorf("invalid parallel download size: %d", totalSize)
+	}
 	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	succeeded := false
+	defer func() {
+		_ = f.Close()
+		if !succeeded {
+			_ = os.Remove(dstPath)
+		}
+	}()
 	if err := f.Truncate(totalSize); err != nil {
 		return err
 	}
@@ -711,48 +722,99 @@ func (pm *PackManager) downloadParallelRange(ctx context.Context, client *http.C
 	if firstErr != nil {
 		return firstErr
 	}
-	return f.Sync()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	succeeded = true
+	return nil
 }
 
-func (pm *PackManager) downloadSingleStream(ctx context.Context, client *http.Client, url, dstPath string, trackGlobal bool) error {
-	var existing int64
-	if st, err := os.Stat(dstPath); err == nil && st.Size() > 0 {
-		existing = st.Size()
+func (pm *PackManager) downloadSingleStream(ctx context.Context, client *http.Client, url, dstPath string, expectedSize int64, trackGlobal bool) error {
+	streamLimit := maxLcpackSize
+	if expectedSize > 0 && expectedSize+(1<<20) > streamLimit {
+		streamLimit = expectedSize + (1 << 20)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
+	var existing int64
+	if st, err := os.Stat(dstPath); err == nil && st.Size() > 0 {
+		if (expectedSize > 0 && st.Size() >= expectedSize) || st.Size() >= streamLimit {
+			_ = os.Remove(dstPath)
+		} else {
+			existing = st.Size()
+		}
 	}
-	if existing > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existing))
+
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		if existing > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existing))
+		}
+		r, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		if r.StatusCode == http.StatusRequestedRangeNotSatisfiable && existing > 0 {
+			_ = r.Body.Close()
+			_ = os.Remove(dstPath)
+			existing = 0
+			continue
+		}
+		resp = r
+		break
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
+	if resp == nil {
+		return fmt.Errorf("failed downloading %s", url)
 	}
 	defer resp.Body.Close()
 
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	writtenTotal := int64(0)
 	if resp.StatusCode == http.StatusPartialContent && existing > 0 {
 		flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		writtenTotal = existing
 		if trackGlobal {
 			pm.dlBytes.Add(existing)
 		}
 	} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, url)
+	} else {
+		existing = 0
 	}
 
 	f, err := os.OpenFile(dstPath, flags, 0o644)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	limitExceeded := false
+	defer func() {
+		_ = f.Close()
+		if limitExceeded {
+			_ = os.Remove(dstPath)
+		}
+	}()
 
+	remaining := streamLimit - writtenTotal
+	if remaining < 0 {
+		limitExceeded = true
+		return fmt.Errorf("download exceeds max size limit (%d bytes)", streamLimit)
+	}
+	lr := io.LimitReader(resp.Body, remaining+1)
 	buf := make([]byte, 128*1024)
 	for {
-		n, rerr := resp.Body.Read(buf)
+		n, rerr := lr.Read(buf)
 		if n > 0 {
+			writtenTotal += int64(n)
+			if writtenTotal > streamLimit {
+				limitExceeded = true
+				return fmt.Errorf("download exceeded max size limit (%d bytes)", streamLimit)
+			}
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				return werr
 			}

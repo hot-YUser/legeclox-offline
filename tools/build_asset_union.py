@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build the trilingual 5.1.0 asset union manifests & overlay index for Legend Clover X v6.0.0:
+Build the trilingual 5.1.0 asset union manifests & overlay index for Legend Clover X v6:
   - Base: JP 5.1.0 (41,369 entries for both Android 'dgs' and Windows 'winr')
   - Full Official Localized Overlays (for zh-TW and en):
       * ALL differing adv/scenario/*.evsc.bytes, movies (.usm.bytes), differing audio/skel
@@ -33,8 +33,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import build_winr_overlay as bwo
 
-_DEFAULT_ARCHIVE = r"$LEGECLO_ARCHIVE_DIR" if os.name == "nt" else "$LEGECLO_ARCHIVE_DIR"
-ARCHIVE = Path(os.environ.get("LEGECLO_ARCHIVE", _DEFAULT_ARCHIVE))
+_archive_env = os.environ.get("LEGECLO_ARCHIVE_DIR") or os.environ.get("LEGECLO_ARCHIVE") or ""
+ARCHIVE = Path(_archive_env) if _archive_env else (REPO.parent / "archive")
 OUT_DIR = REPO / "generated" / "asset_union"
 
 JP_DGS_FI = ARCHIVE / "android_jp_dmm" / "fileInfo.json"

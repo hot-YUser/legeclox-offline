@@ -77,9 +77,9 @@ func TestFreshSlotIsolationEpochAndInfiniteCaps(t *testing.T) {
 		t.Fatalf("expected unlimited_stamina=true in fresh mode, got %#v", cfg["unlimited_stamina"])
 	}
 
-	// 5. Importing legacy poisoned SubQuestSkipFilter [1,2,3,4] auto-repairs to []
-	poisoned := map[string]any{
-		"UserData": map[string]any{"id": 100001, "name": "Poisoned", "level": 10, "exp": 500, "stamina": 10},
+	// 5. Importing minimal JSON save fills structural defaults and enforces Item_Stone_Paid cap
+	imported := map[string]any{
+		"UserData": map[string]any{"id": 100001, "name": "Imported", "level": 10, "exp": 500, "stamina": 10},
 		"CharacterList": map[string]any{
 			"mainCharacterList":    []any{},
 			"supportCharacterList": []any{},
@@ -89,16 +89,9 @@ func TestFreshSlotIsolationEpochAndInfiniteCaps(t *testing.T) {
 			"EquipmentList": []any{},
 			"amulet_list":   []any{},
 		},
-		"SubQuestSkipFilter": map[string]any{
-			"chapter_selections": []any{1, 2, 3, 4},
-		},
 	}
-	doJSONReq(t, h, "POST", "/console/api/save/import", poisoned)
+	doJSONReq(t, h, "POST", "/console/api/save/import", imported)
 	repaired := doJSONReq(t, h, "POST", "/v1/user/load_user_data", map[string]any{})["result"].(map[string]any)
-	rsqf, _ := repaired["SubQuestSkipFilter"].(map[string]any)
-	if chSel, _ := rsqf["chapter_selections"].([]any); len(chSel) != 0 {
-		t.Fatalf("expected poisoned [1,2,3,4] chapter_selections repaired to [], got %#v", chSel)
-	}
 	if getItemAmount(repaired, "Item_Stone_Paid") < offlinePaidStoneCap {
 		t.Fatalf("imported save must enforce Item_Stone_Paid cap >= %d", offlinePaidStoneCap)
 	}
@@ -712,79 +705,6 @@ func TestFreshTutorialFullLifecycleStage0To100(t *testing.T) {
 	}
 }
 
-func TestFreshStuckSlot7AutoHealAndIdempotency(t *testing.T) {
-	saveDir := t.TempDir()
-	gs := newTestGameState(t, saveDir)
-	h := gs.NewHandler()
-
-	doJSONReq(t, h, "POST", "/console/api/slots/create", map[string]any{
-		"name":   "StuckSlot7",
-		"mode":   "fresh",
-		"switch": true,
-	})
-	// Simulate exact legacy broken slot_7 state on disk: Stage=13, Other_Tutorial1 already rolled once,
-	// SAVEPOINT_15 unclaimed, unlock_content_list polluted with [50, 500, 1, 100].
-	gs.mu.Lock()
-	res := gs.resultMapLocked()
-	res["TutorialProgress"] = map[string]any{"Stage": 13, "TutorialEndTime": 0}
-	res["UserData"].(map[string]any)["tutorialStage"] = 13
-	res["UserData"].(map[string]any)["tutorialCheck"] = false
-	res["unlock_content_list"] = []any{50, 500, 1, 100}
-	res["contents_release_read_list"] = []any{50, 1}
-	res["offline_tutorial_claimed"] = map[string]any{"SAVEPOINT_4": true}
-	res["UserAssetGachaGroupList"] = []any{
-		map[string]any{
-			"gachaGroupId": "Other_Tutorial1",
-			"lastGachaId":  "Other_Tutorial1_01",
-			"gachaList": []any{
-				map[string]any{
-					"gachaId":      "Other_Tutorial1_01",
-					"appearNumber": 1,
-					"buttonList": []any{
-						map[string]any{"buttonId": "チュートリアル_10回引く", "totalCount": 1, "dailyCount": 1},
-					},
-				},
-			},
-		},
-	}
-	smBefore := gs.findSlotMetaLocked(gs.Slots.ActiveSlotID)
-	epochBefore := smBefore.PrefsEpoch
-	_ = gs.saveUserDataLocked()
-	_ = gs.saveSlotsIndexLocked()
-	gs.mu.Unlock()
-
-	// Reopen from disk -> must auto-heal ONCE to Stage 16, grant SAVEPOINT_15, clean unlock_content_list, bump prefs_epoch
-	gs2 := newTestGameState(t, saveDir)
-	h2 := gs2.NewHandler()
-	ud2 := doJSONReq(t, h2, "POST", "/v1/user/load_user_data", map[string]any{})["result"].(map[string]any)
-	if st := toInt(ud2["TutorialProgress"].(map[string]any)["Stage"], -1); st != 16 {
-		t.Fatalf("expected auto-healed Stage=16, got %d", st)
-	}
-	if getItemAmount(ud2, "Item_Material_Main_Exp_N") < 50 {
-		t.Fatalf("expected auto-healed SAVEPOINT_15 EXP mats >= 50, got %d", getItemAmount(ud2, "Item_Material_Main_Exp_N"))
-	}
-	for _, v := range ud2["unlock_content_list"].([]any) {
-		if toInt(v, 0) >= 50 {
-			t.Fatalf("polluted UnlockContent %v remained in unlock_content_list after auto-heal", v)
-		}
-	}
-	gs2.mu.RLock()
-	epochAfter1 := gs2.findSlotMetaLocked(gs2.Slots.ActiveSlotID).PrefsEpoch
-	gs2.mu.RUnlock()
-	if epochAfter1 != epochBefore+1 {
-		t.Fatalf("expected prefs_epoch bumped %d -> %d to wipe stale Key 41, got %d", epochBefore, epochBefore+1, epochAfter1)
-	}
-
-	// Reopen a SECOND time -> must be 100% idempotent (prefs_epoch must NOT bump again)
-	gs3 := newTestGameState(t, saveDir)
-	gs3.mu.RLock()
-	epochAfter2 := gs3.findSlotMetaLocked(gs3.Slots.ActiveSlotID).PrefsEpoch
-	gs3.mu.RUnlock()
-	if epochAfter2 != epochAfter1 {
-		t.Fatalf("expected prefs_epoch idempotent (%d), got %d on second reload", epochAfter1, epochAfter2)
-	}
-}
-
 func TestSelectPickDynamicProvidingRatioAndRoll(t *testing.T) {
 	gs := newTestGameState(t, t.TempDir())
 	h := gs.NewHandler()
@@ -1169,20 +1089,6 @@ func TestUnlimitedSelectPickResetAndTopFreeGachas(t *testing.T) {
 		t.Fatalf("expected select_pick_reset_count wrap-around across 1005 re-selections")
 	}
 
-	// Verify normalizeImportedSaveLocked resets persisted select_pick_reset_count back to 0 while keeping picked characters
-	gs.mu.Lock()
-	norm := gs.normalizeImportedSaveLocked(gs.UserData)
-	spList := norm["result"].(map[string]any)["UserAssetSelectPickCharacterList"].([]any)
-	gs.mu.Unlock()
-	if len(spList) != 2 {
-		t.Fatalf("expected 2 preserved SelectPick entries after normalize, got %d", len(spList))
-	}
-	for _, it := range spList {
-		if rc := toInt(it.(map[string]any)["select_pick_reset_count"], -1); rc != 0 {
-			t.Fatalf("expected normalized select_pick_reset_count=0, got %d", rc)
-		}
-	}
-
 	// 3. Top free gachas in FRESH mode with 0 Free Magic Stones:
 	//    Drain Item_Stone_Free to 0 before EVERY roll and roll representative top free gachas 15x each (exceeding original max_roll_number 5/10/12).
 	for _, tc := range []struct {
@@ -1511,8 +1417,10 @@ func TestGachaNoProtagonistGuaranteesAndJPButtonUnit(t *testing.T) {
 
 func TestTrilingualGachaAnnouncementsAndMiscServing(t *testing.T) {
 	gs := newTestGameState(t, t.TempDir())
-	if _, err := os.Stat("$LEGECLO_ARCHIVE_DIR"); err == nil {
-		gs.ArchiveDir = "$LEGECLO_ARCHIVE_DIR"
+	if archiveDir := strings.TrimSpace(os.Getenv("LEGECLO_ARCHIVE_DIR")); archiveDir != "" {
+		if _, err := os.Stat(archiveDir); err == nil {
+			gs.ArchiveDir = archiveDir
+		}
 	}
 	h := gs.NewHandler()
 

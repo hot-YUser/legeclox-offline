@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build semantic .lcpack asset bundles and lcpack_manifest.json for Legend Clover X v6.0.0.
+Build semantic .lcpack asset bundles and lcpack_manifest.json for Legend Clover X v6.
 
 Architecture:
   - 12 common-* packs (10 base + 2 lang): shared across Windows & Android.
@@ -31,8 +31,8 @@ except ImportError:
     lz4 = None
 
 REPO = Path(__file__).resolve().parent.parent
-_DEFAULT_ARCHIVE = r"$LEGECLO_ARCHIVE_DIR" if os.name == "nt" else "$LEGECLO_ARCHIVE_DIR"
-ARCHIVE = Path(os.environ.get("LEGECLO_ARCHIVE", _DEFAULT_ARCHIVE))
+_archive_env = os.environ.get("LEGECLO_ARCHIVE_DIR") or os.environ.get("LEGECLO_ARCHIVE") or ""
+ARCHIVE = Path(_archive_env) if _archive_env else (REPO.parent / "archive")
 AU_DIR = REPO / "generated" / "asset_union"
 WINR_OV_DIR = REPO / "generated" / "winr_overlay"
 DGS_OV_DIR = REPO / "generated" / "dgs_overlay"
@@ -54,7 +54,7 @@ def prepare_common_unityfs(raw: bytes, target_plat: int = 13):
     if not raw.startswith(b"UnityFS\x00"):
         return raw, -1
     if lz4 is None:
-        raise RuntimeError("lz4.block module required to build common UnityFS packs; run with $LEGECLO_TOOLS_ROOT/venv/bin/python")
+        raise RuntimeError("lz4.block module required to build common UnityFS packs; install lz4 in your Python environment.")
 
     _, p = _read_cstr(raw, 0)
     ver = struct.unpack_from(">I", raw, p)[0]
@@ -542,7 +542,7 @@ def main():
 
     manifest = {
         "version": 1,
-        "asset_tag": "v6.0",
+        "asset_tag": "v6.0-assets",
         "packs": manifest_packs,
     }
     MANIFEST_OUT.parent.mkdir(parents=True, exist_ok=True)

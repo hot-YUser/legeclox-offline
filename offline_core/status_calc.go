@@ -573,55 +573,6 @@ func applyExactResultToCharMap(ch map[string]any, isSupport bool, r ExactCharRes
 	}
 }
 
-// migrateSaveStatusFormulaLocked losslessly upgrades pre-v6 exact-formula saves to exact JP 5.1.0 StatusList.
-func (gs *GameState) migrateSaveStatusFormulaLocked(res map[string]any) {
-	if gs.StatusTables == nil || res == nil {
-		return
-	}
-	if toInt(res["offline_status_formula_ver"], 0) >= 2 {
-		return
-	}
-	cl, ok := res["CharacterList"].(map[string]any)
-	if !ok || cl == nil {
-		res["offline_status_formula_ver"] = 2
-		return
-	}
-	snap := buildUserProgSnapshot(res)
-	for _, spec := range []struct {
-		key    string
-		isSupp bool
-	}{
-		{"mainCharacterList", false},
-		{"supportCharacterList", true},
-	} {
-		arr, ok := cl[spec.key].([]any)
-		if !ok {
-			continue
-		}
-		for _, it := range arr {
-			ch, ok := it.(map[string]any)
-			if !ok {
-				continue
-			}
-			if r, ok2 := gs.ComputeExactCharStatus(snap, ch, spec.isSupp, nil, ""); ok2 {
-				applyExactResultToCharMap(ch, spec.isSupp, r)
-			}
-		}
-	}
-	// Refresh encyclopedia max status preview from exact seed if available
-	if b, err := gs.CoreFS.ReadFile("seed", "full_max_user_data.json"); err == nil {
-		var seed map[string]any
-		if json.Unmarshal(b, &seed) == nil {
-			if sr, ok := seed["result"].(map[string]any); ok {
-				if sv := sr["all_character_max_status_list"]; sv != nil {
-					res["all_character_max_status_list"] = sv
-				}
-			}
-		}
-	}
-	res["offline_status_formula_ver"] = 2
-}
-
 func (gs *GameState) eraAllowedEngagesLocked(ver string) []string {
 	out := []string{}
 	if gs.Era == nil || ver == "" {

@@ -1,6 +1,6 @@
 {
   "app_title": "傳奇四葉草 X Offline",
-  "version_label": "v6.0.0",
+  "version_label": "v6.0.1",
   "tab_home": "首頁",
   "tab_save": "存檔",
   "tab_assets": "資源",
@@ -183,6 +183,7 @@
   "msg_trans_import_err": "翻譯檔匯入失敗",
   "dl_downloading": "下載中...",
   "dl_extracting": "解壓中...",
+  "pack_download_failed": "資源包下載失敗",
   "btn_back": "返回",
   "btn_apply_level": "套用等級",
   "btn_engage_all": "可婚約全開 (244)",

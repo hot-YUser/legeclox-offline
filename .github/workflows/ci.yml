@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  go-and-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        run: go vet ./offline_core/...
+
+      - name: Run offline_core unit tests
+        run: go test ./offline_core/...
+
+      - name: Verify locale key alignment
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          langs = ("zh-TW", "zh-CN", "ja", "en")
+          keysets = {}
+          for lang in langs:
+              p = Path("locales") / lang / "console.json"
+              data = json.loads(p.read_text(encoding="utf-8"))
+              keysets[lang] = set(data.keys())
+
+          base_lang = "zh-TW"
+          base = keysets[base_lang]
+          failed = False
+          for lang in langs:
+              missing = sorted(base - keysets[lang])
+              extra = sorted(keysets[lang] - base)
+              if missing or extra:
+                  print(f"[FAIL] locales/{lang}/console.json missing={missing} extra={extra}")
+                  failed = True
+          if failed:
+              raise SystemExit(1)
+          print(f"[PASS] All 4 locales share {len(base)} identical keys.")
+          PY
+
+      - name: Scan for sensitive strings and hardcoded local paths
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          patterns = [
+              ("cross_project_tool", re.compile("".join(["love", "live", "_tools"]), re.IGNORECASE)),
+              ("legacy_ks_env", re.compile("".join(["LINKLIKE", "_KS_PASS"]), re.IGNORECASE)),
+              ("personal_user", re.compile(r"(?<![A-Za-z0-9-])" + "".join(["Y", "User"]) + r"(?![A-Za-z0-9])")),
+              ("device_hostname", re.compile("".join(["DESK", "TOP-"]) + r"[A-Z0-9]{4,}")),
+              ("local_wsl_archive", re.compile("/mnt/d/" + "".join(["legeclox_", "archive"]), re.IGNORECASE)),
+              ("local_wsl_repo", re.compile("/mnt/d/" + "".join(["legeclox_", "offline"]), re.IGNORECASE)),
+              ("local_win_repo", re.compile(r"D:\\" + "".join(["legeclox_", "offline"]), re.IGNORECASE)),
+          ]
+          skip_dirs = {".git", ".agents", "out", "generated", "assets_rescued", "__pycache__", "build", ".gradle"}
+          skip_exts = {".so", ".dll", ".exe", ".apk", ".png", ".jpg", ".ico", ".zip", ".gz", ".unity3d", ".syso"}
+          skip_files = {"verify_release.py", "prepare_release.py"}
+
+          hits = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in skip_dirs]
+              for fn in files:
+                  if fn in skip_files:
+                      continue
+                  p = Path(root) / fn
+                  if p.suffix.lower() in skip_exts:
+                      continue
+                  txt = p.read_text(encoding="utf-8", errors="ignore")
+                  for name, pat in patterns:
+                      if pat.search(txt):
+                          hits.append(f"{p.as_posix()} ({name})")
+          if hits:
+              print("[FAIL] Sensitive or hardcoded local path patterns detected:")
+              for h in hits:
+                  print(f"  - {h}")
+              raise SystemExit(1)
+          print("[PASS] No sensitive strings or hardcoded local paths found.")
+          PY

@@ -2,10 +2,13 @@
 ; Encoded in UTF-8 with BOM (CRLF) for full Unicode CJK/JP wizard support.
 
 #ifndef AppVersion
-  #define AppVersion "6.0.0"
+  #define AppVersion "6.0.1"
+#endif
+#ifndef VersionInfoVersion
+  #define VersionInfoVersion AppVersion + ".0"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\out\windows_v6.0.0"
+  #define SourceDir "..\out\windows_v6.0.1"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\out"
@@ -44,7 +47,7 @@ LanguageDetectionMethod=uilanguage
 CloseApplications=yes
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#VersionInfoVersion}
 VersionInfoProductName=Legend Clover X Offline
 VersionInfoDescription=Legend Clover X Offline Setup
 VersionInfoCompany=LegecloOffline
@@ -88,6 +91,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; Clean up legacy root-level offline files if upgrading over an older flat layout
 Type: files; Name: "{app}\LegecloOffline.exe"
 Type: files; Name: "{app}\core_data.zip"
+Type: files; Name: "{app}\legeclo_offline.ini"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "save_data\*,assets\*,legeclox_cl_Data\user_data\*,legeclox_cl_Data\resource\*,legeclox_cl_Data\cache\*,legeclox_cl_Data\PlayerPrefs\*,legeclox_cl.exe.WebView2\*,*.log,offline\*.log,offline\legeclo_offline.ini,legeclo_offline.ini,*setup*.exe"
@@ -121,6 +125,18 @@ function CreateFileW(
 function CloseHandle(hObject: Integer): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 
+function SetEnvironmentVariableW(
+  lpName: string;
+  lpValue: string
+): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+function ClearEnvironmentVariableW(
+  lpName: string;
+  lpValue: Cardinal
+): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
 var
   DirNoticeLabel: TNewStaticText;
 
@@ -152,27 +168,27 @@ begin
     IsExeFileLocked(Base + 'LegecloOffline.exe');
 end;
 
-function EscapePowerShellSingleQuoted(const S: String): String;
-begin
-  Result := S;
-  StringChangeEx(Result, '''', '''''', True);
-end;
-
 procedure StopAppProcessesInDir(const AppDir: String);
 var
-  PsCmd, EscDir: String;
+  PsCmd: String;
   ResultCode, Retry: Integer;
 begin
   if AppDir = '' then
     Exit;
-  EscDir := EscapePowerShellSingleQuoted(AddBackslash(AppDir));
-  PsCmd :=
-    '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
-    '$dir = ''' + EscDir + '''; ' +
-    'Get-Process -Name legeclox_cl,LegecloOffline -ErrorAction SilentlyContinue | ' +
-    'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
-    'Stop-Process -Force -ErrorAction SilentlyContinue"';
-  Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not SetEnvironmentVariableW('LEGECLO_INSTALL_DIR', AddBackslash(AppDir)) then
+    Exit;
+  try
+    PsCmd :=
+      '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
+      '$dir = $env:LEGECLO_INSTALL_DIR; ' +
+      'if ($dir) { ' +
+      'Get-Process -Name legeclox_cl,LegecloOffline -ErrorAction SilentlyContinue | ' +
+      'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+      'Stop-Process -Force -ErrorAction SilentlyContinue }"';
+    Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  finally
+    ClearEnvironmentVariableW('LEGECLO_INSTALL_DIR', 0);
+  end;
   for Retry := 1 to 15 do
   begin
     if not IsAppRunningInDir(AppDir) then
@@ -283,7 +299,7 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  AppDir, Base: String;
+  AppDir, Base, LocalAppDir: String;
   SaveDataDir, AssetsDir, UnityUserDataDir, UnityResourceDir: String;
   HasPreservedData, RemoveAll: Boolean;
 begin
@@ -318,6 +334,12 @@ begin
       DelTree(Base + 'offline', True, True, True);
       DelTree(Base + 'legeclox_cl_Data', True, True, True);
       DelTree(Base + 'legeclox_cl.exe.WebView2', True, True, True);
+      LocalAppDir := ExpandConstant('{localappdata}');
+      if LocalAppDir <> '' then
+      begin
+        DelTree(AddBackslash(LocalAppDir) + 'LegecloOffline\WebView2', True, True, True);
+        RemoveDir(AddBackslash(LocalAppDir) + 'LegecloOffline');
+      end;
       DelTree(AppDir, True, True, True);
     end
     else

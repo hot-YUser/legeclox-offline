@@ -535,33 +535,6 @@ func (gs *GameState) buildCanonicalMasterRankDataLocked(mr int, existing map[str
 	}
 }
 
-// healMasterRankDataLocked unconditionally repairs missing, truncated, or malformed master_rank_data
-// (e.g. legacy saves missing unreleased Master_Rank_03..20 or carrying empty/string release_cost_list).
-func (gs *GameState) healMasterRankDataLocked(res map[string]any) {
-	if res == nil {
-		return
-	}
-	ud, _ := res["UserData"].(map[string]any)
-	oldMrd, _ := res["master_rank_data"].(map[string]any)
-	mr := 0
-	if oldMrd != nil {
-		mr = toInt(oldMrd["master_rank"], 0)
-	}
-	if ud != nil {
-		if umr := toInt(ud["master_rank"], 0); umr > mr && oldMrd == nil {
-			mr = umr
-		}
-		if toInt(ud["level"], 1) < 100 {
-			mr = 0
-		}
-	}
-	canonical := gs.buildCanonicalMasterRankDataLocked(mr, oldMrd)
-	res["master_rank_data"] = canonical
-	if ud != nil {
-		ud["master_rank"] = toInt(canonical["master_rank"], 0)
-	}
-}
-
 func towerQuestFloor(qid string) int {
 	idx := strings.LastIndex(qid, "_")
 	if idx < 0 || idx+1 >= len(qid) {
@@ -1376,164 +1349,10 @@ func (gs *GameState) applyPart1ClearPresetLocked() error {
 		}
 	}
 
+	gs.ensureAllOwnedInitialSkillsLocked(gs.resultMapLocked())
 	gs.recalcAllOwnedCharsLocked()
-	gs.UserData = gs.normalizeImportedSaveForModeLocked(gs.UserData, "part1_clear")
 	gs.enforceInfiniteCapsLocked()
 	return nil
-}
-
-// fullMaxDowngradeSnapshot preserves the 4 progression fields that
-// normalizeImportedSaveForModeLocked("full_max") unconditionally raises back to cap.
-type fullMaxDowngradeSnapshot struct {
-	mainClassLevels    []int
-	supportClassLevels []int
-	memoryNodeLevels   []int
-	amuletStats        [][4]int // current_level, max_level, current_exp, max_exp
-	equipStats         [][4]int // CurrentLevel, MaxLevel, CurrentExp, MaxExp
-}
-
-func captureFullMaxDowngradeFields(root map[string]any) *fullMaxDowngradeSnapshot {
-	res, _ := root["result"].(map[string]any)
-	if res == nil {
-		res = root
-	}
-	snap := &fullMaxDowngradeSnapshot{}
-	if cl, ok := res["CharacterList"].(map[string]any); ok {
-		if arr, ok := cl["mainCharacterList"].([]any); ok {
-			snap.mainClassLevels = make([]int, len(arr))
-			for i, it := range arr {
-				if ch, ok := it.(map[string]any); ok {
-					snap.mainClassLevels[i] = toInt(ch["class_level"], -1)
-				} else {
-					snap.mainClassLevels[i] = -1
-				}
-			}
-		}
-		if arr, ok := cl["supportCharacterList"].([]any); ok {
-			snap.supportClassLevels = make([]int, len(arr))
-			for i, it := range arr {
-				if ch, ok := it.(map[string]any); ok {
-					snap.supportClassLevels[i] = toInt(ch["class_level"], -1)
-				} else {
-					snap.supportClassLevels[i] = -1
-				}
-			}
-		}
-	}
-	if mb, ok := res["memory_book"].(map[string]any); ok {
-		if arr, ok := mb["memory_book_node_list"].([]any); ok {
-			snap.memoryNodeLevels = make([]int, len(arr))
-			for i, it := range arr {
-				if m, ok := it.(map[string]any); ok {
-					snap.memoryNodeLevels[i] = toInt(m["level"], -1)
-				} else {
-					snap.memoryNodeLevels[i] = -1
-				}
-			}
-		}
-	}
-	if il, ok := res["ItemList"].(map[string]any); ok {
-		if arr, ok := il["amulet_list"].([]any); ok {
-			snap.amuletStats = make([][4]int, len(arr))
-			for i, it := range arr {
-				if am, ok := it.(map[string]any); ok {
-					snap.amuletStats[i] = [4]int{
-						toInt(am["current_level"], -1),
-						toInt(am["max_level"], -1),
-						toInt(am["current_exp"], -1),
-						toInt(am["max_exp"], -1),
-					}
-				} else {
-					snap.amuletStats[i] = [4]int{-1, -1, -1, -1}
-				}
-			}
-		}
-		if arr, ok := il["EquipmentList"].([]any); ok {
-			snap.equipStats = make([][4]int, len(arr))
-			for i, it := range arr {
-				if eq, ok := it.(map[string]any); ok {
-					snap.equipStats[i] = [4]int{
-						toInt(eq["CurrentLevel"], -1),
-						toInt(eq["MaxLevel"], -1),
-						toInt(eq["CurrentExp"], -1),
-						toInt(eq["MaxExp"], -1),
-					}
-				} else {
-					snap.equipStats[i] = [4]int{-1, -1, -1, -1}
-				}
-			}
-		}
-	}
-	return snap
-}
-
-func (s *fullMaxDowngradeSnapshot) restore(root map[string]any) {
-	if s == nil {
-		return
-	}
-	res, _ := root["result"].(map[string]any)
-	if res == nil {
-		res = root
-	}
-	if cl, ok := res["CharacterList"].(map[string]any); ok {
-		if arr, ok := cl["mainCharacterList"].([]any); ok && len(arr) == len(s.mainClassLevels) {
-			for i, it := range arr {
-				if ch, ok := it.(map[string]any); ok && s.mainClassLevels[i] >= 0 {
-					ch["class_level"] = s.mainClassLevels[i]
-				}
-			}
-		}
-		if arr, ok := cl["supportCharacterList"].([]any); ok && len(arr) == len(s.supportClassLevels) {
-			for i, it := range arr {
-				if ch, ok := it.(map[string]any); ok && s.supportClassLevels[i] >= 0 {
-					ch["class_level"] = s.supportClassLevels[i]
-				}
-			}
-		}
-	}
-	if mb, ok := res["memory_book"].(map[string]any); ok {
-		if arr, ok := mb["memory_book_node_list"].([]any); ok && len(arr) == len(s.memoryNodeLevels) {
-			for i, it := range arr {
-				if m, ok := it.(map[string]any); ok && s.memoryNodeLevels[i] >= 0 {
-					m["level"] = s.memoryNodeLevels[i]
-				}
-			}
-		}
-	}
-	if il, ok := res["ItemList"].(map[string]any); ok {
-		if arr, ok := il["amulet_list"].([]any); ok && len(arr) == len(s.amuletStats) {
-			for i, it := range arr {
-				if am, ok := it.(map[string]any); ok && s.amuletStats[i][0] >= 0 {
-					am["current_level"] = s.amuletStats[i][0]
-					if s.amuletStats[i][1] >= 0 {
-						am["max_level"] = s.amuletStats[i][1]
-					}
-					if s.amuletStats[i][2] >= 0 {
-						am["current_exp"] = s.amuletStats[i][2]
-					}
-					if s.amuletStats[i][3] >= 0 {
-						am["max_exp"] = s.amuletStats[i][3]
-					}
-				}
-			}
-		}
-		if arr, ok := il["EquipmentList"].([]any); ok && len(arr) == len(s.equipStats) {
-			for i, it := range arr {
-				if eq, ok := it.(map[string]any); ok && s.equipStats[i][0] >= 0 {
-					eq["CurrentLevel"] = s.equipStats[i][0]
-					if s.equipStats[i][1] >= 0 {
-						eq["MaxLevel"] = s.equipStats[i][1]
-					}
-					if s.equipStats[i][2] >= 0 {
-						eq["CurrentExp"] = s.equipStats[i][2]
-					}
-					if s.equipStats[i][3] >= 0 {
-						eq["MaxExp"] = s.equipStats[i][3]
-					}
-				}
-			}
-		}
-	}
 }
 
 // --- Slot Context Runner (Supports Both Active & Inactive Slots Atomically with Undo Snapshot) ---
@@ -1584,18 +1403,8 @@ func (gs *GameState) withSlotStateLocked(slotID string, saveUndo bool, fn func(s
 		return err
 	}
 
-	// Post-mutation invariant normalization & recalculation.
-	// On full_max slots, preserve editor-edited class_level, memory_book_node_list,
-	// EquipmentList, and amulet_list levels so deliberate downgrades are not overwritten
-	// back to max caps by normalizeImportedSaveForModeLocked.
-	var editorSnap *fullMaxDowngradeSnapshot
-	if normalizeSlotMode(sm.Mode) == "full_max" {
-		editorSnap = captureFullMaxDowngradeFields(gs.UserData)
-	}
-	gs.UserData = gs.normalizeImportedSaveForModeLocked(gs.UserData, sm.Mode)
-	if editorSnap != nil {
-		editorSnap.restore(gs.UserData)
-	}
+	// Post-mutation invariant caps & exact character stat recalculation.
+	gs.ensureAllOwnedInitialSkillsLocked(gs.resultMapLocked())
 	gs.enforceInfiniteCapsLocked()
 	gs.recalcAllOwnedCharsLocked()
 
@@ -2681,8 +2490,10 @@ func (gs *GameState) handleSaveEditorAPI(w http.ResponseWriter, r *http.Request)
 			writeJSON(w, 500, map[string]any{"ok": false, "error": "corrupted undo snapshot"})
 			return
 		}
-		norm := gs.normalizeImportedSaveForModeLocked(restored, sm.Mode)
-		b, _ := json.Marshal(norm)
+		if restored["result"] == nil && restored["UserData"] != nil {
+			restored = map[string]any{"result": restored}
+		}
+		b, _ := json.Marshal(restored)
 		_ = writeAtomic(filepath.Join(gs.slotDir(slotID), "save_state.json"), b)
 		_ = os.Remove(undoPath)
 		if sm.PrefsEpoch <= 0 {
@@ -2690,11 +2501,12 @@ func (gs *GameState) handleSaveEditorAPI(w http.ResponseWriter, r *http.Request)
 		}
 		sm.PrefsEpoch++
 		if slotID == gs.Slots.ActiveSlotID {
-			gs.UserData = norm
+			gs.UserData = restored
 			gs.enforceInfiniteCapsLocked()
+			gs.recalcAllOwnedCharsLocked()
 			_ = gs.saveUserDataLocked()
 		} else {
-			gs.refreshSlotMetaSummaryLocked(sm, norm)
+			gs.refreshSlotMetaSummaryLocked(sm, restored)
 			_ = gs.saveSlotsIndexLocked()
 		}
 		insp, _ := gs.buildInspectorLocked(slotID, cl)

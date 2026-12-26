@@ -207,7 +207,7 @@ func (gs *GameState) buildSeedObjectLocked(mode string) (map[string]any, []byte,
 	return seedObj, seedBytes, nil
 }
 
-// initSlotsLocked initializes multi-slot storage, losslessly migrating any legacy root save_state.json -> slot_1.
+// initSlotsLocked initializes multi-slot storage under <SaveDir>/slots/.
 func (gs *GameState) initSlotsLocked() error {
 	if err := os.MkdirAll(gs.slotsRootDir(), 0o755); err != nil {
 		return err
@@ -234,28 +234,13 @@ func (gs *GameState) initSlotsLocked() error {
 		}
 	}
 
-	// First-time multi-slot setup: migrate legacy root save_state.json & gacha_history.json into slot_1 losslessly.
+	// First-time multi-slot setup: create clean slot_1 and initialize from seed.
 	now := time.Now().Unix()
 	slot1Dir := gs.slotDir("slot_1")
 	if err := os.MkdirAll(slot1Dir, 0o755); err != nil {
 		return err
 	}
-	legacySave := filepath.Join(gs.SaveDir, "save_state.json")
-	legacyGacha := filepath.Join(gs.SaveDir, "gacha_history.json")
-	slot1Save := filepath.Join(slot1Dir, "save_state.json")
-	slot1Gacha := filepath.Join(slot1Dir, "gacha_history.json")
-
 	mode := normalizeSlotMode(gs.Cfg.SaveMode)
-	if raw, err := os.ReadFile(legacySave); err == nil && len(raw) > 2 {
-		_ = writeAtomic(slot1Save, raw)
-		// Keep a one-time backup name rather than deleting in case external tools ever inspect it
-		_ = os.Rename(legacySave, filepath.Join(gs.SaveDir, "save_state.legacy.bak"))
-	}
-	if raw, err := os.ReadFile(legacyGacha); err == nil && len(raw) > 1 {
-		_ = writeAtomic(slot1Gacha, raw)
-		_ = os.Rename(legacyGacha, filepath.Join(gs.SaveDir, "gacha_history.legacy.bak"))
-	}
-
 	slotName := "Slot 1"
 	if mode == "fresh" {
 		slotName = "Slot 1 (Fresh)"
@@ -297,7 +282,8 @@ func (gs *GameState) loadActiveSlotFromDiskLocked() error {
 			if parsed["result"] == nil && parsed["UserData"] != nil {
 				parsed = map[string]any{"result": parsed}
 			}
-			gs.UserData = gs.normalizeImportedSaveForModeLocked(parsed, sm.Mode)
+			gs.UserData = parsed
+			gs.refreshSaveSessionFieldsLocked(gs.resultMapLocked())
 		} else {
 			if err2 := gs.loadSeedLocked(sm.Mode); err2 != nil {
 				return err2
@@ -316,12 +302,6 @@ func (gs *GameState) loadActiveSlotFromDiskLocked() error {
 	gs.Cfg.SaveMode = sm.Mode
 	gs.Cfg.UnlimitedStamina = true
 	gs.enforceInfiniteCapsLocked()
-	if _, bumpEpoch := gs.sanitizeFreshTutorialStateLocked(); bumpEpoch {
-		if sm.PrefsEpoch <= 0 {
-			sm.PrefsEpoch = 1
-		}
-		sm.PrefsEpoch++
-	}
 	gs.refreshActiveSlotSummaryLocked()
 	_ = gs.saveUserDataLocked()
 	_ = gs.saveSlotsIndexLocked()
@@ -721,6 +701,8 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			gs.Slots.ActiveSlotID = kept[0].ID
 			_ = gs.loadActiveSlotFromDiskLocked()
 			gs.bumpGachaGenLocked()
+			_ = gs.saveConfigLocked()
+			gs.writeHookIniLocked()
 		}
 		_ = gs.saveSlotsIndexLocked()
 		list := gs.listSlotsLocked()
@@ -729,24 +711,32 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, 200, map[string]any{"ok": true, "active_slot_id": active, "slots": list})
 
 	case "/console/api/slots/export":
-		targetID := r.URL.Query().Get("slot_id")
+		targetID := strings.TrimSpace(r.URL.Query().Get("slot_id"))
 		gs.mu.RLock()
-		if targetID == "" {
+		if targetID == "" && gs.Slots != nil {
 			targetID = gs.Slots.ActiveSlotID
 		}
+		sm := gs.findSlotMetaLocked(targetID)
+		if sm == nil {
+			gs.mu.RUnlock()
+			writeJSON(w, 404, map[string]any{"error": "slot not found"})
+			return
+		}
+		safeID := sm.ID
 		var b []byte
-		if targetID == gs.Slots.ActiveSlotID {
+		if safeID == gs.Slots.ActiveSlotID {
 			b, _ = json.MarshalIndent(gs.UserData, "", "  ")
 		} else {
-			b, _ = os.ReadFile(filepath.Join(gs.slotDir(targetID), "save_state.json"))
+			b, _ = os.ReadFile(filepath.Join(gs.slotDir(safeID), "save_state.json"))
 		}
 		gs.mu.RUnlock()
 		if len(b) == 0 {
 			writeJSON(w, 404, map[string]any{"error": "slot save not found"})
 			return
 		}
+		safeFilename := sanitizeSlotExportFilename(safeID)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=legeclo_%s.json", targetID))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=legeclo_%s.json", safeFilename))
 		_, _ = w.Write(b)
 
 	case "/console/api/slots/import":
@@ -783,7 +773,7 @@ func (gs *GameState) handleSlotsConsoleAPI(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, 404, map[string]any{"error": "slot not found"})
 			return
 		}
-		norm := gs.normalizeImportedSaveForModeLocked(parsed, sm.Mode)
+		norm := gs.sanitizeImportedSaveLocked(parsed)
 		b, _ := json.Marshal(norm)
 		_ = os.MkdirAll(gs.slotDir(targetID), 0o755)
 		_ = writeAtomic(filepath.Join(gs.slotDir(targetID), "save_state.json"), b)

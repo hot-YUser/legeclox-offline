@@ -1,6 +1,6 @@
 {
   "app_title": "れじぇくろ！ X Offline",
-  "version_label": "v6.0.0",
+  "version_label": "v6.0.1",
   "tab_home": "ホーム",
   "tab_save": "セーブ",
   "tab_assets": "リソース",
@@ -183,6 +183,7 @@
   "msg_trans_import_err": "翻訳ファイルの読み込みに失敗しました",
   "dl_downloading": "ダウンロード中...",
   "dl_extracting": "展開中...",
+  "pack_download_failed": "リソースパックのダウンロードに失敗しました",
   "btn_back": "戻る",
   "btn_apply_level": "ランクを適用",
   "btn_engage_all": "エンゲージ全解放 (244)",

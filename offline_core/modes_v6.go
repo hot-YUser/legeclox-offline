@@ -620,15 +620,6 @@ func (gs *GameState) abyssalMazeStateLocked(mazeID string) map[string]any {
 		}
 		res["offline_abyssal_maze_state"] = am
 	}
-	// Normalize legacy saves where selected_preset was stored as a string instead of bool
-	if _, isBool := am["selected_preset"].(bool); !isBool {
-		hasSlots := len(gs.abyssalPresetSlotsLocked(mazeID)) > 0
-		am["selected_preset"] = hasSlots
-		if !hasSlots {
-			am["selected_door_id"] = 0
-			am["selected_effect_id"] = 0
-		}
-	}
 	if doors, _ := am["doors"].([]any); len(doors) == 0 {
 		am["doors"], am["effects"] = gs.generateAbyssalDoorsLocked(toInt(am["now_position"], 1))
 	}

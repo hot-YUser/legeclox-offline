@@ -996,7 +996,7 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 
 	// 1. GET /console/api/status embeds translation_mode, translations & default zh-TW community URL
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/console/api/status", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18590/console/api/status", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("console status failed: %d", rec.Code)
 	}
@@ -1027,7 +1027,7 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 	gs.Cfg.CommunityTransURL = ""
 	gs.mu.Unlock()
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/sync", strings.NewReader(`{}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/sync", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "COMMUNITY_URL_NOT_CONFIGURED") {
 		t.Fatalf("expected 400 COMMUNITY_URL_NOT_CONFIGURED, got %d %s", rec.Code, rec.Body.String())
 	}
@@ -1061,7 +1061,7 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 
 	// Reject layer=ai on sync
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/sync",
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/sync",
 		strings.NewReader(`{"url":"`+srv.URL+`/ai.gz"}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("sync must reject layer=ai, got %d %s", rec.Code, rec.Body.String())
@@ -1069,7 +1069,7 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 
 	// Reject sha256 mismatch
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/sync",
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/sync",
 		strings.NewReader(`{"url":"`+srv.URL+`/comm.gz","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("sync must reject sha256 mismatch, got %d %s", rec.Code, rec.Body.String())
@@ -1077,7 +1077,7 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 
 	// Accept valid human sync with matching sha256
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/sync",
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/sync",
 		strings.NewReader(`{"url":"`+srv.URL+`/comm.gz","sha256":"`+commSHA+`"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("valid sync failed: %d %s", rec.Code, rec.Body.String())
@@ -1091,20 +1091,20 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 	// 4. POST /console/api/translations/import:
 	// 4a. Reject AI pack uploaded to default ?layer=community
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/import", bytes.NewReader(aiGz)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/import", bytes.NewReader(aiGz)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("import must reject AI pack into community layer: %d %s", rec.Code, rec.Body.String())
 	}
 	// 4b. Reject AI single-file legeclo_trans_v1 into community layer
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/import?layer=community",
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/import?layer=community",
 		strings.NewReader(`{"schema":"legeclo_trans_v1","layer":"ai","lang":"zh-TW","category":"scenario","file_id":"sc_1","entries":{}}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("import must reject AI single-file into community layer: %d %s", rec.Code, rec.Body.String())
 	}
 	// 4c. Reject human pack into ?layer=ai
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/import?layer=ai", bytes.NewReader(commGz)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/import?layer=ai", bytes.NewReader(commGz)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("import must reject human pack into AI layer: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1115,7 +1115,7 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 	fw, _ := mw.CreateFormFile("file", "ai_zh_tw.lctrans.gz")
 	_, _ = fw.Write(aiGz)
 	_ = mw.Close()
-	req := httptest.NewRequest(http.MethodPost, "/console/api/translations/import?layer=ai", &mpBuf)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/import?layer=ai", &mpBuf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -1146,7 +1146,7 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
   }
 }`
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/import?layer=community",
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/import?layer=community",
 		strings.NewReader(singleTrans)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("single-file legeclo_trans_v1 import failed: %d %s", rec.Code, rec.Body.String())
@@ -1159,12 +1159,12 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 
 	// 5. POST /console/api/translations/mode persists to config.json and rejects invalid mode
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/mode", strings.NewReader(`{"mode":"bogus"}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/mode", strings.NewReader(`{"mode":"bogus"}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid mode, got %d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/translations/mode", strings.NewReader(`{"mode":"community"}`)))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/mode", strings.NewReader(`{"mode":"community"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("mode switch to community failed: %d %s", rec.Code, rec.Body.String())
 	}

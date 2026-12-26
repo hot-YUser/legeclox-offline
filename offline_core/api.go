@@ -1922,9 +1922,6 @@ func (gs *GameState) handleUserProfileUpdate(w http.ResponseWriter, r *http.Requ
 					setStill = true
 				} else if k == "story_id" && len(cleaned) > 0 {
 					setStory = true
-				} else if k == "bgm_id" {
-					res["offline_user_chose_bgm"] = true
-					res["offline_bgm_default_migrated"] = true
 				}
 			}
 			// SaveMyPageMemoryItemId and SaveMyPageClimaxStoryIdList clear the opposite list locally

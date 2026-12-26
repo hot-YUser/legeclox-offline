@@ -3,8 +3,8 @@
 Compile pre-indexed offline server seed data for BOTH Windows (Go) and Android (Java)
 from JP 5.1.0 Master CSVs + rescued TW/EN live server master_load_master_data & announcements.
 
-Outputs in $LEGECLO_OFFLINE_DIR\generated\seed\:
-  - full_max_user_data.json     : Default v6.0.0 Full Maxed Mode account (439 playable chars,
+Outputs in generated/seed/:
+  - full_max_user_data.json     : Default v6 Full Maxed Mode account (439 playable chars,
                                   all stories/climax/engages/quests/items/BGs/BGMs unlocked,
                                   all missions & notices read -> zero red dots)
   - fresh_start_user_data.json  : Clean Lv.1 starter account for Fresh Start Mode
@@ -28,16 +28,20 @@ import re
 import time
 import zipfile
 
-ARCHIVE = "$LEGECLO_ARCHIVE_DIR/server_data"
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+_archive_env = os.environ.get("LEGECLO_ARCHIVE_DIR") or os.environ.get("LEGECLO_ARCHIVE") or ""
+ARCHIVE = os.path.join(_archive_env if _archive_env else str(REPO.parent / "archive"), "server_data")
 JP_MASTER_ZIP = os.path.join(ARCHIVE, "jp/master_jp_bc7b8e3c-061c-4342-9c53-29eface791f0.zip")
 TW_MASTER_LOAD = os.path.join(ARCHIVE, "live_api_captures/master_load_master_data.json")
 EN_MASTER_LOAD = os.path.join(ARCHIVE, "live_api_captures/en/master_load_master_data.json")
 TW_ANN = os.path.join(ARCHIVE, "live_api_captures/announcement_get_all_dgs.json")
 EN_ANN = os.path.join(ARCHIVE, "live_api_captures/en/announcement_get_all_dgs.json")
-JP_ANN = "$LEGECLO_OFFLINE_DIR/assets_rescued/jp_notifications/announcement_get_all_dgs.json"
+JP_ANN = str(REPO / "assets_rescued" / "jp_notifications" / "announcement_get_all_dgs.json")
 JP_FILEINFO_DGS = os.path.join(ARCHIVE, "jp/fileInfo_dgs.json")
 EN_MASTER_ZIP = os.path.join(ARCHIVE, "en/master_en_7228da0b-c556-4026-b1bc-a1b390d289e9.zip")
-OUT_DIR = "$LEGECLO_OFFLINE_DIR/generated/seed"
+OUT_DIR = str(REPO / "generated" / "seed")
 PW = b"ajR%Lv3x-_6W$c@E"
 
 NOW_UNIX = 1797454104
@@ -2402,7 +2406,7 @@ def build_gacha_index(
                         out[cid] = nm
         return out
 
-    gen_mdir = "$LEGECLO_OFFLINE_DIR/generated/master"
+    gen_mdir = str(REPO / "generated" / "master")
     cn_ja = _load_char_names(os.path.join(gen_mdir, "master_ja.zip"), zf)
     cn_tw = _load_char_names(os.path.join(gen_mdir, "master_zh_tw.zip"), tw_mzip)
     cn_en = _load_char_names(os.path.join(gen_mdir, "master_en.zip"), en_mzip)
@@ -2805,7 +2809,7 @@ def main():
     engages = read_csv_dicts(zf, "Engage/Engage.csv")
     items = read_csv_dicts(zf, "Item/ItemList.csv")
     # Also include TW/Global-exclusive items (tickets/medals merged into master_zh_tw.zip) in full_max_user_data.json
-    gen_tw_items_zip = "$LEGECLO_OFFLINE_DIR/generated/master/master_zh_tw.zip"
+    gen_tw_items_zip = str(REPO / "generated" / "master" / "master_zh_tw.zip")
     if os.path.exists(gen_tw_items_zip):
         seen_item_ids = {r.get("ItemId", "").strip() for r in items if r.get("ItemId")}
         with zipfile.ZipFile(gen_tw_items_zip) as zti:
@@ -2846,7 +2850,7 @@ def main():
     shop_ev_goods_csv = read_csv_dicts(zf, "Shop/EventGoodsTable.csv")
     shop_guild_goods_csv = read_csv_dicts(zf, "Shop/GuildGoodsTable.csv")
     # Use generated master_ja.zip ReEventGoodsTable.csv if present so newly appended Re-Event goods are included!
-    gen_ja_mzip = "$LEGECLO_OFFLINE_DIR/generated/master/master_ja.zip"
+    gen_ja_mzip = str(REPO / "generated" / "master" / "master_ja.zip")
     if os.path.exists(gen_ja_mzip):
         with zipfile.ZipFile(gen_ja_mzip) as zgj:
             shop_re_goods_csv = read_csv_dicts(zgj, "Shop/ReEventGoodsTable.csv")
@@ -3755,7 +3759,7 @@ def main():
                 "UserData": {
                     "id": 100001,
                     "name": "隊長",
-                    "profileMessage": "Legend Clover X v6.0.0 Offline" if maxed else "",
+                    "profileMessage": "Legend Clover X Offline" if maxed else "",
                     "profileCharacterMasterId": all_main_ids[0] if all_main_ids else "Ch000100101",
                     "profileFrameMasterId": "Item_PlayerIconFrame_0000",
                     "activeLegendPass": maxed,
@@ -3883,7 +3887,6 @@ def main():
                 "having_shop_list": [],
                 "item_format_list": [],
                 "present_item_format_list": [],
-                "offline_status_formula_ver": 2,
             }
         }
 
@@ -4698,7 +4701,7 @@ def main():
 
     # Load generated master_zh_tw.zip ItemList & ALL 6 fileInfo manifests for strict build-time gacha invariants
     valid_item_ids = None
-    gen_tw_mzip = "$LEGECLO_OFFLINE_DIR/generated/master/master_zh_tw.zip"
+    gen_tw_mzip = str(REPO / "generated" / "master" / "master_zh_tw.zip")
     if os.path.exists(gen_tw_mzip):
         with zipfile.ZipFile(gen_tw_mzip) as zgt:
             valid_item_ids = {r.get("ItemId", "").strip() for r in read_csv_dicts(zgt, "Item/ItemList.csv") if r.get("ItemId")}
@@ -4706,7 +4709,7 @@ def main():
     for lang_k, suf_k in (("ja", "ja"), ("zh-TW", "zh_tw"), ("en", "en")):
         common_paths = None
         for plat_k in ("dgs", "winr"):
-            gen_fi = f"$LEGECLO_OFFLINE_DIR/generated/asset_union/fileInfo_{plat_k}_{suf_k}.json"
+            gen_fi = str(REPO / "generated" / "asset_union" / f"fileInfo_{plat_k}_{suf_k}.json")
             if os.path.exists(gen_fi):
                 fi_obj = json.load(open(gen_fi, "r", encoding="utf-8"))
                 p_set = {e["Name"].lower() for e in fi_obj.get("List", []) if isinstance(e, dict) and e.get("Name")}
@@ -5854,8 +5857,8 @@ def main():
     editor_catalog = build_editor_catalog(
         zf=zf,
         tw_mzip=gen_tw_mzip if os.path.exists(gen_tw_mzip) else tw_mzip,
-        en_mzip="$LEGECLO_OFFLINE_DIR/generated/master/master_en.zip"
-        if os.path.exists("$LEGECLO_OFFLINE_DIR/generated/master/master_en.zip")
+        en_mzip=str(REPO / "generated" / "master" / "master_en.zip")
+        if (REPO / "generated" / "master" / "master_en.zip").exists()
         else en_mzip,
         all_main_ids=all_main_ids,
         all_supp_ids=all_supp_ids,

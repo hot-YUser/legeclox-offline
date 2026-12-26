@@ -19,6 +19,7 @@ func doJSONReqWithStatus(t *testing.T, h http.Handler, method, path string, body
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
 	req := httptest.NewRequest(method, path, &buf)
+	req.Host = "127.0.0.1:18590"
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -434,7 +435,7 @@ func TestConfigSkipOpeningMovieAndAutoConsoleLang(t *testing.T) {
 	}
 
 	// Verify /console/api/locales honors Accept-Language when console_lang=="auto"
-	req := httptest.NewRequest("GET", "/console/api/locales", nil)
+	req := httptest.NewRequest("GET", "http://127.0.0.1:18590/console/api/locales", nil)
 	req.Header.Set("Accept-Language", "ja-JP,ja;q=0.9")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -545,24 +546,7 @@ func TestMasterRankContractAutoHealAndReleaseJewel(t *testing.T) {
 		"params":  map[string]any{"player_rank": 100},
 	})
 
-	// 2. Simulate 實機 slot_17 broken master_rank_data (only 2 jewels, empty release_cost_list, missing 03..20)
-	gs.mu.Lock()
-	broken := deepCloneAny(gs.UserData).(map[string]any)
-	bRes := broken["result"].(map[string]any)
-	bRes["UserData"].(map[string]any)["master_rank"] = 2
-	bRes["master_rank_data"] = map[string]any{
-		"master_rank": 2,
-		"completed":   false,
-		"jewel_list": []any{
-			map[string]any{"jewel_id": "Master_Rank_01", "released": true, "released_at": 1700000000, "completed_count": 1, "release_cost_list": []any{}},
-			map[string]any{"jewel_id": "Master_Rank_02", "released": true, "released_at": 1700000000, "completed_count": 1, "release_cost_list": []any{}},
-		},
-	}
-	healed := gs.normalizeImportedSaveLocked(broken)
-	gs.mu.Unlock()
-	assertCanonicalMasterRankData(t, healed["result"].(map[string]any)["master_rank_data"].(map[string]any), 2)
-
-	// 3. Test real /v1/master_rank/release_jewel: deducts RequiredCost in normal mode, promotes MR 0 -> 1
+	// 2. Test real /v1/master_rank/release_jewel: deducts RequiredCost in normal mode, promotes MR 0 -> 1
 	// Master_Rank_01_Cost_01 requires Item_Equipment_MasterRank_01 x 100
 	gs.mu.Lock()
 	gs.setItemAmountLocked("Item_Equipment_MasterRank_01", 150)
@@ -692,7 +676,7 @@ func TestEconomyModeDecoupledFromSaveMode(t *testing.T) {
 	slotID := cr["active_slot_id"].(string)
 
 	// Toggle economy to sandbox: MUST NOT mutate sm.Mode or gs.Cfg.SaveMode to full_max,
-	// MUST NOT trigger full_max normalize backfill, and MUST keep maxCharLevelForPlayerLocked() == Rank (1).
+	// and MUST keep maxCharLevelForPlayerLocked() == Rank (1).
 	ecoResp := doJSONReq(t, h, "POST", "/console/api/slots/economy", map[string]any{
 		"slot_id": slotID, "economy_mode": "sandbox",
 	})
@@ -705,7 +689,6 @@ func TestEconomyModeDecoupledFromSaveMode(t *testing.T) {
 	actMode := gs.activeSlotModeLocked()
 	isFreshEco := gs.isFreshModeLocked()
 	capLv := gs.maxCharLevelForPlayerLocked()
-	normed := gs.normalizeImportedSaveLocked(deepCloneAny(gs.UserData).(map[string]any))
 	gs.mu.Unlock()
 
 	if sm.Mode != "fresh" || cfgMode != "fresh" || actMode != "fresh" {
@@ -716,9 +699,6 @@ func TestEconomyModeDecoupledFromSaveMode(t *testing.T) {
 	}
 	if capLv != 1 {
 		t.Fatalf("maxCharLevelForPlayerLocked at Rank 1 must stay 1 in sandbox economy, got %d", capLv)
-	}
-	if mp, _ := normed["result"].(map[string]any)["MissionProgressList"].([]any); len(mp) > 0 {
-		t.Fatalf("fresh slot in sandbox economy must NOT receive full_max MissionProgressList backfill (len=%d)", len(mp))
 	}
 }
 
@@ -765,21 +745,7 @@ func TestSubQuestStarsTrialsAndSecretBoxesAcrossPresetsAndBattleWin(t *testing.T
 		t.Fatalf("full_max rewards mismatch: subAch=%d subTri=%d subBox=%d mainBox=%d (want 504/336/120/109)", sa, st, sb, mb)
 	}
 
-	// 2. Legacy full_max save with empty AchievementList/TrialList/userQuestTreasureBox auto-heals losslessly
-	gs.mu.Lock()
-	legacyFull := deepCloneAny(gs.UserData).(map[string]any)
-	lRes := legacyFull["result"].(map[string]any)
-	lRes["AchievementList"] = []any{}
-	lRes["TrialList"] = []any{}
-	lRes["userQuestTreasureBox"] = []any{}
-	healedFull := gs.normalizeImportedSaveForModeLocked(legacyFull, "full_max")
-	gs.mu.Unlock()
-	sa, st, sb, mb = countRewards(healedFull["result"].(map[string]any))
-	if sa != 504 || st != 336 || sb != 120 || mb != 109 {
-		t.Fatalf("legacy full_max auto-heal failed: subAch=%d subTri=%d subBox=%d mainBox=%d", sa, st, sb, mb)
-	}
-
-	// 3. part1_clear (R100) preset: Sub Ch 1-6 (half) have 252 stars (21 per Normal/Hard -> Hard 1-6 unlocked),
+	// 2. part1_clear (R100) preset: Sub Ch 1-6 (half) have 252 stars (21 per Normal/Hard -> Hard 1-6 unlocked),
 	//    168 trials (2/2), 60 secret boxes (5/5), Ch 7-12 stay 0, and Main Part 1 has all 109 secret boxes.
 	cr := doJSONReq(t, h, "POST", "/console/api/slots/create", map[string]any{
 		"mode": "part1_clear", "name": "R100SubCheck", "switch": true,
@@ -798,25 +764,12 @@ func TestSubQuestStarsTrialsAndSecretBoxesAcrossPresetsAndBattleWin(t *testing.T
 			}
 		}
 	}
-	// Verify legacy part1_clear auto-heal also restores exact 252/168/60/109
-	legacyP1 := deepCloneAny(gs.UserData).(map[string]any)
 	gs.mu.RUnlock()
 	if sa != 252 || st != 168 || sb != 60 || mb != 109 {
 		t.Fatalf("part1_clear rewards mismatch: subAch=%d subTri=%d subBox=%d mainBox=%d (want 252/168/60/109)", sa, st, sb, mb)
 	}
-	lpRes := legacyP1["result"].(map[string]any)
-	lpRes["AchievementList"] = []any{}
-	lpRes["TrialList"] = []any{}
-	lpRes["userQuestTreasureBox"] = []any{}
-	gs.mu.Lock()
-	healedP1 := gs.normalizeImportedSaveForModeLocked(legacyP1, "part1_clear")
-	gs.mu.Unlock()
-	sa, st, sb, mb = countRewards(healedP1["result"].(map[string]any))
-	if sa != 252 || st != 168 || sb != 60 || mb != 109 {
-		t.Fatalf("legacy part1_clear auto-heal failed: subAch=%d subTri=%d subBox=%d mainBox=%d", sa, st, sb, mb)
-	}
 
-	// 4. Save Editor set_content_clears sub_quests="all" -> 504/336/120, sub_quests="none" -> 0/0/0
+	// 3. Save Editor set_content_clears sub_quests="all" -> 504/336/120, sub_quests="none" -> 0/0/0
 	doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
 		"slot_id": slotID, "op": "set_content_clears", "params": map[string]any{"sub_quests": "all"},
 	})

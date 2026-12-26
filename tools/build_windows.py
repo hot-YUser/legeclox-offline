@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build portable & Inno Setup installer Legend Clover X v6.0.0 Windows x64 bundles."""
+"""Build portable & Inno Setup installer Legend Clover X Windows x64 bundles."""
 
 from __future__ import annotations
 
@@ -7,18 +7,74 @@ import argparse
 import gzip
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-ARCHIVE = Path(os.environ.get("LEGECLO_ARCHIVE", "$LEGECLO_ARCHIVE_DIR"))
-PC_SRC = ARCHIVE / "pc_jp" / "legeclox_cl"
-APP_VERSION = "6.0.0"
-OUT_DIR = REPO / "out" / f"windows_v{APP_VERSION}"
-LINUX_GO = Path("$LEGECLO_TOOLS_ROOT/go/bin/go")
+DEFAULT_RELEASE_VERSION = "6.0.1"
+
+
+def _resolve_archive_dir() -> Path | None:
+    for env_key in ("LEGECLO_ARCHIVE_DIR", "LEGECLO_ARCHIVE"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return Path(val)
+    return None
+
+
+def _require_archive_dir() -> Path:
+    arch = _resolve_archive_dir()
+    if arch is None:
+        raise RuntimeError(
+            "Archive directory not configured. Set LEGECLO_ARCHIVE_DIR to the local game archive root."
+        )
+    return arch
+
+
+def _find_go_bin() -> str:
+    env_go = os.environ.get("LEGECLO_GO_BIN", "").strip()
+    if env_go:
+        p = Path(env_go)
+        if p.is_file():
+            return str(p)
+        raise FileNotFoundError(f"LEGECLO_GO_BIN does not exist: {env_go}")
+    tools_root = os.environ.get("LEGECLO_TOOLS_ROOT", "").strip()
+    if tools_root:
+        for rel in ("go/bin/go", "go/bin/go.exe"):
+            cand = Path(tools_root) / rel
+            if cand.is_file():
+                return str(cand)
+    for name in ("go", "go.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise FileNotFoundError("Go compiler not found. Install Go or set LEGECLO_GO_BIN / LEGECLO_TOOLS_ROOT.")
+
+
+def _find_msys2_ucrt64_bin() -> str:
+    env_bin = os.environ.get("LEGECLO_MSYS2_BIN", "").strip()
+    if env_bin:
+        if os.name == "posix" and env_bin.startswith("/"):
+            return _to_win_path(Path(env_bin))
+        return env_bin
+    return r"C:\msys64\ucrt64\bin"
+
+
+def _parse_pe_version(version: str) -> tuple[str, str]:
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?", version.strip())
+    if not m:
+        raise ValueError(f"Invalid release version {version!r}; expected X.Y.Z or X.Y.Z.W")
+    parts = [m.group(1), m.group(2), m.group(3), m.group(4) or "0"]
+    return ",".join(parts), ".".join(parts)
+
+
+ARCHIVE = _resolve_archive_dir()
+PC_SRC = (ARCHIVE / "pc_jp" / "legeclox_cl") if ARCHIVE else None
 
 
 def run(cmd, cwd=None, env=None, timeout=180):
@@ -34,16 +90,56 @@ def run(cmd, cwd=None, env=None, timeout=180):
         raise RuntimeError(f"Command failed ({res.returncode}): {cmd}")
 
 
+def _run_win_cmd_script(lines: list[str], timeout: int = 90):
+    """Run Windows batch lines via a temporary .cmd file to avoid WSL interop quote escaping."""
+    if os.name == "nt":
+        script_dir = Path(tempfile.gettempdir())
+    else:
+        # Place the script on a Windows-backed drive so cmd.exe never sees a UNC \\wsl.localhost path.
+        script_dir = REPO / "out"
+        script_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".win_cmd_", suffix=".cmd", dir=str(script_dir))
+    tmp_cmd = Path(tmp_name)
+    try:
+        content = "@echo off\r\n" + "\r\n".join(lines) + "\r\nexit /b %ERRORLEVEL%\r\n"
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        win_cmd = _to_win_path(tmp_cmd)
+        run(["cmd.exe", "/c", win_cmd], timeout=timeout)
+    finally:
+        tmp_cmd.unlink(missing_ok=True)
+
+
 def build_version_dll():
-    cmd = (
-        r"set PATH=C:\msys64\ucrt64\bin;%PATH% && "
-        r"cd /d $LEGECLO_OFFLINE_DIR && "
-        r"gcc -shared -O2 -Wall -Wextra -Werror "
+    win_repo = _to_win_path(REPO)
+    win_repo_fwd = win_repo.replace("\\", "/")
+    posix_repo = str(REPO.resolve())
+    msys_bin = _find_msys2_ucrt64_bin()
+    prefix_flags = " ".join(
+        [
+            f'-ffile-prefix-map="{win_repo}=."',
+            f'-fmacro-prefix-map="{win_repo}=."',
+            f'-ffile-prefix-map="{win_repo_fwd}=."',
+            f'-fmacro-prefix-map="{win_repo_fwd}=."',
+            f'-ffile-prefix-map="{posix_repo}=."',
+            f'-fmacro-prefix-map="{posix_repo}=."',
+        ]
+    )
+    gcc_line = (
+        f"gcc -shared -O2 -Wall -Wextra -Werror {prefix_flags} "
         r"-o windows_hook\version.dll "
         r"windows_hook\version.c hook_common\il2cpp_hooks.c hook_common\ingame_ui.c "
         r"windows_hook\version.def -lkernel32 -lshell32 -lws2_32 -s"
     )
-    run(["cmd.exe", "/c", cmd], timeout=90)
+    _run_win_cmd_script(
+        [
+            f'set "PATH={msys_bin};%PATH%"',
+            f'cd /d "{win_repo}"',
+            "if errorlevel 1 exit /b %ERRORLEVEL%",
+            gcc_line,
+        ],
+        timeout=90,
+    )
     dll = REPO / "windows_hook" / "version.dll"
     assert dll.is_file() and dll.stat().st_size > 16_000, f"Invalid {dll}"
     print(f"[win] Built {dll} ({dll.stat().st_size:,} B)", flush=True)
@@ -142,20 +238,31 @@ def _extract_group_icon_to_ico(pe_path: Path, out_ico: Path, group_id: int = 103
 
 def extract_official_icon(out_dir: Path, out_ico: Path) -> Path:
     """Extract official multi-size .ico from legeclox_cl.exe."""
+    candidates = [out_dir / "legeclox_cl.exe"]
+    if PC_SRC is not None:
+        candidates.insert(0, PC_SRC / "legeclox_cl.exe")
     icon_src = None
-    for cand in (PC_SRC / "legeclox_cl.exe", out_dir / "legeclox_cl.exe", OUT_DIR / "legeclox_cl.exe"):
+    for cand in candidates:
         if cand.is_file():
             icon_src = cand
             break
     if icon_src is None:
-        raise RuntimeError("Cannot find legeclox_cl.exe to extract official icon")
+        raise RuntimeError(
+            "Cannot find legeclox_cl.exe to extract official icon. Set LEGECLO_ARCHIVE_DIR or place it in --out."
+        )
     cnt = _extract_group_icon_to_ico(icon_src, out_ico, group_id=103)
     print(f"[win] Extracted {cnt} icon image(s) from {icon_src} -> {out_ico} ({out_ico.stat().st_size:,} B)", flush=True)
     return out_ico
 
 
-def build_launcher_syso(out_dir: Path, tmp_dir: Path | None = None, ico_path: Path | None = None) -> Path:
+def build_launcher_syso(
+    out_dir: Path,
+    version: str = DEFAULT_RELEASE_VERSION,
+    tmp_dir: Path | None = None,
+    ico_path: Path | None = None,
+) -> Path:
     """Extract official icon from legeclox_cl.exe and compile rsrc_windows_amd64.syso via windres."""
+    pe_comma, pe_dotted = _parse_pe_version(version)
     owns_tmp = tmp_dir is None
     if tmp_dir is None:
         tmp_dir = REPO / "out" / ".win_rsrc_tmp"
@@ -174,7 +281,7 @@ def build_launcher_syso(out_dir: Path, tmp_dir: Path | None = None, ico_path: Pa
         manifest_path.write_text(
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
             '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\n'
-            '  <assemblyIdentity version="6.0.0.0" processorArchitecture="amd64" name="LegecloOffline" type="win32"/>\n'
+            f'  <assemblyIdentity version="{pe_dotted}" processorArchitecture="amd64" name="LegecloOffline" type="win32"/>\n'
             '  <description>Legend Clover X Offline</description>\n'
             '  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">\n'
             '    <security>\n'
@@ -204,8 +311,8 @@ def build_launcher_syso(out_dir: Path, tmp_dir: Path | None = None, ico_path: Pa
             '1 ICON "legeclo.ico"\n'
             '1 24 "launcher.manifest"\n'
             '1 VERSIONINFO\n'
-            'FILEVERSION 6,0,0,0\n'
-            'PRODUCTVERSION 6,0,0,0\n'
+            f'FILEVERSION {pe_comma}\n'
+            f'PRODUCTVERSION {pe_comma}\n'
             'FILEOS 0x40004\n'
             'FILETYPE 0x1\n'
             'BEGIN\n'
@@ -215,11 +322,11 @@ def build_launcher_syso(out_dir: Path, tmp_dir: Path | None = None, ico_path: Pa
             '    BEGIN\n'
             '      VALUE "CompanyName", "LegecloOffline"\n'
             '      VALUE "FileDescription", "Legend Clover X Offline"\n'
-            '      VALUE "FileVersion", "6.0.0.0"\n'
+            f'      VALUE "FileVersion", "{pe_dotted}"\n'
             '      VALUE "InternalName", "LegecloOffline"\n'
             '      VALUE "OriginalFilename", "LegecloOffline.exe"\n'
             '      VALUE "ProductName", "Legend Clover X Offline"\n'
-            '      VALUE "ProductVersion", "6.0.0.0"\n'
+            f'      VALUE "ProductVersion", "{pe_dotted}"\n'
             '    END\n'
             '  END\n'
             '  BLOCK "VarFileInfo"\n'
@@ -230,13 +337,20 @@ def build_launcher_syso(out_dir: Path, tmp_dir: Path | None = None, ico_path: Pa
             encoding="utf-8",
         )
 
-        cmd = (
-            r"set PATH=C:\msys64\ucrt64\bin;%PATH% && "
-            r"cd /d $LEGECLO_OFFLINE_DIR && "
-            r"windres.exe -O coff -F pe-x86-64 -I out\.win_rsrc_tmp "
-            r"-i out\.win_rsrc_tmp\launcher.rc -o cmd\win_launcher\rsrc_windows_amd64.syso"
+        win_repo = _to_win_path(REPO)
+        win_tmp_dir = _to_win_path(tmp_dir)
+        win_rc = _to_win_path(rc_path)
+        win_syso = _to_win_path(syso_path)
+        msys_bin = _find_msys2_ucrt64_bin()
+        _run_win_cmd_script(
+            [
+                f'set "PATH={msys_bin};%PATH%"',
+                f'cd /d "{win_repo}"',
+                "if errorlevel 1 exit /b %ERRORLEVEL%",
+                f'windres.exe -O coff -F pe-x86-64 -I "{win_tmp_dir}" -i "{win_rc}" -o "{win_syso}"',
+            ],
+            timeout=60,
         )
-        run(["cmd.exe", "/c", cmd], timeout=60)
         assert syso_path.is_file() and syso_path.stat().st_size > 100_000, f"Invalid {syso_path}"
         print(f"[win] Compiled {syso_path} ({syso_path.stat().st_size:,} B)", flush=True)
         return syso_path
@@ -247,19 +361,20 @@ def build_launcher_syso(out_dir: Path, tmp_dir: Path | None = None, ico_path: Pa
 
 def build_launcher_exe(
     out_exe: Path,
+    version: str = DEFAULT_RELEASE_VERSION,
     out_dir: Path | None = None,
     tmp_dir: Path | None = None,
     ico_path: Path | None = None,
 ):
     out_exe.parent.mkdir(parents=True, exist_ok=True)
-    build_launcher_syso(out_dir or out_exe.parent, tmp_dir=tmp_dir, ico_path=ico_path)
+    build_launcher_syso(out_dir or out_exe.parent, version=version, tmp_dir=tmp_dir, ico_path=ico_path)
     env = os.environ.copy()
     env["CGO_ENABLED"] = "0"
     env["GOOS"] = "windows"
     env["GOARCH"] = "amd64"
-    go_bin = str(LINUX_GO) if LINUX_GO.is_file() else "go.exe"
+    go_bin = _find_go_bin()
     run(
-        [go_bin, "build", "-ldflags=-H=windowsgui -s -w", "-o", str(out_exe), "./cmd/win_launcher"],
+        [go_bin, "build", "-trimpath", "-ldflags=-H=windowsgui -s -w", "-o", str(out_exe), "./cmd/win_launcher"],
         cwd=REPO,
         env=env,
         timeout=120,
@@ -316,9 +431,14 @@ def build_core_data_zip(out_zip: Path):
         # Official rescued trilingual misc static pages (jp_misc + el_tw_misc + el_en_misc, excluding large webfonts)
         misc_sources = [
             ("jp_misc", REPO / "assets_rescued" / "jp_misc"),
-            ("el_tw_misc", ARCHIVE / "server_data" / "misc_static" / "el_tw_misc"),
-            ("el_en_misc", ARCHIVE / "server_data" / "misc_static" / "el_en_misc"),
         ]
+        if ARCHIVE is not None:
+            misc_sources.extend(
+                [
+                    ("el_tw_misc", ARCHIVE / "server_data" / "misc_static" / "el_tw_misc"),
+                    ("el_en_misc", ARCHIVE / "server_data" / "misc_static" / "el_en_misc"),
+                ]
+            )
         for sub, src_dir in misc_sources:
             if not src_dir.is_dir():
                 continue
@@ -424,10 +544,12 @@ def _purge_stale_files(out_dir: Path):
 
 
 def sync_runtime_files(out_dir: Path):
+    archive = _require_archive_dir()
+    pc_src = archive / "pc_jp" / "legeclox_cl"
     out_dir.mkdir(parents=True, exist_ok=True)
     # Top-level game binaries (never hard-linked to archive)
     for fn in ("baselib.dll", "GameAssembly.dll", "legeclox_cl.exe", "UnityCrashHandler64.exe", "UnityPlayer.dll"):
-        _safe_copy_file(PC_SRC / fn, out_dir / fn)
+        _safe_copy_file(pc_src / fn, out_dir / fn)
 
     # Freshly compiled version.dll
     _safe_copy_file(REPO / "windows_hook" / "version.dll", out_dir / "version.dll")
@@ -438,7 +560,7 @@ def sync_runtime_files(out_dir: Path):
         shutil.rmtree(stale_locales, ignore_errors=True)
 
     # legeclox_cl_Data (strictly real files, zero junctions/symlinks, zero runtime cache)
-    src_data = PC_SRC / "legeclox_cl_Data"
+    src_data = pc_src / "legeclox_cl_Data"
     dst_data = out_dir / "legeclox_cl_Data"
     dst_data.mkdir(parents=True, exist_ok=True)
 
@@ -478,11 +600,13 @@ def _to_win_path(path: Path) -> str:
 
 def _find_iscc() -> Path:
     """Locate Inno Setup 6 ISCC.exe on Windows host or via WSL interop."""
-    env_iscc = os.environ.get("INNO_ISCC")
-    if env_iscc:
-        p = Path(env_iscc)
-        if p.is_file():
-            return p
+    for env_key in ("LEGECLO_ISCC_BIN", "INNO_ISCC"):
+        env_iscc = os.environ.get(env_key, "").strip()
+        if env_iscc:
+            p = Path(env_iscc)
+            if p.is_file():
+                return p
+            raise RuntimeError(f"{env_key} points to missing file: {env_iscc}")
 
     for cand_name in ("ISCC.exe", "iscc.exe"):
         found = shutil.which(cand_name)
@@ -524,7 +648,7 @@ def _find_iscc() -> Path:
             return cand
 
     raise RuntimeError(
-        "Inno Setup 6 compiler (ISCC.exe) not found. Install Inno Setup 6 or set INNO_ISCC."
+        "Inno Setup 6 compiler (ISCC.exe) not found. Install Inno Setup 6 or set LEGECLO_ISCC_BIN."
     )
 
 
@@ -572,7 +696,7 @@ def build_windows_installer(
     out_dir: Path,
     installer_out_dir: Path,
     ico_path: Path,
-    version: str = APP_VERSION,
+    version: str = DEFAULT_RELEASE_VERSION,
 ) -> Path:
     """Compile Inno Setup 6 Windows x64 installer (legeclo-v<ver>-win64-setup.exe)."""
     _purge_stale_files(out_dir)
@@ -604,14 +728,17 @@ def build_windows_installer(
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.1)")
     ap.add_argument("--skip-dll", action="store_true")
     ap.add_argument("--launcher-only", action="store_true")
     ap.add_argument("--skip-zip", action="store_true")
     ap.add_argument("--skip-installer", action="store_true")
-    ap.add_argument("--out", default=str(OUT_DIR))
+    ap.add_argument("--out", default=None, help="Output directory (default: out/windows_v<release-version>)")
     args = ap.parse_args()
 
-    out_dir = Path(args.out)
+    release_version = args.release_version.strip()
+    _parse_pe_version(release_version)
+    out_dir = Path(args.out) if args.out else (REPO / "out" / f"windows_v{release_version}")
     offline_dir = out_dir / "offline"
     tmp_dir = REPO / "out" / ".win_rsrc_tmp"
     if tmp_dir.exists():
@@ -621,7 +748,13 @@ def main():
     try:
         ico_path = tmp_dir / "legeclo.ico"
         if args.launcher_only:
-            build_launcher_exe(offline_dir / "LegecloOffline.exe", out_dir=out_dir, tmp_dir=tmp_dir, ico_path=ico_path)
+            build_launcher_exe(
+                offline_dir / "LegecloOffline.exe",
+                version=release_version,
+                out_dir=out_dir,
+                tmp_dir=tmp_dir,
+                ico_path=ico_path,
+            )
             legacy_root_exe = out_dir / "LegecloOffline.exe"
             if legacy_root_exe.is_file():
                 legacy_root_exe.unlink()
@@ -632,22 +765,28 @@ def main():
             build_version_dll()
 
         extract_official_icon(out_dir, ico_path)
-        build_launcher_exe(offline_dir / "LegecloOffline.exe", out_dir=out_dir, tmp_dir=tmp_dir, ico_path=ico_path)
+        build_launcher_exe(
+            offline_dir / "LegecloOffline.exe",
+            version=release_version,
+            out_dir=out_dir,
+            tmp_dir=tmp_dir,
+            ico_path=ico_path,
+        )
         build_core_data_zip(offline_dir / "core_data.zip")
         sync_runtime_files(out_dir)
 
         if not args.skip_zip:
-            portable_zip = out_dir.parent / f"legeclo-v{APP_VERSION}-win64-portable.zip"
-            build_portable_zip(out_dir, portable_zip, f"legeclo-v{APP_VERSION}-win64")
+            portable_zip = out_dir.parent / f"legeclo-v{release_version}-win64-portable.zip"
+            build_portable_zip(out_dir, portable_zip, f"legeclo-v{release_version}-win64")
         else:
             print("[win] Skipped portable ZIP packaging (--skip-zip)", flush=True)
 
         if not args.skip_installer:
-            build_windows_installer(out_dir, out_dir.parent, ico_path, version=APP_VERSION)
+            build_windows_installer(out_dir, out_dir.parent, ico_path, version=release_version)
         else:
             print("[win] Skipped Inno Setup installer build (--skip-installer)", flush=True)
 
-        print(f"[win] Windows x64 v{APP_VERSION} release artifacts ready under {out_dir.parent}", flush=True)
+        print(f"[win] Windows x64 v{release_version} release artifacts ready under {out_dir.parent}", flush=True)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

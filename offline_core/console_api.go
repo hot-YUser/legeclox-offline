@@ -12,8 +12,11 @@ import (
 )
 
 func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
+	if !gs.checkConsoleSecurity(w, r, true) {
+		return
+	}
+	w = &consoleResponseWriter{ResponseWriter: w}
 	if r.Method == http.MethodOptions {
-		writeCommonHeaders(w)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -91,6 +94,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		logsSnap := make([]RequestLogEntry, len(gs.LogBuf))
 		copy(logsSnap, gs.LogBuf)
 		out := map[string]any{
+			"version":               ReleaseVersion,
 			"platform":              gs.Platform,
 			"port":                  gs.Port,
 			"config":                cfgSnap,
@@ -167,43 +171,90 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
-		gs.mu.Lock()
-		nc := gs.Cfg // preserve omitted fields cleanly
-		if err := json.Unmarshal(rawBody, &nc); err != nil {
-			gs.mu.Unlock()
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
-			return
-		}
-		nc.Language = gs.langKey(nc.Language)
-		nc.SaveMode = normalizeSlotMode(nc.SaveMode)
-		if nc.ConsoleLang == "" {
-			nc.ConsoleLang = "auto"
-		} else if !strings.EqualFold(nc.ConsoleLang, "auto") {
-			if norm := normalizeConsoleLang(nc.ConsoleLang); norm != "" {
-				nc.ConsoleLang = norm
+		applyConfigUpdate := func(base Config) (Config, error) {
+			nc := base
+			if nc.GachaPinnedIDs != nil {
+				nc.GachaPinnedIDs = append([]string(nil), nc.GachaPinnedIDs...)
+			}
+			if err := json.Unmarshal(rawBody, &nc); err != nil {
+				return nc, err
+			}
+			nc.Language = gs.langKey(nc.Language)
+			nc.SaveMode = normalizeSlotMode(nc.SaveMode)
+			if nc.ConsoleLang == "" {
+				nc.ConsoleLang = "auto"
+			} else if !strings.EqualFold(nc.ConsoleLang, "auto") {
+				if norm := normalizeConsoleLang(nc.ConsoleLang); norm != "" {
+					nc.ConsoleLang = norm
+				} else {
+					nc.ConsoleLang = "auto"
+				}
 			} else {
 				nc.ConsoleLang = "auto"
 			}
-		} else {
-			nc.ConsoleLang = "auto"
-		}
-		nc.HideRedDots = true
-		nc.ShowAllGachas = true
-		nc.UnlimitedStamina = true
-		nc.ShowConsoleShortcut = false
-		nc.TranslationMode = normalizeTranslationMode(nc.TranslationMode)
-		if _, hasCommURL := rawFields["community_trans_url"]; hasCommURL {
-			nc.CommunityTransURL = strings.TrimSpace(nc.CommunityTransURL)
-			if nc.CommunityTransURL == "" {
-				nc.CommunityTransURLCleared = true
+			nc.HideRedDots = true
+			nc.ShowAllGachas = true
+			nc.UnlimitedStamina = true
+			nc.TranslationMode = normalizeTranslationMode(nc.TranslationMode)
+			nc.AssetsBaseURL = strings.TrimSpace(nc.AssetsBaseURL)
+			nc.RemoteServerURL = strings.TrimSpace(nc.RemoteServerURL)
+			nc.SocialServerURL = strings.TrimSpace(nc.SocialServerURL)
+			if _, hasCommURL := rawFields["community_trans_url"]; hasCommURL {
+				nc.CommunityTransURL = strings.TrimSpace(nc.CommunityTransURL)
+				if nc.CommunityTransURL == "" {
+					nc.CommunityTransURLCleared = true
+				} else {
+					nc.CommunityTransURLCleared = false
+				}
 			} else {
-				nc.CommunityTransURLCleared = false
+				nc.CommunityTransURL = strings.TrimSpace(nc.CommunityTransURL)
 			}
-		} else {
-			nc.CommunityTransURL = strings.TrimSpace(nc.CommunityTransURL)
+			if nc.Language == "zh-TW" && nc.CommunityTransURL == "" && !nc.CommunityTransURLCleared {
+				nc.CommunityTransURL = DefaultCommunityTransURL
+			}
+			return nc, nil
 		}
-		if nc.Language == "zh-TW" && nc.CommunityTransURL == "" && !nc.CommunityTransURLCleared {
-			nc.CommunityTransURL = DefaultCommunityTransURL
+
+		// Snapshot config under RLock and perform JSON/URL validation strictly outside gs.mu.Lock()
+		gs.mu.RLock()
+		cfgPreviewBase := gs.Cfg
+		if cfgPreviewBase.GachaPinnedIDs != nil {
+			cfgPreviewBase.GachaPinnedIDs = append([]string(nil), cfgPreviewBase.GachaPinnedIDs...)
+		}
+		gs.mu.RUnlock()
+
+		previewCfg, err := applyConfigUpdate(cfgPreviewBase)
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		for _, check := range []struct {
+			field string
+			val   string
+		}{
+			{"assets_base_url", previewCfg.AssetsBaseURL},
+			{"community_trans_url", previewCfg.CommunityTransURL},
+			{"remote_server_url", previewCfg.RemoteServerURL},
+			{"social_server_url", previewCfg.SocialServerURL},
+		} {
+			if check.val != "" {
+				if verr := validateExternalURL(check.val); verr != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{
+						"error":  "INVALID_EXTERNAL_URL",
+						"field":  check.field,
+						"detail": verr.Error(),
+					})
+					return
+				}
+			}
+		}
+
+		gs.mu.Lock()
+		nc, err := applyConfigUpdate(gs.Cfg) // re-apply onto live gs.Cfg so concurrent updates (e.g. GachaPinnedIDs) are preserved
+		if err != nil {
+			gs.mu.Unlock()
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
 		}
 		prevLang := gs.Cfg.Language
 		prevTMode := gs.Cfg.TranslationMode
@@ -312,7 +363,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		gs.mu.Lock()
-		gs.UserData = gs.normalizeImportedSaveLocked(parsed)
+		gs.UserData = gs.sanitizeImportedSaveLocked(parsed)
 		gs.resetTransientBattleStateLocked()
 		_ = gs.saveUserDataLocked()
 		gs.mu.Unlock()
@@ -444,7 +495,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{
 			"ok":           true,
 			"app":          "legeclo_offline",
-			"version":      "6.0.0",
+			"version":      ReleaseVersion,
 			"port":         port,
 			"exe_dir":      exeDir,
 			"game_running": gameRunning,

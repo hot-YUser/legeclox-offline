@@ -1,6 +1,6 @@
 {
   "app_title": "传奇四叶草 X Offline",
-  "version_label": "v6.0.0",
+  "version_label": "v6.0.1",
   "tab_home": "首页",
   "tab_save": "存档",
   "tab_assets": "资源",
@@ -183,6 +183,7 @@
   "msg_trans_import_err": "翻译文件导入失败",
   "dl_downloading": "下载中...",
   "dl_extracting": "解压中...",
+  "pack_download_failed": "资源包下载失败",
   "btn_back": "返回",
   "btn_apply_level": "应用等级",
   "btn_engage_all": "可婚约全开 (244)",

@@ -120,7 +120,7 @@ func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
 
 	// 2. GET /console/api/ping
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/console/api/ping", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19123/console/api/ping", nil))
 	if rec.Code != 200 {
 		t.Fatalf("ping status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -128,21 +128,21 @@ func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &ping); err != nil {
 		t.Fatal(err)
 	}
-	if ping["ok"] != true || ping["app"] != "legeclo_offline" || ping["version"] != "6.0.0" ||
+	if ping["ok"] != true || ping["app"] != "legeclo_offline" || ping["version"] != ReleaseVersion ||
 		toInt(ping["port"], 0) != 19123 || ping["exe_dir"] != exeDir || ping["game_running"] != false {
 		t.Fatalf("unexpected ping payload: %#v", ping)
 	}
 
 	// 3. POST /console/api/focus invokes OnFocus
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/focus", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19123/console/api/focus", nil))
 	if rec.Code != 200 || !focused.Load() {
 		t.Fatalf("focus failed: code=%d focused=%v", rec.Code, focused.Load())
 	}
 
 	// 4. POST /console/api/focus_game returns 404 when game is not running
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/focus_game", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19123/console/api/focus_game", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 when game not running, got %d", rec.Code)
 	}
@@ -153,7 +153,7 @@ func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
 		t.Fatalf("expected 32-char hex token, got %q", tokMissingAssets)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/launch_ticket/consume",
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19123/console/api/launch_ticket/consume",
 		strings.NewReader(`{"token":"`+tokMissingAssets+`","pid":9001}`)))
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "ASSETS_NOT_READY") {
 		t.Fatalf("expected 403 ASSETS_NOT_READY, got %d %s", rec.Code, rec.Body.String())
@@ -163,7 +163,7 @@ func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
 	seedUnifiedWinrAssets(t, assetsRoot)
 	tok := gs.IssueLaunchTicket()
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/launch_ticket/consume",
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19123/console/api/launch_ticket/consume",
 		strings.NewReader(`{"token":"`+tok+`","pid":7777}`)))
 	if rec.Code != 200 {
 		t.Fatalf("expected 200 on valid ticket, got %d %s", rec.Code, rec.Body.String())
@@ -174,7 +174,7 @@ func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
 	}
 	// Replay must fail with 403 INVALID_TOKEN
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/launch_ticket/consume",
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19123/console/api/launch_ticket/consume",
 		strings.NewReader(`{"token":"`+tok+`","pid":7777}`)))
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "INVALID_TOKEN") {
 		t.Fatalf("expected 403 INVALID_TOKEN on replay, got %d %s", rec.Code, rec.Body.String())
@@ -184,7 +184,7 @@ func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
 	tokExp := gs.IssueLaunchTicket()
 	advanceNow(46 * time.Second)
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/launch_ticket/consume",
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19123/console/api/launch_ticket/consume",
 		strings.NewReader(`{"token":"`+tokExp+`","pid":8888}`)))
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "TOKEN_EXPIRED") {
 		t.Fatalf("expected 403 TOKEN_EXPIRED, got %d %s", rec.Code, rec.Body.String())
@@ -211,7 +211,7 @@ func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
 	// 9. embedded_webview + webview2_ready in /console/api/status
 	gs.SetEmbeddedWebView(true)
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/console/api/status", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:19123/console/api/status", nil))
 	var st map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &st)
 	if st["embedded_webview"] != true || st["webview2_ready"] != true {
@@ -231,7 +231,7 @@ func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
 		t.Fatalf("expected OnGameStarted(5150), got %d", startedPID.Load())
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/console/api/focus_game", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19123/console/api/focus_game", nil))
 	if rec.Code != 200 || !focusedGame.Load() {
 		t.Fatalf("expected focus_game=200 while running, got %d focused=%v", rec.Code, focusedGame.Load())
 	}

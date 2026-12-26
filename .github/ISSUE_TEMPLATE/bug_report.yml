@@ -1,0 +1,68 @@
+name: 問題回報
+description: 回報遊戲啟動、存檔、語言顯示或資源下載相關問題
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        請填寫以下資訊以協助重現問題。切勿上傳個人金鑰、密碼或未去識別化的系統資訊。
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本號
+      placeholder: 例如 v6.0.1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台與安裝包類型
+      options:
+        - Windows x64 安裝版 (setup.exe)
+        - Windows x64 免安裝版 (portable.zip)
+        - Android ARM64 標準版
+        - Android ARM64 共存版
+    validations:
+      required: true
+
+  - type: dropdown
+    id: language
+    attributes:
+      label: 遊戲語言與翻譯模式
+      options:
+        - 日本語 (官方)
+        - 繁體中文 (官方)
+        - English (官方)
+        - 繁體中文 (社群或 AI 翻譯包)
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 重現步驟
+      description: 請條列觸發問題的操作順序
+      placeholder: |
+        1. 開啟控制台並選擇...
+        2. 點擊...
+        3. 觀察到...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 預期結果與實際結果
+      placeholder: 說明原本應出現什麼畫面或結果，以及實際發生的狀況。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相關錯誤訊息或日誌片段
+      render: text
+      placeholder: 貼上錯誤提示或關鍵日誌（請先移除個人路徑與使用者名稱）。

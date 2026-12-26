@@ -34,7 +34,6 @@ func detectCoreDataSource(gameRoot, offlineDir string) (string, bool) {
 		filepath.Dir(gameRoot),
 		filepath.Dir(filepath.Dir(gameRoot)),
 		os.Getenv("LEGECLO_DATA"),
-		`$LEGECLO_OFFLINE_DIR`,
 	}
 	for _, c := range cands {
 		if c == "" {
@@ -72,12 +71,12 @@ func hasArchiveOverlayOrBanners(dir string) bool {
 }
 
 func detectArchiveDir(exeDir string, isPortable bool) string {
-	if env := os.Getenv("LEGECLO_ARCHIVE"); env != "" && hasLegacyJPBase(env) {
+	if env := os.Getenv("LEGECLO_ARCHIVE_DIR"); env != "" && hasLegacyJPBase(env) {
 		return env
 	}
 	if isPortable {
-		// In portable standalone mode, never silently mount hardcoded $LEGECLO_ARCHIVE_DIR
-		// or bare raw pc_jp directories lacking overlays / exclusive gacha banners.
+		// In portable standalone mode, never silently mount bare raw pc_jp
+		// directories lacking overlays / exclusive gacha banners.
 		cands := []string{
 			exeDir,
 			filepath.Dir(exeDir),
@@ -94,7 +93,6 @@ func detectArchiveDir(exeDir string, isPortable bool) string {
 		exeDir,
 		filepath.Dir(exeDir),
 		filepath.Dir(filepath.Dir(exeDir)),
-		`$LEGECLO_ARCHIVE_DIR`,
 	}
 	for _, c := range cands {
 		if c != "" && hasLegacyJPBase(c) {
@@ -270,8 +268,8 @@ func main() {
 	}()
 
 	uiURL := fmt.Sprintf("http://%s/ui", addr)
-	log.Printf("[LegecloOffline v6.0.0] listening on %s (plat=%s lang=%s sys=%s/%s wv2=%v mode=%s root=%s offline=%s core=%s assets=%s archive=%s)",
-		uiURL, gs.Platform, gs.Cfg.Language, sysGameLang, sysConsoleLang, wv2Ready, gs.Cfg.SaveMode, gameRoot, offlineDir, gs.BaseDir, gs.AssetsRoot, gs.ArchiveDir)
+	log.Printf("[LegecloOffline v%s] listening on %s (plat=%s lang=%s sys=%s/%s wv2=%v mode=%s root=%s offline=%s core=%s assets=%s archive=%s)",
+		offlinecore.ReleaseVersion, uiURL, gs.Platform, gs.Cfg.Language, sysGameLang, sysConsoleLang, wv2Ready, gs.Cfg.SaveMode, gameRoot, offlineDir, gs.BaseDir, gs.AssetsRoot, gs.ArchiveDir)
 
 	userDataDir := defaultWebViewUserDataDir(*saveDir)
 	ui.Run(uiURL, gs, userDataDir, *noBrowser)
@@ -283,5 +281,5 @@ func main() {
 	if srvErr := <-srvErrCh; srvErr != nil {
 		log.Fatalf("server error: %v", srvErr)
 	}
-	log.Printf("[LegecloOffline v6.0.0] exited cleanly")
+	log.Printf("[LegecloOffline v%s] exited cleanly", offlinecore.ReleaseVersion)
 }

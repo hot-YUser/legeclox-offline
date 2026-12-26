@@ -13,7 +13,7 @@ import (
 
 // CoreDataFS abstracts read-only core datasets (master ZIPs, JSON/gz seeds, fileInfo
 // manifests, lcpack manifest, and console/UI locale dictionaries) across both:
-//   - Directory layout (development / legacy $LEGECLO_OFFLINE_DIR)
+//   - Directory layout (development repository root)
 //   - Single ZIP / APK container (Windows portable core_data.zip, Android base.apk)
 type CoreDataFS struct {
 	dirRoot string

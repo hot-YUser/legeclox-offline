@@ -12,15 +12,20 @@ import com.legeclo.offline.ui.model.ConsoleAction
 import com.legeclo.offline.ui.model.ConsoleJsonParser
 import com.legeclo.offline.ui.model.ConsoleRoute
 import com.legeclo.offline.ui.model.ConsoleStatus
+import com.legeclo.offline.ui.model.ConsoleUiEvent
 import com.legeclo.offline.ui.model.ConsoleUiState
+import com.legeclo.offline.ui.model.PacksStatus
 import com.legeclo.offline.ui.model.TranslationsStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -33,7 +38,12 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(ConsoleUiState())
     val state: StateFlow<ConsoleUiState> = _state.asStateFlow()
 
+    private val _events = Channel<ConsoleUiEvent>(Channel.BUFFERED)
+    val events: Flow<ConsoleUiEvent> = _events.receiveAsFlow()
+
     private var packPollJob: Job? = null
+    private var langSwitchJob: Job? = null
+    private var lastReportedPackErrorSig: String = ""
 
     fun bootstrapAndRefresh(forceRestartCore: Boolean = false) {
         viewModelScope.launch {
@@ -57,55 +67,57 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dispatch(action: ConsoleAction) {
-        when (action) {
-            is ConsoleAction.SelectTab -> _state.update { it.copy(tab = action.tab, route = ConsoleRoute.MAIN) }
-            ConsoleAction.OpenSettings -> _state.update { it.copy(route = ConsoleRoute.SETTINGS) }
-            ConsoleAction.NavigateBack -> {
+        when {
+            action is ConsoleAction.SelectTab -> _state.update { it.copy(tab = action.tab, route = ConsoleRoute.MAIN) }
+            action is ConsoleAction.OpenSettings -> _state.update { it.copy(route = ConsoleRoute.SETTINGS) }
+            action is ConsoleAction.NavigateBack -> {
                 _state.update { it.copy(route = ConsoleRoute.MAIN) }
                 refreshQuietly()
             }
-            is ConsoleAction.OpenSaveEditor -> openSaveEditor(action.slotId)
-            is ConsoleAction.UpdateConfig -> launchAction("msg_saved") {
+            action is ConsoleAction.OpenSaveEditor -> openSaveEditor(action.slotId)
+            action is ConsoleAction.UpdateConfig -> launchAction("msg_saved") {
                 repo.postConfig(_state.value.status.config, action.patch)
                 "msg_saved"
             }
-            is ConsoleAction.StartPackDownload -> launchAction("msg_saved") {
-                repo.postJson("/console/api/packs/download", JSONObject().put("scope", action.scope))
-                "msg_saved"
+            action is ConsoleAction.ChangeGameLanguage -> {
+                langSwitchJob = maybeLaunchGameLanguageChange(
+                    currentJob = langSwitchJob,
+                    ctx = LanguageChangeContext(
+                        scope = viewModelScope,
+                        stateFlow = _state,
+                        events = _events,
+                        repo = repo,
+                        onRefresh = { refreshInternal(OfflineConfig.hasStorageAccess()) },
+                    ),
+                    action = action,
+                )
             }
-            ConsoleAction.CancelPackDownload -> launchAction("msg_saved") {
+            action is ConsoleAction.StartPackDownload -> {
+                lastReportedPackErrorSig = ""
+                launchAction("msg_saved", action) {
+                    repo.postJson("/console/api/packs/download", JSONObject().put("scope", action.scope))
+                    "msg_saved"
+                }
+            }
+            action is ConsoleAction.CancelPackDownload -> launchAction("msg_saved") {
                 repo.postJson("/console/api/packs/cancel", JSONObject())
                 "msg_saved"
             }
-            is ConsoleAction.SetTranslationMode,
-            ConsoleAction.SyncTranslations,
-            is ConsoleAction.SaveCommunityTransUrl,
-            ConsoleAction.RefreshTranslations,
-            is ConsoleAction.ImportTranslation,
-            is ConsoleAction.ImportAiTranslation,
-            is ConsoleAction.ClearTranslations,
-            -> launchTranslationAction(
+            isTranslationAction(action) -> launchTranslationAction(
                 scope = viewModelScope,
                 stateFlow = _state,
                 repo = repo,
                 resolver = getApplication<Application>().contentResolver,
                 action = action,
             )
-            is ConsoleAction.MutateSave -> runSaveMutation(
+            action is ConsoleAction.MutateSave -> runSaveMutation(
                 path = "/console/api/save/mutate",
-                body = JSONObject()
-                    .put("slot_id", _state.value.inspector?.slotId ?: _state.value.status.activeSlotId)
-                    .put("op", action.op)
-                    .put("auto_unlock_prereqs", action.autoUnlock)
-                    .put("params", action.params),
+                body = buildMutateSaveBody(_state.value, action),
                 successKey = "msg_saved",
             )
-            ConsoleAction.UndoSaveEdit -> runSaveMutation(
+            action is ConsoleAction.UndoSaveEdit -> runSaveMutation(
                 path = "/console/api/save/undo",
-                body = JSONObject().put(
-                    "slot_id",
-                    _state.value.inspector?.slotId ?: _state.value.status.activeSlotId,
-                ),
+                body = JSONObject().put("slot_id", _state.value.inspector?.slotId ?: _state.value.status.activeSlotId),
                 successKey = "msg_undo_done",
             )
             else -> launchAction("msg_saved", action) { repo.performSlotAction(action) }
@@ -158,7 +170,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         try {
             val (parsed, i18n) = withContext(Dispatchers.IO) { repo.fetchStatusAndI18n(hasPerm) }
             _state.update { it.copy(loading = false, status = parsed, i18n = i18n) }
-            managePackPolling(parsed.packs.state)
+            managePackPolling(parsed.packs)
         } catch (e: IOException) {
             Log.w(TAG, "refreshInternal io error: ${e.message}")
             _state.update { it.copy(loading = false, status = it.status.copy(hasStoragePermission = hasPerm)) }
@@ -168,33 +180,30 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun managePackPolling(packState: String) {
-        val active = packState == "downloading" || packState == "extracting"
-        if (active && packPollJob == null) {
-            packPollJob = viewModelScope.launch {
-                var keepPolling = true
-                while (keepPolling) {
-                    delay(PACK_POLL_INTERVAL_MS)
-                    val pk = try {
-                        withContext(Dispatchers.IO) { repo.fetchPacks() }
-                    } catch (_: IOException) {
-                        null
-                    } catch (_: JSONException) {
-                        null
+    private fun managePackPolling(packs: PacksStatus) {
+        if (packs.isActiveTransfer()) {
+            lastReportedPackErrorSig = ""
+            if (packPollJob == null) {
+                packPollJob = viewModelScope.launch {
+                    var keepPolling = true
+                    while (keepPolling) {
+                        delay(PACK_POLL_INTERVAL_MS)
+                        val pk = fetchPacksOrNull(repo)
+                        if (pk == null) {
+                            keepPolling = false
+                        } else {
+                            lastReportedPackErrorSig = applyPackSnapshot(_state, pk, lastReportedPackErrorSig)
+                            keepPolling = pk.isActiveTransfer()
+                        }
                     }
-                    if (pk == null) {
-                        keepPolling = false
-                    } else {
-                        _state.update { it.copy(status = it.status.copy(packs = pk)) }
-                        keepPolling = pk.state == "downloading" || pk.state == "extracting"
-                    }
+                    packPollJob = null
+                    refreshQuietly()
                 }
-                packPollJob = null
-                refreshQuietly()
             }
-        } else if (!active) {
+        } else {
             packPollJob?.cancel()
             packPollJob = null
+            lastReportedPackErrorSig = reportPackErrorIfNew(_state, packs, lastReportedPackErrorSig)
         }
     }
 
@@ -267,7 +276,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             refreshInternal(OfflineConfig.hasStorageAccess())
             _state.update { cur ->
                 val base = if (err == null && action != null) applyPostActionState(cur, action) else cur
-                base.copy(busy = false, snackbarMessage = err ?: base.t(resolvedKey ?: defaultSuccessKey))
+                val msg = resolveActionSnackbar(base, err, action, resolvedKey ?: defaultSuccessKey)
+                base.copy(busy = false, snackbarMessage = msg)
             }
         }
     }

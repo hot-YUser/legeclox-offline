@@ -2478,6 +2478,12 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 			return
 		}
 		urlVal := strings.TrimSpace(req.CommunityTransURL)
+		if urlVal != "" {
+			if verr := validateExternalURL(urlVal); verr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_EXTERNAL_URL", "detail": verr.Error()})
+				return
+			}
+		}
 		gs.mu.Lock()
 		if urlVal == "" {
 			gs.Cfg.CommunityTransURL = ""
@@ -2488,6 +2494,9 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 		}
 		_ = gs.saveConfigLocked()
 		cfgCopy := gs.Cfg
+		if cfgCopy.GachaPinnedIDs != nil {
+			cfgCopy.GachaPinnedIDs = append([]string(nil), cfgCopy.GachaPinnedIDs...)
+		}
 		gs.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":           true,
@@ -2521,6 +2530,10 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "COMMUNITY_URL_NOT_CONFIGURED"})
 			return
 		}
+		if verr := validateExternalURL(syncURL); verr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_EXTERNAL_URL", "detail": verr.Error()})
+			return
+		}
 		if lang == "ja" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "LANGUAGE_NOT_SUPPORTED"})
 			return
@@ -2537,9 +2550,14 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": fmt.Sprintf("SYNC_HTTP_%d", resp.StatusCode)})
 			return
 		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		const maxSyncPackBytes = 64 << 20
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSyncPackBytes+1))
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "SYNC_READ_FAILED", "detail": err.Error()})
+			return
+		}
+		if len(raw) > maxSyncPackBytes {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "PACK_TOO_LARGE"})
 			return
 		}
 		if len(raw) < 2 || raw[0] != 0x1f || raw[1] != 0x8b {
@@ -2547,9 +2565,6 @@ func (gs *GameState) handleTranslationsConsoleAPI(w http.ResponseWriter, r *http
 			return
 		}
 		expectedSHA := strings.TrimSpace(req.SHA256)
-		if expectedSHA == "" {
-			expectedSHA = strings.TrimSpace(resp.Header.Get("X-Content-SHA256"))
-		}
 		if expectedSHA != "" {
 			got := sha256.Sum256(raw)
 			if !strings.EqualFold(hex.EncodeToString(got[:]), expectedSHA) {
