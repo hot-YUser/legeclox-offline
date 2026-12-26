@@ -77,6 +77,7 @@ int plat_patch_jmp(void* target, void* detour) {
 // Trampoline pool for ARM64 inline hooks that call the original function.
 // Each 64B slot holds: 4 relocated prologue insns (16B) + ldr x16,#8; br x16; .quad resume (16B)
 // + up to 4 relocated 64-bit ADRP/ADR literal targets (32B).
+static pthread_mutex_t g_tramp_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t* g_tramp_pool = NULL;
 static size_t   g_tramp_pool_sz = 0;
 static size_t   g_tramp_used = 0;
@@ -133,11 +134,14 @@ int plat_patch_hook(void* target, void* detour, void** orig_out) {
         tramp_insns[i] = insn;
     }
 
+    pthread_mutex_lock(&g_tramp_mu);
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) page = 4096;
     if (!g_tramp_pool) {
-        void* p = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* p = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) {
+            pthread_mutex_unlock(&g_tramp_mu);
             plat_log("[v6hook] mmap trampoline pool failed");
             return 0;
         }
@@ -146,13 +150,16 @@ int plat_patch_hook(void* target, void* detour, void** orig_out) {
         g_tramp_used = 0;
     }
     if (g_tramp_used + 64 > g_tramp_pool_sz) {
+        pthread_mutex_unlock(&g_tramp_mu);
         plat_log("[v6hook] trampoline pool exhausted");
         return 0;
     }
 
     uint8_t* slot = g_tramp_pool + g_tramp_used;
-    if (mprotect(g_tramp_pool, g_tramp_pool_sz, PROT_READ | PROT_WRITE) != 0) {
-        plat_log("[v6hook] mprotect RW trampoline pool failed");
+    // Keep PROT_EXEC intact while writing so concurrent threads executing earlier trampolines never SIGSEGV.
+    if (mprotect(g_tramp_pool, g_tramp_pool_sz, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        pthread_mutex_unlock(&g_tramp_mu);
+        plat_log("[v6hook] mprotect RWX trampoline pool failed");
         return 0;
     }
     tramp_insns[4] = 0x58000050U; // ldr x16, #8
@@ -163,14 +170,17 @@ int plat_patch_hook(void* target, void* detour, void** orig_out) {
     memcpy(slot + 32, lits, 32);
     __builtin___clear_cache((char*)slot, (char*)slot + 64);
     if (mprotect(g_tramp_pool, g_tramp_pool_sz, PROT_READ | PROT_EXEC) != 0) {
+        pthread_mutex_unlock(&g_tramp_mu);
         plat_log("[v6hook] mprotect RX trampoline pool failed");
         return 0;
     }
 
     if (!plat_patch_jmp(target, detour)) {
+        pthread_mutex_unlock(&g_tramp_mu);
         return 0;
     }
     g_tramp_used += 64;
+    pthread_mutex_unlock(&g_tramp_mu);
     *orig_out = (void*)slot;
     return 1;
 }
@@ -234,6 +244,21 @@ void plat_open_console(void) {
 }
 
 static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void plat_cfg_lock(void) {
+    pthread_mutex_lock(&g_cfg_mu);
+}
+
+void plat_cfg_unlock(void) {
+    pthread_mutex_unlock(&g_cfg_mu);
+}
+
+void plat_get_hcfg_snapshot(HookConfig* out) {
+    if (!out) return;
+    pthread_mutex_lock(&g_cfg_mu);
+    memcpy(out, &g_hcfg, sizeof(HookConfig));
+    pthread_mutex_unlock(&g_cfg_mu);
+}
 
 static int get_cfg_port(void) {
     pthread_mutex_lock(&g_cfg_mu);
@@ -642,8 +667,13 @@ static int phdr_cb_patch_libunity(struct dl_phdr_info* info, size_t size, void* 
 static void arm_libunity_vfs_if_needed(const char* unity_path, const char* apk_path, const char* core_zip) {
     if (g_unity_vfs_hooked) return;
     if (!core_zip || core_zip[0] == '\0' || !plat_file_exists(core_zip)) {
+        char lang_snap[sizeof(g_hcfg.lang)];
+        pthread_mutex_lock(&g_cfg_mu);
+        memcpy(lang_snap, g_hcfg.lang, sizeof(lang_snap));
+        pthread_mutex_unlock(&g_cfg_mu);
+        lang_snap[sizeof(lang_snap) - 1] = '\0';
         plat_log("[v6hook] libunity VFS stays on native JP base.apk (lang=%s core_zip=%s)",
-                 g_hcfg.lang, core_zip ? core_zip : "");
+                 lang_snap, core_zip ? core_zip : "");
         return;
     }
     snprintf(g_apk_path, sizeof(g_apk_path), "%s", apk_path ? apk_path : "");

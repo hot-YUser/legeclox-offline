@@ -16,9 +16,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
-#include <pthread.h>
 #include <time.h>
-#include <unistd.h>
 #endif
 
 #include <ctype.h>
@@ -27,27 +25,14 @@
 #include <string.h>
 
 extern uint32_t hook_common_get_slot_gen(void);
+extern uint64_t hook_common_get_gacha_gen(void);
+extern void     hook_common_note_gacha_gen(uint64_t gen);
+extern void     plat_cfg_lock(void);
+extern void     plat_cfg_unlock(void);
 
 #ifdef _WIN32
-static CRITICAL_SECTION g_gch_snap_mu;
-static INIT_ONCE g_gch_mu_once = INIT_ONCE_STATIC_INIT;
-
-static BOOL CALLBACK init_gch_snap_mu_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
-    (void)once; (void)param; (void)ctx;
-    InitializeCriticalSection(&g_gch_snap_mu);
-    return TRUE;
-}
-
-static inline void gch_snap_lock(void) {
-    InitOnceExecuteOnce(&g_gch_mu_once, init_gch_snap_mu_cb, NULL, NULL);
-    EnterCriticalSection(&g_gch_snap_mu);
-}
-static inline void gch_snap_unlock(void) { LeaveCriticalSection(&g_gch_snap_mu); }
 static inline uint64_t ui_monotonic_ms(void) { return (uint64_t)GetTickCount64(); }
 #else
-static pthread_mutex_t g_gch_snap_mu = PTHREAD_MUTEX_INITIALIZER;
-static inline void gch_snap_lock(void)   { pthread_mutex_lock(&g_gch_snap_mu); }
-static inline void gch_snap_unlock(void) { pthread_mutex_unlock(&g_gch_snap_mu); }
 static inline uint64_t ui_monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
@@ -470,6 +455,17 @@ static int json_get_int(const char* src, const char* key, int def_val) {
     if (!p) return def_val;
     if (*p == '-' || isdigit((unsigned char)*p)) return atoi(p);
     return def_val;
+}
+
+static uint64_t json_get_u64(const char* src, const char* key, uint64_t def_val) {
+    const char* p = json_find_key(src, key);
+    if (!p || !isdigit((unsigned char)*p)) return def_val;
+    uint64_t v = 0;
+    while (isdigit((unsigned char)*p)) {
+        v = v * 10ULL + (uint64_t)(*p - '0');
+        p++;
+    }
+    return v;
 }
 
 static int json_get_bool(const char* src, const char* key, int def_val) {
@@ -1144,8 +1140,23 @@ static void sync_join_guild_ex_scores(void* beh) {
     }
 }
 
-static int is_tw_lang(void) { return strcmp(g_hcfg.lang, "zh-TW") == 0 || strcmp(g_hcfg.lang, "zh_tw") == 0; }
-static int is_en_lang(void) { return strcmp(g_hcfg.lang, "en") == 0 || strcmp(g_hcfg.lang, "EN") == 0; }
+static int is_tw_lang(void) {
+    char buf[32];
+    plat_cfg_lock();
+    memcpy(buf, g_hcfg.lang, sizeof(buf));
+    plat_cfg_unlock();
+    buf[sizeof(buf) - 1] = '\0';
+    return strcmp(buf, "zh-TW") == 0 || strcmp(buf, "zh_tw") == 0;
+}
+
+static int is_en_lang(void) {
+    char buf[32];
+    plat_cfg_lock();
+    memcpy(buf, g_hcfg.lang, sizeof(buf));
+    plat_cfg_unlock();
+    buf[sizeof(buf) - 1] = '\0';
+    return strcmp(buf, "en") == 0 || strcmp(buf, "EN") == 0;
+}
 
 static void set_comp_active(void* comp, int active, int bring_front) {
     if (!comp) return;
@@ -2126,11 +2137,32 @@ static void* get_or_make_era_status_clone(void* orig, const char* cid) {
     return cl;
 }
 
+typedef void* (*fn_uacs_get_status)(void* self, void* char_id, void* method);
+typedef void* (*fn_uamc_get_char)(void* self, void* char_id, void* method);
+typedef void* (*fn_uamc_get_list)(void* self, void* method);
+typedef void* (*fn_uasc_get_char)(void* self, void* char_id, void* method);
+typedef void* (*fn_uasc_get_list)(void* self, void* method);
+typedef void* (*fn_uaee_get_enchant)(void* self, int64_t user_equip_id, void* method);
+
+static fn_uacs_get_status  p_orig_uacs_get_status = NULL;
+static fn_uamc_get_char    p_orig_uamc_get_char = NULL;
+static fn_uamc_get_list    p_orig_uamc_get_list = NULL;
+static fn_uasc_get_char    p_orig_uasc_get_char = NULL;
+static fn_uasc_get_list    p_orig_uasc_get_list = NULL;
+static fn_uaee_get_enchant p_orig_uaee_get_enchant = NULL;
+
 static void* hook_UACS_GetStatusListByCharId(void* self, void* char_id, void* method) {
-    (void)method;
-    if (!self || !char_id || !g_off_uacs_dict) return NULL;
-    void* dict = *(void**)((uint8_t*)self + g_off_uacs_dict);
-    void* orig = dict_find_str(dict, char_id);
+    if (!is_gx_era_active() && p_orig_uacs_get_status) {
+        return p_orig_uacs_get_status(self, char_id, method);
+    }
+    void* orig = NULL;
+    if (p_orig_uacs_get_status) {
+        orig = p_orig_uacs_get_status(self, char_id, method);
+    } else {
+        if (!self || !char_id || !g_off_uacs_dict) return NULL;
+        void* dict = *(void**)((uint8_t*)self + g_off_uacs_dict);
+        orig = dict_find_str(dict, char_id);
+    }
     if (!orig || !is_gx_era_active()) return orig;
     char cid[STR_CHAR_STRIDE];
     hook_common_str_to_utf8(char_id, cid, sizeof(cid));
@@ -2162,10 +2194,17 @@ static void* get_or_make_era_main_clone(void* orig, const char* cid) {
 }
 
 static void* hook_UAMC_GetUserMainCharacter(void* self, void* char_id, void* method) {
-    (void)method;
-    if (!self || !char_id || !g_off_uamc_dict) return NULL;
-    void* dict = *(void**)((uint8_t*)self + g_off_uamc_dict);
-    void* orig = dict_find_str(dict, char_id);
+    if (!is_gx_era_active() && p_orig_uamc_get_char) {
+        return p_orig_uamc_get_char(self, char_id, method);
+    }
+    void* orig = NULL;
+    if (p_orig_uamc_get_char) {
+        orig = p_orig_uamc_get_char(self, char_id, method);
+    } else {
+        if (!self || !char_id || !g_off_uamc_dict) return NULL;
+        void* dict = *(void**)((uint8_t*)self + g_off_uamc_dict);
+        orig = dict_find_str(dict, char_id);
+    }
     if (!orig || !is_gx_era_active()) return orig;
     char cid[STR_CHAR_STRIDE];
     hook_common_str_to_utf8(char_id, cid, sizeof(cid));
@@ -2173,7 +2212,9 @@ static void* hook_UAMC_GetUserMainCharacter(void* self, void* char_id, void* met
 }
 
 static void* hook_UAMC_GetUserMainCharacterList(void* self, void* method) {
-    (void)method;
+    if (!is_gx_era_active() && p_orig_uamc_get_list) {
+        return p_orig_uamc_get_list(self, method);
+    }
     void* list = make_empty_obj(g_cls_list_main_char, g_mi_list_main_ctor);
     if (!self || !list || !g_off_uamc_dict || !g_mi_list_main_add) return list;
     void* dict = *(void**)((uint8_t*)self + g_off_uamc_dict);
@@ -2234,10 +2275,17 @@ static void* get_or_make_era_supp_clone(void* orig, const char* cid) {
 }
 
 static void* hook_UASC_GetUserSupportCharacter(void* self, void* char_id, void* method) {
-    (void)method;
-    if (!self || !char_id || !g_off_uasc_dict) return NULL;
-    void* dict = *(void**)((uint8_t*)self + g_off_uasc_dict);
-    void* orig = dict_find_str(dict, char_id);
+    if (!is_gx_era_active() && p_orig_uasc_get_char) {
+        return p_orig_uasc_get_char(self, char_id, method);
+    }
+    void* orig = NULL;
+    if (p_orig_uasc_get_char) {
+        orig = p_orig_uasc_get_char(self, char_id, method);
+    } else {
+        if (!self || !char_id || !g_off_uasc_dict) return NULL;
+        void* dict = *(void**)((uint8_t*)self + g_off_uasc_dict);
+        orig = dict_find_str(dict, char_id);
+    }
     if (!orig || !is_gx_era_active()) return orig;
     char cid[STR_CHAR_STRIDE];
     hook_common_str_to_utf8(char_id, cid, sizeof(cid));
@@ -2245,7 +2293,9 @@ static void* hook_UASC_GetUserSupportCharacter(void* self, void* char_id, void* 
 }
 
 static void* hook_UASC_GetUserSupportCharacterList(void* self, void* method) {
-    (void)method;
+    if (!is_gx_era_active() && p_orig_uasc_get_list) {
+        return p_orig_uasc_get_list(self, method);
+    }
     void* list = make_empty_obj(g_cls_list_supp_char, g_mi_list_supp_ctor);
     if (!self || !list || !g_off_uasc_dict || !g_mi_list_supp_add) return list;
     void* dict = *(void**)((uint8_t*)self + g_off_uasc_dict);
@@ -2347,9 +2397,13 @@ static void* hook_EngageUseCase_GetSkillList(void* char_id, void* method) {
 
 // 8. UserAssetEquipmentEnchantEffectDataStore.GetEquipmentEnchantEffectListByUserEquipmentId(int64)
 static void* hook_UAEE_GetEnchantListByEquipId(void* self, int64_t user_equip_id, void* method) {
-    (void)method;
+    if ((!is_gx_era_active() || g_gx_allow_super_enchant) && p_orig_uaee_get_enchant) {
+        return p_orig_uaee_get_enchant(self, user_equip_id, method);
+    }
     void* orig = NULL;
-    if (self && g_off_uaee_dict) {
+    if (p_orig_uaee_get_enchant) {
+        orig = p_orig_uaee_get_enchant(self, user_equip_id, method);
+    } else if (self && g_off_uaee_dict) {
         void* dict = *(void**)((uint8_t*)self + g_off_uaee_dict);
         orig = dict_find_i64(dict, user_equip_id);
     }
@@ -2782,7 +2836,7 @@ static int  g_gch_active_sorted_cnt = 0;
 static GchOrigOrder g_gch_orig_orders[MAX_GCH_ACTIVE];
 static int g_gch_orig_orders_cnt = 0;
 
-// ---- P0-1 & P1-3: Gacha release cache + async background state poller ----
+// ---- P0-1 & P1-3: Lazy-allocated Gacha release cache synced on gacha_gen changes ----
 #define GCH_REL_CACHE_SLOTS 2048
 #define GCH_REL_CACHE_MASK  (GCH_REL_CACHE_SLOTS - 1)
 #define GCH_REL_MAX_U16     48
@@ -2790,6 +2844,7 @@ static int g_gch_orig_orders_cnt = 0;
 typedef struct {
     uint64_t hash;
     uint64_t sec_slot;
+    uint64_t gacha_gen;
     uint32_t rel_gen;
     uint32_t slot_gen;
     uint16_t u16_len;
@@ -2799,36 +2854,15 @@ typedef struct {
     uint16_t u16[GCH_REL_MAX_U16];
 } GchRelCacheEntry;
 
-static GchRelCacheEntry g_gch_rel_cache[GCH_REL_CACHE_SLOTS];
+static GchRelCacheEntry* g_gch_rel_cache = NULL;
 static volatile uint32_t g_gch_rel_cache_gen = 1;
 static uint64_t g_gch_now_ms = 0;
 static uint64_t g_gch_now_ticks = 0;
 static int      g_gch_now_valid = 0;
 
-typedef struct {
-    int      ready;
-    uint32_t gen;
-    int      total_all;
-    int      is_filtered;
-    int      pinned_cnt;
-    char     saved_cat[16];
-    char     saved_ver[16];
-    char     saved_sort[16];
-    char     saved_q[128];
-    char     jump_target[48];
-    char     active_ids[MAX_GCH_ACTIVE][GCH_ID_STRIDE];
-    int      active_cnt;
-    char     active_sorted[MAX_GCH_ACTIVE][GCH_ID_STRIDE];
-    int      active_sorted_cnt;
-} GchBgSnapshot;
-
-static GchBgSnapshot g_gch_bg_snap;
-static volatile uint32_t g_gch_bg_snap_gen = 0;
-static uint32_t g_gch_applied_snap_gen = 0;
-static uint32_t g_gch_consumed_jump_gen = 0;
-static volatile int g_gch_bg_poller_started = 0;
-static volatile int g_gch_bg_wake = 0;
-static volatile int g_gch_bg_consume_jump = 0;
+static int      g_gch_has_synced = 0;
+static uint64_t g_gch_synced_gen = 0;
+static uint64_t g_gch_last_sync_fail_ms = 0;
 
 static inline void gacha_invalidate_rel_cache(void) {
     __sync_add_and_fetch(&g_gch_rel_cache_gen, 1);
@@ -3120,6 +3154,11 @@ static void parse_gacha_state_json(const char* buf, int update_ui_filters, int p
         }
     }
     g_gch_loaded = 1;
+    uint64_t resp_gen = json_get_u64(buf, "gacha_gen", 0);
+    if (resp_gen > 0) {
+        g_gch_synced_gen = resp_gen;
+        hook_common_note_gacha_gen(resp_gen);
+    }
     gacha_invalidate_rel_cache();
 }
 
@@ -3132,228 +3171,7 @@ static uint64_t gch_fnv1a_bytes(uint64_t h, const void* ptr, size_t len) {
     return h;
 }
 
-static uint64_t gch_hash_lite_sig(const char* buf) {
-    char s_cat[16] = "", s_ver[16] = "", s_sort[16] = "", s_q[128] = "", jt[48] = "";
-    json_get_str(buf, "saved_cat",  s_cat,  sizeof(s_cat));
-    json_get_str(buf, "saved_ver",  s_ver,  sizeof(s_ver));
-    json_get_str(buf, "saved_sort", s_sort, sizeof(s_sort));
-    json_get_str(buf, "saved_q",    s_q,    sizeof(s_q));
-    json_get_str(buf, "jump_target", jt,    sizeof(jt));
-    int is_f = json_get_bool(buf, "is_filtered", 0);
-    int pc   = json_get_int(buf, "pinned_count", 0);
-    int ta   = json_get_int(buf, "total_all", 0);
-
-    uint64_t h = 14695981039346656037ULL;
-    h = gch_fnv1a_bytes(h, s_cat, strlen(s_cat) + 1);
-    h = gch_fnv1a_bytes(h, s_ver, strlen(s_ver) + 1);
-    h = gch_fnv1a_bytes(h, s_sort, strlen(s_sort) + 1);
-    h = gch_fnv1a_bytes(h, s_q, strlen(s_q) + 1);
-    h = gch_fnv1a_bytes(h, jt, strlen(jt) + 1);
-    h = gch_fnv1a_bytes(h, &is_f, sizeof(is_f));
-    h = gch_fnv1a_bytes(h, &pc, sizeof(pc));
-    h = gch_fnv1a_bytes(h, &ta, sizeof(ta));
-    // Include raw pinned_ids array slice so pin reordering / swaps always trigger refresh
-    const char* pp = json_find_key(buf, "pinned_ids");
-    if (pp && *pp == '[') {
-        const char* pe = strchr(pp, ']');
-        if (pe && pe > pp) {
-            h = gch_fnv1a_bytes(h, pp, (size_t)(pe - pp + 1));
-        }
-    }
-    return h;
-}
-
-static void gacha_bg_poll_once(uint64_t* last_sig, int* has_full) {
-    char lite_buf[8192];
-    if (__sync_bool_compare_and_swap(&g_gch_bg_consume_jump, 1, 0)) {
-        (void)plat_http_local("GET", "/offline/gacha/state?sync=1&page=1&limit=1&lite=1&consume_jump=1",
-                              NULL, lite_buf, sizeof(lite_buf));
-        *last_sig = 0; // Force signature check on next lite response
-    }
-
-    int n = plat_http_local("GET", "/offline/gacha/state?sync=1&page=1&limit=1&lite=1",
-                            NULL, lite_buf, sizeof(lite_buf));
-    if (n <= 0) return;
-    const char* lb = lite_buf;
-    while (*lb == ' ' || *lb == '\t' || *lb == '\r' || *lb == '\n') lb++;
-    if (lb[0] != '{') return;
-
-    uint64_t sig = gch_hash_lite_sig(lb);
-    if (*has_full && sig == *last_sig) return;
-
-    char* full_buf = (char*)malloc(131072);
-    if (!full_buf) return;
-    int fn = plat_http_local("GET", "/offline/gacha/state?sync=1&page=1&limit=10",
-                             NULL, full_buf, 131072);
-    if (fn > 0) {
-        const char* fb = full_buf;
-        while (*fb == ' ' || *fb == '\t' || *fb == '\r' || *fb == '\n') fb++;
-        if (fb[0] == '{') {
-            GchBgSnapshot* tmp = (GchBgSnapshot*)calloc(1, sizeof(GchBgSnapshot));
-            if (tmp) {
-                tmp->total_all   = json_get_int(fb, "total_all", 976);
-                tmp->is_filtered = json_get_bool(fb, "is_filtered", 0);
-                tmp->pinned_cnt  = json_get_int(fb, "pinned_count", 0);
-                json_get_str(fb, "saved_cat",   tmp->saved_cat,   sizeof(tmp->saved_cat));
-                json_get_str(fb, "saved_ver",   tmp->saved_ver,   sizeof(tmp->saved_ver));
-                json_get_str(fb, "saved_sort",  tmp->saved_sort,  sizeof(tmp->saved_sort));
-                json_get_str(fb, "saved_q",     tmp->saved_q,     sizeof(tmp->saved_q));
-                if (tmp->saved_sort[0] == '\0') snprintf(tmp->saved_sort, sizeof(tmp->saved_sort), "default");
-                json_get_str(fb, "jump_target", tmp->jump_target, sizeof(tmp->jump_target));
-                int na = json_read_str_array(fb, "active_ids", (char*)tmp->active_ids, MAX_GCH_ACTIVE, GCH_ID_STRIDE);
-                if (na >= 0) {
-                    tmp->active_cnt = na;
-                    tmp->active_sorted_cnt = na;
-                    if (na > 0) {
-                        memcpy(tmp->active_sorted, tmp->active_ids, (size_t)na * GCH_ID_STRIDE);
-                        if (na > 1) {
-                            qsort(tmp->active_sorted, (size_t)na, GCH_ID_STRIDE, cmp_str_char);
-                        }
-                    }
-                }
-                tmp->ready = 1;
-                uint64_t full_sig = gch_hash_lite_sig(fb);
-
-                gch_snap_lock();
-                uint32_t next_gen = g_gch_bg_snap.gen + 1;
-                if (next_gen == 0) next_gen = 1;
-                tmp->gen = next_gen;
-                memcpy(&g_gch_bg_snap, tmp, sizeof(GchBgSnapshot));
-                __sync_lock_test_and_set(&g_gch_bg_snap_gen, next_gen);
-                gch_snap_unlock();
-
-                free(tmp);
-                *last_sig = full_sig;
-                *has_full = 1;
-            }
-        }
-    }
-    free(full_buf);
-}
-
-#ifdef _WIN32
-static DWORD WINAPI gacha_bg_poller_thread(LPVOID arg) {
-    (void)arg;
-    uint64_t last_sig = 0;
-    int has_full = 0;
-    gacha_bg_poll_once(&last_sig, &has_full);
-    for (;;) {
-        for (int i = 0; i < 5; i++) {
-            Sleep(100);
-            if (__sync_bool_compare_and_swap(&g_gch_bg_wake, 1, 0) ||
-                __sync_fetch_and_add(&g_gch_bg_consume_jump, 0) != 0) {
-                break;
-            }
-        }
-        gacha_bg_poll_once(&last_sig, &has_full);
-    }
-    return 0;
-}
-#else
-static void* gacha_bg_poller_thread(void* arg) {
-    (void)arg;
-    uint64_t last_sig = 0;
-    int has_full = 0;
-    gacha_bg_poll_once(&last_sig, &has_full);
-    for (;;) {
-        for (int i = 0; i < 5; i++) {
-            usleep(100000);
-            if (__sync_bool_compare_and_swap(&g_gch_bg_wake, 1, 0) ||
-                __sync_fetch_and_add(&g_gch_bg_consume_jump, 0) != 0) {
-                break;
-            }
-        }
-        gacha_bg_poll_once(&last_sig, &has_full);
-    }
-    return NULL;
-}
-#endif
-
-static void gacha_start_bg_poller(void) {
-    if (!__sync_bool_compare_and_swap(&g_gch_bg_poller_started, 0, 1)) return;
-#ifdef _WIN32
-    HANDLE h = CreateThread(NULL, 0, gacha_bg_poller_thread, NULL, 0, NULL);
-    if (h) {
-        CloseHandle(h);
-    } else {
-        g_gch_bg_poller_started = 0;
-        plat_log("[v6ui] WARN CreateThread for gacha bg poller failed");
-    }
-#else
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, gacha_bg_poller_thread, NULL) == 0) {
-        pthread_detach(tid);
-    } else {
-        g_gch_bg_poller_started = 0;
-        plat_log("[v6ui] WARN pthread_create for gacha bg poller failed");
-    }
-#endif
-}
-
-// Non-blocking UnityMain snapshot pull: returns 1 if bg snapshot is ready (0ms main-thread wait).
-static int gacha_pull_bg_snapshot(int apply_ui_filters, int consume_jump_if_any) {
-    uint32_t bg_gen = __sync_fetch_and_add(&g_gch_bg_snap_gen, 0);
-    if (bg_gen == 0) return 0;
-
-    int need_pull = (bg_gen != g_gch_applied_snap_gen) ||
-                    apply_ui_filters ||
-                    (consume_jump_if_any && g_gch_consumed_jump_gen != bg_gen);
-    if (!need_pull) return 1;
-
-    int need_consume = 0;
-    int changed_rel = 0;
-
-    gch_snap_lock();
-    if (!g_gch_bg_snap.ready) {
-        gch_snap_unlock();
-        return 0;
-    }
-    if (g_gch_bg_snap.gen != g_gch_applied_snap_gen) {
-        g_gch_total_all         = g_gch_bg_snap.total_all;
-        g_gch_is_filtered       = g_gch_bg_snap.is_filtered;
-        g_gch_pinned_cnt        = g_gch_bg_snap.pinned_cnt;
-        snprintf(g_gch_saved_cat,  sizeof(g_gch_saved_cat),  "%s", g_gch_bg_snap.saved_cat);
-        snprintf(g_gch_saved_ver,  sizeof(g_gch_saved_ver),  "%s", g_gch_bg_snap.saved_ver);
-        snprintf(g_gch_saved_sort, sizeof(g_gch_saved_sort), "%s", g_gch_bg_snap.saved_sort);
-        snprintf(g_gch_saved_q,    sizeof(g_gch_saved_q),    "%s", g_gch_bg_snap.saved_q);
-        g_gch_active_cnt        = g_gch_bg_snap.active_cnt;
-        if (g_gch_active_cnt > 0) {
-            memcpy(g_gch_active_ids, g_gch_bg_snap.active_ids, (size_t)g_gch_active_cnt * GCH_ID_STRIDE);
-        }
-        g_gch_active_sorted_cnt = g_gch_bg_snap.active_sorted_cnt;
-        if (g_gch_active_sorted_cnt > 0) {
-            memcpy(g_gch_active_sorted, g_gch_bg_snap.active_sorted, (size_t)g_gch_active_sorted_cnt * GCH_ID_STRIDE);
-        }
-        g_gch_loaded = 1;
-        g_gch_applied_snap_gen = g_gch_bg_snap.gen;
-        changed_rel = 1;
-    }
-    if (apply_ui_filters) {
-        snprintf(g_gch_cat,  sizeof(g_gch_cat),  "%s", g_gch_saved_cat);
-        snprintf(g_gch_ver,  sizeof(g_gch_ver),  "%s", g_gch_saved_ver);
-        snprintf(g_gch_sort, sizeof(g_gch_sort), "%s", g_gch_saved_sort);
-        snprintf(g_gch_q,    sizeof(g_gch_q),    "%s", g_gch_saved_q);
-    }
-    if (consume_jump_if_any && g_gch_bg_snap.jump_target[0] != '\0' &&
-        g_gch_consumed_jump_gen != g_gch_bg_snap.gen) {
-        snprintf(g_gch_jump_target, sizeof(g_gch_jump_target), "%s", g_gch_bg_snap.jump_target);
-        g_gch_consumed_jump_gen = g_gch_bg_snap.gen;
-        g_gch_bg_snap.jump_target[0] = '\0';
-        need_consume = 1;
-    }
-    gch_snap_unlock();
-
-    if (changed_rel) {
-        gacha_invalidate_rel_cache();
-    }
-    if (need_consume) {
-        __sync_lock_test_and_set(&g_gch_bg_consume_jump, 1);
-        __sync_lock_test_and_set(&g_gch_bg_wake, 1);
-    }
-    return 1;
-}
-
-static void gacha_sync_state(int sync_saved, int lite, int consume_jump) {
+static int gacha_sync_state_ex(int sync_saved, int update_ui_filters, int lite, int consume_jump) {
     char q_enc[384];
     url_encode_utf8(g_gch_q, q_enc, sizeof(q_enc));
     char path[768];
@@ -3366,12 +3184,40 @@ static void gacha_sync_state(int sync_saved, int lite, int consume_jump) {
     }
     size_t bsz = lite ? 32768 : 131072;
     char* buf = (char*)malloc(bsz);
-    if (!buf) return;
+    if (!buf) return 0;
+    int ok = 0;
     int n = plat_http_local("GET", path, NULL, buf, (int)bsz);
     if (n > 0) {
-        parse_gacha_state_json(buf, sync_saved, !lite, !lite);
+        const char* s = buf;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (s[0] == '{') {
+            parse_gacha_state_json(s, update_ui_filters, !lite, !lite);
+            ok = 1;
+        }
     }
     free(buf);
+    return ok;
+}
+
+static void gacha_sync_state(int sync_saved, int lite, int consume_jump) {
+    (void)gacha_sync_state_ex(sync_saved, sync_saved, lite, consume_jump);
+}
+
+static int gacha_sync_if_needed(int update_ui_filters, int consume_jump, uint64_t cur_gacha_gen) {
+    uint64_t now_ms = ui_monotonic_ms();
+    if (!consume_jump && g_gch_last_sync_fail_ms != 0 && (now_ms - g_gch_last_sync_fail_ms) < 2000ULL) {
+        return 0;
+    }
+    if (gacha_sync_state_ex(1, update_ui_filters, 0, consume_jump)) {
+        g_gch_has_synced = 1;
+        if (cur_gacha_gen != 0 && g_gch_synced_gen < cur_gacha_gen) {
+            g_gch_synced_gen = cur_gacha_gen;
+        }
+        g_gch_last_sync_fail_ms = 0;
+        return 1;
+    }
+    g_gch_last_sync_fail_ms = now_ms;
+    return 0;
 }
 
 static void gacha_post_apply(int do_reset) {
@@ -3407,8 +3253,12 @@ static void gacha_post_apply(int do_reset) {
                 g_gch_active_cnt = na;
                 gacha_rebuild_active_sorted();
             }
+            uint64_t resp_gen = json_get_u64(s, "gacha_gen", 0);
+            if (resp_gen > 0) {
+                g_gch_synced_gen = resp_gen;
+                hook_common_note_gacha_gen(resp_gen);
+            }
             gacha_invalidate_rel_cache();
-            __sync_lock_test_and_set(&g_gch_bg_wake, 1);
         }
     }
     free(buf);
@@ -3433,8 +3283,12 @@ static void gacha_post_pin(const char* gid) {
             char tmp_pins[64][GCH_ID_STRIDE];
             int np = json_read_str_array(s, "pinned_ids", (char*)tmp_pins, 64, GCH_ID_STRIDE);
             if (np >= 0) g_gch_pinned_cnt = np;
+            uint64_t resp_gen = json_get_u64(s, "gacha_gen", 0);
+            if (resp_gen > 0) {
+                g_gch_synced_gen = resp_gen;
+                hook_common_note_gacha_gen(resp_gen);
+            }
             gacha_invalidate_rel_cache();
-            __sync_lock_test_and_set(&g_gch_bg_wake, 1);
         }
     }
     free(buf);
@@ -4098,8 +3952,14 @@ static void build_gacha_ingame_ui(void* beh) {
 static void* hook_GachaPageBehaviour_OnLoaded(void* self, void* method) {
     (void)self; (void)method;
     g_gch_page = 1;
-    if (!gacha_pull_bg_snapshot(1, 1)) {
-        gacha_sync_state(1, 0, 1);
+    // OnLoaded fires once per Gacha page entry: always perform one sync with consume_jump=1
+    // so 0-2s console edits/jumps are never missed and jump_target is consumed in a single GET
+    // (server skips config write and gacha_gen bump when jump_target is empty).
+    if (!gacha_sync_if_needed(1, 1, hook_common_get_gacha_gen())) {
+        snprintf(g_gch_cat,  sizeof(g_gch_cat),  "%s", g_gch_saved_cat);
+        snprintf(g_gch_ver,  sizeof(g_gch_ver),  "%s", g_gch_saved_ver);
+        snprintf(g_gch_sort, sizeof(g_gch_sort), "%s", g_gch_saved_sort);
+        snprintf(g_gch_q,    sizeof(g_gch_q),    "%s", g_gch_saved_q);
     }
     if (!p_gch_tut_is_playing || !p_gch_tut_is_playing(NULL)) {
         gacha_apply_order_to_datastore();
@@ -4166,9 +4026,11 @@ static uint8_t hook_GachaUseCase_IsReleasedGachaGroup(void* gacha_group_id, void
     (void)method;
     if (!gacha_group_id || !p_dsu_get_gacha_ds || !p_gds_get_info) return 0;
 
-    // Pull any background console filter update in O(1) lock-free check (0ms main-thread wait)
-    if (__sync_fetch_and_add(&g_gch_bg_snap_gen, 0) != g_gch_applied_snap_gen) {
-        gacha_pull_bg_snapshot(0, 0);
+    // Sync only on first entry/call or when 2s /offline/slot/active poller observes gacha_gen change.
+    uint64_t cur_gacha_gen = hook_common_get_gacha_gen();
+    if (!g_gch_has_synced || (cur_gacha_gen != 0 && cur_gacha_gen != g_gch_synced_gen)) {
+        gacha_sync_if_needed(0, 0, cur_gacha_gen);
+        cur_gacha_gen = hook_common_get_gacha_gen();
     }
 
     uint64_t now_ms = ui_monotonic_ms();
@@ -4177,24 +4039,30 @@ static uint8_t hook_GachaUseCase_IsReleasedGachaGroup(void* gacha_group_id, void
     uint32_t cur_slot_gen = hook_common_get_slot_gen();
     uint8_t  tut_playing = (p_gch_tut_is_playing && p_gch_tut_is_playing(NULL)) ? 1 : 0;
 
-    // Fast O(1) lookup keyed by (rel_gen, slot_gen, 1s time slot, tutorial state, UTF-16 group ID)
+    // Fast O(1) lookup keyed by (gacha_gen, rel_gen, slot_gen, 1s time slot, tutorial state, UTF-16 group ID)
     int32_t u16_len = *(int32_t*)((uint8_t*)gacha_group_id + 16);
     const uint16_t* u16_chars = (const uint16_t*)((uint8_t*)gacha_group_id + 20);
     int cacheable = (u16_len > 0 && u16_len <= GCH_REL_MAX_U16);
     uint64_t gid_hash = 0;
     GchRelCacheEntry* ce = NULL;
     if (cacheable) {
-        gid_hash = gch_fnv1a_bytes(14695981039346656037ULL, u16_chars, (size_t)u16_len * 2);
-        ce = &g_gch_rel_cache[(uint32_t)(gid_hash & GCH_REL_CACHE_MASK)];
-        if (ce->valid &&
-            ce->rel_gen == cur_rel_gen &&
-            ce->slot_gen == cur_slot_gen &&
-            ce->sec_slot == sec_slot &&
-            ce->tut_playing == tut_playing &&
-            ce->hash == gid_hash &&
-            ce->u16_len == (uint16_t)u16_len &&
-            memcmp(ce->u16, u16_chars, (size_t)u16_len * 2) == 0) {
-            return ce->result;
+        if (!g_gch_rel_cache) {
+            g_gch_rel_cache = (GchRelCacheEntry*)calloc(GCH_REL_CACHE_SLOTS, sizeof(GchRelCacheEntry));
+        }
+        if (g_gch_rel_cache) {
+            gid_hash = gch_fnv1a_bytes(14695981039346656037ULL, u16_chars, (size_t)u16_len * 2);
+            ce = &g_gch_rel_cache[(uint32_t)(gid_hash & GCH_REL_CACHE_MASK)];
+            if (ce->valid &&
+                ce->gacha_gen == cur_gacha_gen &&
+                ce->rel_gen == cur_rel_gen &&
+                ce->slot_gen == cur_slot_gen &&
+                ce->sec_slot == sec_slot &&
+                ce->tut_playing == tut_playing &&
+                ce->hash == gid_hash &&
+                ce->u16_len == (uint16_t)u16_len &&
+                memcmp(ce->u16, u16_chars, (size_t)u16_len * 2) == 0) {
+                return ce->result;
+            }
         }
     }
 
@@ -4271,6 +4139,7 @@ static uint8_t hook_GachaUseCase_IsReleasedGachaGroup(void* gacha_group_id, void
     if (cacheable && !is_dynamic && ce) {
         ce->hash        = gid_hash;
         ce->sec_slot    = sec_slot;
+        ce->gacha_gen   = cur_gacha_gen;
         ce->rel_gen     = cur_rel_gen;
         ce->slot_gen    = cur_slot_gen;
         ce->u16_len     = (uint16_t)u16_len;
@@ -5543,8 +5412,15 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
             if (f) g_off_uacs_dict = p_field_get_offset(f);
             void* m = p_class_get_method_from_name(cls_uacs, "GetUserCharacterStatusListByCharacterId", 1);
             if (m && *(void**)m && g_off_uacs_dict) {
-                plat_patch_jmp(*(void**)m, (void*)hook_UACS_GetStatusListByCharId);
-                plat_log("[v6ui] Hooked UserAssetCharacterStatusDataStore.GetUserCharacterStatusListByCharacterId");
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m, (void*)hook_UACS_GetStatusListByCharId, &orig);
+                if (ok && orig) {
+                    p_orig_uacs_get_status = (fn_uacs_get_status)orig;
+                    plat_log("[v6ui] Hooked UserAssetCharacterStatusDataStore.GetUserCharacterStatusListByCharacterId (trampoline)");
+                } else {
+                    plat_patch_jmp(*(void**)m, (void*)hook_UACS_GetStatusListByCharId);
+                    plat_log("[v6ui] Hooked UserAssetCharacterStatusDataStore.GetUserCharacterStatusListByCharacterId (jmp fallback)");
+                }
             }
         }
 
@@ -5567,8 +5443,15 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
             if (f) g_off_uamc_dict = p_field_get_offset(f);
             void* m1 = p_class_get_method_from_name(cls_uamc, "GetUserMainCharacter", 1);
             void* m2 = p_class_get_method_from_name(cls_uamc, "GetUserMainCharacterList", 0);
+            int tr1 = 0, tr2 = 0;
             if (m1 && *(void**)m1 && g_off_uamc_dict) {
-                plat_patch_jmp(*(void**)m1, (void*)hook_UAMC_GetUserMainCharacter);
+                void* orig = NULL;
+                if (plat_patch_hook(*(void**)m1, (void*)hook_UAMC_GetUserMainCharacter, &orig) && orig) {
+                    p_orig_uamc_get_char = (fn_uamc_get_char)orig;
+                    tr1 = 1;
+                } else {
+                    plat_patch_jmp(*(void**)m1, (void*)hook_UAMC_GetUserMainCharacter);
+                }
             }
             if (m2 && *(void**)m2 && g_off_uamc_dict && p_m_get_ret_type && p_cls_from_type) {
                 void* rt = p_m_get_ret_type(m2);
@@ -5576,10 +5459,16 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
                 g_mi_list_main_ctor  = g_cls_list_main_char ? p_class_get_method_from_name(g_cls_list_main_char, ".ctor", 0) : NULL;
                 g_mi_list_main_add   = g_cls_list_main_char ? p_class_get_method_from_name(g_cls_list_main_char, "Add", 1) : NULL;
                 if (g_cls_list_main_char && g_mi_list_main_ctor && g_mi_list_main_add) {
-                    plat_patch_jmp(*(void**)m2, (void*)hook_UAMC_GetUserMainCharacterList);
+                    void* orig = NULL;
+                    if (plat_patch_hook(*(void**)m2, (void*)hook_UAMC_GetUserMainCharacterList, &orig) && orig) {
+                        p_orig_uamc_get_list = (fn_uamc_get_list)orig;
+                        tr2 = 1;
+                    } else {
+                        plat_patch_jmp(*(void**)m2, (void*)hook_UAMC_GetUserMainCharacterList);
+                    }
                 }
             }
-            plat_log("[v6ui] Hooked UserAssetMainCharacterDataStore (era Lv/Class/Cost/Engage/BP)");
+            plat_log("[v6ui] Hooked UserAssetMainCharacterDataStore (era Lv/Class/Cost/Engage/BP tramp=%d/%d)", tr1, tr2);
         }
 
         // UserSupportCharacter & UserAssetSupportCharacterDataStore
@@ -5600,8 +5489,15 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
             if (f) g_off_uasc_dict = p_field_get_offset(f);
             void* m1 = p_class_get_method_from_name(cls_uasc, "GetUserSupportCharacter", 1);
             void* m2 = p_class_get_method_from_name(cls_uasc, "GetUserSupportCharacterList", 0);
+            int tr1 = 0, tr2 = 0;
             if (m1 && *(void**)m1 && g_off_uasc_dict) {
-                plat_patch_jmp(*(void**)m1, (void*)hook_UASC_GetUserSupportCharacter);
+                void* orig = NULL;
+                if (plat_patch_hook(*(void**)m1, (void*)hook_UASC_GetUserSupportCharacter, &orig) && orig) {
+                    p_orig_uasc_get_char = (fn_uasc_get_char)orig;
+                    tr1 = 1;
+                } else {
+                    plat_patch_jmp(*(void**)m1, (void*)hook_UASC_GetUserSupportCharacter);
+                }
             }
             if (m2 && *(void**)m2 && g_off_uasc_dict && p_m_get_ret_type && p_cls_from_type) {
                 void* rt = p_m_get_ret_type(m2);
@@ -5609,10 +5505,16 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
                 g_mi_list_supp_ctor  = g_cls_list_supp_char ? p_class_get_method_from_name(g_cls_list_supp_char, ".ctor", 0) : NULL;
                 g_mi_list_supp_add   = g_cls_list_supp_char ? p_class_get_method_from_name(g_cls_list_supp_char, "Add", 1) : NULL;
                 if (g_cls_list_supp_char && g_mi_list_supp_ctor && g_mi_list_supp_add) {
-                    plat_patch_jmp(*(void**)m2, (void*)hook_UASC_GetUserSupportCharacterList);
+                    void* orig = NULL;
+                    if (plat_patch_hook(*(void**)m2, (void*)hook_UASC_GetUserSupportCharacterList, &orig) && orig) {
+                        p_orig_uasc_get_list = (fn_uasc_get_list)orig;
+                        tr2 = 1;
+                    } else {
+                        plat_patch_jmp(*(void**)m2, (void*)hook_UASC_GetUserSupportCharacterList);
+                    }
                 }
             }
-            plat_log("[v6ui] Hooked UserAssetSupportCharacterDataStore (era Lv/Class/AdditionalLink/BP)");
+            plat_log("[v6ui] Hooked UserAssetSupportCharacterDataStore (era Lv/Class/AdditionalLink/BP tramp=%d/%d)", tr1, tr2);
         }
 
         // ClassUpUseCase.GetMasterClassCharacteristic
@@ -5684,8 +5586,14 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
                 g_mi_list_enchant_ctor  = g_cls_list_enchant ? p_class_get_method_from_name(g_cls_list_enchant, ".ctor", 0) : NULL;
                 g_mi_list_enchant_add   = g_cls_list_enchant ? p_class_get_method_from_name(g_cls_list_enchant, "Add", 1) : NULL;
                 if (g_cls_list_enchant && g_mi_list_enchant_ctor && g_mi_list_enchant_add) {
-                    plat_patch_jmp(*(void**)m_ge, (void*)hook_UAEE_GetEnchantListByEquipId);
-                    plat_log("[v6ui] Hooked UserAssetEquipmentEnchantEffectDataStore (Super Enchant era filter)");
+                    void* orig = NULL;
+                    if (plat_patch_hook(*(void**)m_ge, (void*)hook_UAEE_GetEnchantListByEquipId, &orig) && orig) {
+                        p_orig_uaee_get_enchant = (fn_uaee_get_enchant)orig;
+                        plat_log("[v6ui] Hooked UserAssetEquipmentEnchantEffectDataStore (Super Enchant era filter trampoline)");
+                    } else {
+                        plat_patch_jmp(*(void**)m_ge, (void*)hook_UAEE_GetEnchantListByEquipId);
+                        plat_log("[v6ui] Hooked UserAssetEquipmentEnchantEffectDataStore (Super Enchant era filter jmp fallback)");
+                    }
                 }
             }
         }
@@ -6006,7 +5914,6 @@ void ingame_ui_install_hooks(void* app_img, void* core_img) {
                 ok_cl = plat_patch_jmp(*(void**)m_cl, (void*)hook_GachaPageBehaviour_Close);
             }
             plat_log("[v6ui] Hooked GachaPageBehaviour.{OnLoaded=%d,UpdateCategoryList=%d,Close=%d}", ok_ol, ok_uc, ok_cl);
-            gacha_start_bg_poller();
         }
     }
 

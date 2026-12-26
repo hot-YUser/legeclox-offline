@@ -105,7 +105,23 @@ void __attribute__((noinline, used)) legeclo_ensure_real_version(void) {
 static char g_base_dir[1024] = {0};
 static FILE* g_log = NULL;
 static SRWLOCK g_log_lock = SRWLOCK_INIT;
+static SRWLOCK g_cfg_lock = SRWLOCK_INIT;
 static volatile LONG g_log_shutting_down = 0;
+
+void plat_cfg_lock(void) {
+    AcquireSRWLockExclusive(&g_cfg_lock);
+}
+
+void plat_cfg_unlock(void) {
+    ReleaseSRWLockExclusive(&g_cfg_lock);
+}
+
+void plat_get_hcfg_snapshot(HookConfig* out) {
+    if (!out) return;
+    AcquireSRWLockShared(&g_cfg_lock);
+    memcpy(out, &g_hcfg, sizeof(HookConfig));
+    ReleaseSRWLockShared(&g_cfg_lock);
+}
 
 static int utf8_to_wide(const char* src, wchar_t* dst, int dst_cnt) {
     if (!dst || dst_cnt <= 0) return 0;
@@ -571,7 +587,7 @@ int plat_http_local(const char* method, const char* path, const char* body_json,
         return -1;
     }
     body += 4;
-    size_t out_len = strlen(body);
+    size_t out_len = tot - (size_t)(body - raw);
     if (out_len >= resp_cap) out_len = resp_cap - 1;
     memcpy(resp_buf, body, out_len);
     resp_buf[out_len] = '\0';
@@ -715,17 +731,33 @@ int plat_http_post_bin(const char* path, const uint8_t* in_body, size_t in_len, 
 }
 
 // ---- 3. Windows-Specific Hook: DmmGamesPlayerCommandLineArgs.Parse ----
+typedef void (*fn_win_gc_wbarrier_set_field)(void* obj, void** targetAddress, void* value);
+static fn_win_gc_wbarrier_set_field p_win_gc_wbarrier_set_field = NULL;
 static size_t g_dgp_off_openid = 0;
 static size_t g_dgp_off_token = 0;
+static HMODULE g_ga_module = NULL;
+
+static inline void win_set_managed_field(void* obj, void** slot, void* val) {
+    if (!slot) return;
+    if (p_win_gc_wbarrier_set_field && obj) {
+        p_win_gc_wbarrier_set_field(obj, slot, val);
+    } else {
+        *slot = val;
+    }
+}
 
 static void hook_DmmGamesPlayerCommandLineArgs_Parse(void* self, void* args, void* prefix, void* method) {
     (void)args; (void)prefix; (void)method;
-    if (g_dgp_off_openid) *(void**)((uint8_t*)self + g_dgp_off_openid) = p_string_new("100001");
-    if (g_dgp_off_token)  *(void**)((uint8_t*)self + g_dgp_off_token)  = p_string_new("offline-token");
+    if (!self) return;
+    if (g_dgp_off_openid) win_set_managed_field(self, (void**)((uint8_t*)self + g_dgp_off_openid), p_string_new("100001"));
+    if (g_dgp_off_token)  win_set_managed_field(self, (void**)((uint8_t*)self + g_dgp_off_token),  p_string_new("offline-token"));
     plat_log("[v6hook] DmmGamesPlayerCommandLineArgs.Parse populated offline OpenId/AccessToken");
 }
 
 void plat_install_os_hooks(void* app_img) {
+    if (!p_win_gc_wbarrier_set_field && g_ga_module) {
+        p_win_gc_wbarrier_set_field = (fn_win_gc_wbarrier_set_field)plat_dlsym((void*)g_ga_module, "il2cpp_gc_wbarrier_set_field");
+    }
     void* dgp_cls = p_class_from_name(app_img, "Base.ServiceProvider.Iap.Dgp", "DmmGamesPlayerCommandLineArgs");
     if (dgp_cls) {
         void* f1 = p_class_get_field_from_name(dgp_cls, "<OpenId>k__BackingField");
@@ -857,7 +889,6 @@ typedef int (*fn_il2cpp_init)(const char* domain_name);
 typedef int (*fn_il2cpp_init_utf16)(const uint16_t* domain_name);
 
 static fn_GetProcAddress g_real_GetProcAddress = NULL;
-static HMODULE g_ga_module = NULL;
 static fn_il2cpp_init g_orig_il2cpp_init = NULL;
 static fn_il2cpp_init_utf16 g_orig_il2cpp_init_utf16 = NULL;
 

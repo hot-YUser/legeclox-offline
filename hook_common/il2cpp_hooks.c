@@ -74,12 +74,18 @@ static int hook_dir_exists(const char* path) {
 }
 #endif
 
+extern void plat_cfg_lock(void);
+extern void plat_cfg_unlock(void);
+extern void plat_get_hcfg_snapshot(HookConfig* out);
+
 static void copy_cfg_lang(char* out, size_t out_sz) {
     if (!out || out_sz == 0) return;
+    plat_cfg_lock();
     size_t n = sizeof(g_hcfg.lang);
     if (n > out_sz) n = out_sz;
     if (n > 1) memcpy(out, g_hcfg.lang, n - 1);
     out[n - 1] = '\0';
+    plat_cfg_unlock();
 }
 
 HookConfig g_hcfg = {
@@ -463,7 +469,8 @@ static void hook_AlterButton_SetBadgeVisible(void* self, uint8_t visible, void* 
     if (!self || !g_altbtn_off_badge || !p_alterbadge_set_visible) return;
     void* badge = *(void**)((uint8_t*)self + g_altbtn_off_badge);
     if (badge) {
-        p_alterbadge_set_visible(badge, g_hcfg.hide_red_dots ? 0 : visible, NULL);
+        int hide = __atomic_load_n(&g_hcfg.hide_red_dots, __ATOMIC_RELAXED);
+        p_alterbadge_set_visible(badge, hide ? 0 : visible, NULL);
     }
 }
 
@@ -475,7 +482,7 @@ static fn_lm_is_max_group p_lm_is_max_group = NULL;
 
 static uint8_t hook_LegendMastery_AnyCanLegendEnhance_1(int32_t group_id, void* method) {
     (void)method;
-    if (g_hcfg.hide_red_dots) return 0;
+    if (__atomic_load_n(&g_hcfg.hide_red_dots, __ATOMIC_RELAXED)) return 0;
     if (group_id <= 0) return 0;
     if (p_lm_get_list) {
         void* lst = p_lm_get_list(group_id, NULL);
@@ -596,18 +603,18 @@ static int g_op_logged = 0;
 
 static void* hook_PathUtility_GetOpeningMoviePath(void* method) {
     (void)method;
-    char lang_buf[32];
-    copy_cfg_lang(lang_buf, sizeof(lang_buf));
-    int is_tw = (strcmp(lang_buf, "zh-TW") == 0 || strcmp(lang_buf, "zh_tw") == 0);
-    int is_en = (strcmp(lang_buf, "en") == 0 || strcmp(lang_buf, "EN") == 0);
+    HookConfig cfg;
+    plat_get_hcfg_snapshot(&cfg);
+    int is_tw = (strcmp(cfg.lang, "zh-TW") == 0 || strcmp(cfg.lang, "zh_tw") == 0);
+    int is_en = (strcmp(cfg.lang, "en") == 0 || strcmp(cfg.lang, "EN") == 0);
     if (is_tw || is_en) {
         const char* suf = is_tw ? "zh_tw" : "en";
         char cand[1024];
         const char* roots[4] = {
-            g_hcfg.assets_root,
-            g_hcfg.assets_root,
-            g_hcfg.data_dir,
-            g_hcfg.archive_dir
+            cfg.assets_root,
+            cfg.assets_root,
+            cfg.data_dir,
+            cfg.archive_dir
         };
         const char* patterns[4] = {
             "%s/common/core_lang/openingPv_%s.usm.bytes",
@@ -621,7 +628,7 @@ static void* hook_PathUtility_GetOpeningMoviePath(void* method) {
             if (plat_file_exists(cand)) {
                 if (!g_op_logged) {
                     g_op_logged = 1;
-                    plat_log("[v6hook] Opening PV redirected (%s) -> %s", lang_buf, cand);
+                    plat_log("[v6hook] Opening PV redirected (%s) -> %s", cfg.lang, cand);
                 }
                 return p_string_new(cand);
             }
@@ -685,11 +692,13 @@ static void hook_FileDownLoader_DeleteFile(void* il2cpp_path, void* method) {
     (void)method;
     char p[1024];
     il2cpp_str_to_utf8(il2cpp_path, p, sizeof(p));
-    if (path_starts_with_dir(p, g_hcfg.assets_root)) return;
-    if (path_starts_with_dir(p, g_hcfg.archive_dir)) return;
-    if (path_starts_with_dir(p, g_hcfg.data_dir)) return;
+    HookConfig cfg;
+    plat_get_hcfg_snapshot(&cfg);
+    if (path_starts_with_dir(p, cfg.assets_root)) return;
+    if (path_starts_with_dir(p, cfg.archive_dir)) return;
+    if (path_starts_with_dir(p, cfg.data_dir)) return;
     char root_suf[24];
-    snprintf(root_suf, sizeof(root_suf), "/%s", g_hcfg.platform);
+    snprintf(root_suf, sizeof(root_suf), "/%s", cfg.platform);
     if (ends_with_ci(p, root_suf)) return;
     if (p[0] != '\0') plat_delete_file(p);
 }
@@ -878,8 +887,8 @@ typedef struct {
     char     path[512];
 } OvDirCache;
 
-static OvCacheEntry g_ov_cache[OV_CACHE_SLOTS];
-static OvDirCache   g_ov_dir_cache[3]; // 0 = assets_root, 1 = data_dir, 2 = archive_dir
+static OvCacheEntry* g_ov_cache = NULL;
+static OvDirCache    g_ov_dir_cache[3]; // 0 = assets_root, 1 = data_dir, 2 = archive_dir
 static volatile uint32_t g_ov_cfg_gen = 1;
 static char g_ov_last_lang[32] = "";
 
@@ -896,38 +905,13 @@ static uint64_t ov_fnv1a(const char* s) {
     return h;
 }
 
-static int ov_root_dir_exists(int slot_idx, const char* path, uint32_t gen, uint64_t now_ms) {
-    if (!path || path[0] == '\0') return 0;
-    hook_mutex_lock(&g_ov_cache_mu);
-    OvDirCache* dc = &g_ov_dir_cache[slot_idx];
-    if (dc->gen == gen && dc->exists >= 0 && strcmp(dc->path, path) == 0) {
-        if (dc->exists == 1 || (now_ms - dc->ts_ms) < OV_NEG_TTL_MS) {
-            int res = dc->exists;
-            hook_mutex_unlock(&g_ov_cache_mu);
-            return res;
-        }
-    }
-    hook_mutex_unlock(&g_ov_cache_mu);
-
-    int ex = hook_dir_exists(path) ? 1 : 0;
-
-    hook_mutex_lock(&g_ov_cache_mu);
-    dc = &g_ov_dir_cache[slot_idx];
-    dc->gen = gen;
-    dc->exists = ex;
-    dc->ts_ms = now_ms;
-    snprintf(dc->path, sizeof(dc->path), "%s", path);
-    hook_mutex_unlock(&g_ov_cache_mu);
-    return ex;
-}
-
-static int resolve_overlay_buf_uncached(const char* r, const char* lang_buf,
+static int resolve_overlay_buf_uncached(const char* r, const HookConfig* cfg,
                                         int has_assets, int has_data, int has_archive,
                                         char* out, size_t out_sz) {
-    int is_tw = (strcmp(lang_buf, "zh-TW") == 0 || strcmp(lang_buf, "zh_tw") == 0);
-    int is_en = (strcmp(lang_buf, "en") == 0 || strcmp(lang_buf, "EN") == 0);
+    int is_tw = (strcmp(cfg->lang, "zh-TW") == 0 || strcmp(cfg->lang, "zh_tw") == 0);
+    int is_en = (strcmp(cfg->lang, "en") == 0 || strcmp(cfg->lang, "EN") == 0);
     const char* ov_sub = is_tw ? "tw_overlay" : (is_en ? "en_overlay" : NULL);
-    int is_winr = (strcmp(g_hcfg.platform, "winr") == 0);
+    int is_winr = (strcmp(cfg->platform, "winr") == 0);
 
     // 1. Localized overlays (safe data extensions only, never font/)
     if (ov_sub && is_safe_overlay_rel(r)) {
@@ -935,25 +919,25 @@ static int resolve_overlay_buf_uncached(const char* r, const char* lang_buf,
         if (has_assets && strncmp(r, "adv/scenario/", 13) == 0) {
             const char* base = r + 13;
             snprintf(out, out_sz, "%s/common/scenario_%s/%s",
-                     g_hcfg.assets_root, is_tw ? "zh_tw" : "en", base);
+                     cfg->assets_root, is_tw ? "zh_tw" : "en", base);
             if (plat_file_exists(out)) return 1;
         }
         // 1b. Unified platform GPU overlay (<assets_root>/<plat>/{tw,en}_overlay)
         if (has_assets) {
-            snprintf(out, out_sz, "%s/%s/%s/%s", g_hcfg.assets_root, g_hcfg.platform, ov_sub, r);
+            snprintf(out, out_sz, "%s/%s/%s/%s", cfg->assets_root, cfg->platform, ov_sub, r);
             if (plat_file_exists(out)) return 1;
         }
         // 1c. Legacy / dev overlays (transplanted overlays ALWAYS take priority)
         if (is_winr && has_data) {
-            snprintf(out, out_sz, "%s/generated/winr_overlay/%s/%s", g_hcfg.data_dir, ov_sub, r);
+            snprintf(out, out_sz, "%s/generated/winr_overlay/%s/%s", cfg->data_dir, ov_sub, r);
             if (plat_file_exists(out)) return 1;
         } else if (!is_winr) {
             if (has_data) {
-                snprintf(out, out_sz, "%s/generated/dgs_overlay/%s/%s", g_hcfg.data_dir, ov_sub, r);
+                snprintf(out, out_sz, "%s/generated/dgs_overlay/%s/%s", cfg->data_dir, ov_sub, r);
                 if (plat_file_exists(out)) return 1;
             }
             if (has_archive) {
-                snprintf(out, out_sz, "%s/%s/%s", g_hcfg.archive_dir, ov_sub, r);
+                snprintf(out, out_sz, "%s/%s/%s", cfg->archive_dir, ov_sub, r);
                 if (plat_file_exists(out)) return 1;
             }
         }
@@ -961,21 +945,21 @@ static int resolve_overlay_buf_uncached(const char* r, const char* lang_buf,
 
     // 2. Unified .lcpack asset tree: common/ then <platform>/
     if (has_assets) {
-        snprintf(out, out_sz, "%s/common/%s", g_hcfg.assets_root, r);
+        snprintf(out, out_sz, "%s/common/%s", cfg->assets_root, r);
         if (plat_file_exists(out)) return 1;
-        snprintf(out, out_sz, "%s/%s/%s", g_hcfg.assets_root, g_hcfg.platform, r);
+        snprintf(out, out_sz, "%s/%s/%s", cfg->assets_root, cfg->platform, r);
         if (plat_file_exists(out)) return 1;
     }
 
     // 3. Legacy archive / shared fallback
     if (has_archive) {
         if (is_winr) {
-            snprintf(out, out_sz, "%s/pc_jp/legeclox_cl/legeclox_cl_Data/resource/%s", g_hcfg.archive_dir, r);
+            snprintf(out, out_sz, "%s/pc_jp/legeclox_cl/legeclox_cl_Data/resource/%s", cfg->archive_dir, r);
             if (plat_file_exists(out)) return 1;
-            snprintf(out, out_sz, "%s/legeclox_cl_Data/resource/%s", g_hcfg.archive_dir, r);
+            snprintf(out, out_sz, "%s/legeclox_cl_Data/resource/%s", cfg->archive_dir, r);
             if (plat_file_exists(out)) return 1;
         } else {
-            snprintf(out, out_sz, "%s/jp_dgs/%s", g_hcfg.archive_dir, r);
+            snprintf(out, out_sz, "%s/jp_dgs/%s", cfg->archive_dir, r);
             if (plat_file_exists(out)) return 1;
         }
     }
@@ -985,18 +969,18 @@ static int resolve_overlay_buf_uncached(const char* r, const char* lang_buf,
     //    banner path and deadlocks ResourceCache.Update() on the gacha screen.
     if (strncmp(r, "ui/gacha/banner/", 16) == 0) {
         if (has_assets) {
-            snprintf(out, out_sz, "%s/%s/tw_overlay/%s", g_hcfg.assets_root, g_hcfg.platform, r);
+            snprintf(out, out_sz, "%s/%s/tw_overlay/%s", cfg->assets_root, cfg->platform, r);
             if (plat_file_exists(out)) return 1;
         }
         if (has_data) {
             snprintf(out, out_sz, "%s/generated/%s_overlay/tw_overlay/%s",
-                     g_hcfg.data_dir, is_winr ? "winr" : "dgs", r);
+                     cfg->data_dir, is_winr ? "winr" : "dgs", r);
             if (plat_file_exists(out)) return 1;
         }
         if (!is_winr && has_archive) {
-            snprintf(out, out_sz, "%s/tw_overlay/%s", g_hcfg.archive_dir, r);
+            snprintf(out, out_sz, "%s/tw_overlay/%s", cfg->archive_dir, r);
             if (plat_file_exists(out)) return 1;
-            snprintf(out, out_sz, "%s/android_tw_union/data/%s", g_hcfg.archive_dir, r);
+            snprintf(out, out_sz, "%s/android_tw_union/data/%s", cfg->archive_dir, r);
             if (plat_file_exists(out)) return 1;
         }
     }
@@ -1017,16 +1001,21 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
     copy_cfg_lang(lang_buf, sizeof(lang_buf));
     uint64_t now_ms = hook_monotonic_ms();
     size_t rlen = strlen(r);
-    int cacheable = (rlen > 0 && rlen < sizeof(g_ov_cache[0].rel));
+    int cacheable = (rlen > 0 && rlen < sizeof(((OvCacheEntry*)0)->rel));
     uint64_t h = cacheable ? ov_fnv1a(r) : 0;
 
+    int dir_valid[3] = { 0, 0, 0 };
+    int dir_exists[3] = { 0, 0, 0 };
+    char dir_paths[3][512];
+
+    // Lock #1: probe cache + snapshot root-dir cache entries in a single critical section
     hook_mutex_lock(&g_ov_cache_mu);
     if (strcmp(g_ov_last_lang, lang_buf) != 0) {
         snprintf(g_ov_last_lang, sizeof(g_ov_last_lang), "%s", lang_buf);
         __sync_add_and_fetch(&g_ov_cfg_gen, 1);
     }
     uint32_t cur_gen = __sync_fetch_and_add(&g_ov_cfg_gen, 0);
-    if (cacheable) {
+    if (cacheable && g_ov_cache) {
         uint32_t base = (uint32_t)(h & OV_CACHE_MASK);
         for (uint32_t k = 0; k < OV_PROBE_STEPS; k++) {
             OvCacheEntry* e = &g_ov_cache[(base + k) & OV_CACHE_MASK];
@@ -1044,37 +1033,83 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
             }
         }
     }
+    for (int i = 0; i < 3; i++) {
+        OvDirCache* dc = &g_ov_dir_cache[i];
+        if (dc->gen == cur_gen && dc->exists >= 0 &&
+            (dc->exists == 1 || (now_ms - dc->ts_ms) < OV_NEG_TTL_MS)) {
+            dir_valid[i] = 1;
+            dir_exists[i] = dc->exists;
+            snprintf(dir_paths[i], sizeof(dir_paths[i]), "%s", dc->path);
+        } else {
+            dir_paths[i][0] = '\0';
+        }
+    }
     hook_mutex_unlock(&g_ov_cache_mu);
 
-    int has_assets  = ov_root_dir_exists(0, g_hcfg.assets_root, cur_gen, now_ms);
-    int has_data    = ov_root_dir_exists(1, g_hcfg.data_dir, cur_gen, now_ms);
-    int has_archive = ov_root_dir_exists(2, g_hcfg.archive_dir, cur_gen, now_ms);
-    int found = resolve_overlay_buf_uncached(r, lang_buf, has_assets, has_data, has_archive, out, out_sz);
+    // Tear-free snapshot of HookConfig outside g_ov_cache_mu (no lock nesting)
+    HookConfig cfg;
+    plat_get_hcfg_snapshot(&cfg);
+    const char* cfg_roots[3] = { cfg.assets_root, cfg.data_dir, cfg.archive_dir };
+    int has_dir[3] = { 0, 0, 0 };
+    int dir_dirty[3] = { 0, 0, 0 };
+    int any_dir_dirty = 0;
+    for (int i = 0; i < 3; i++) {
+        if (cfg_roots[i][0] == '\0') {
+            has_dir[i] = 0;
+        } else if (dir_valid[i] && strcmp(dir_paths[i], cfg_roots[i]) == 0) {
+            has_dir[i] = dir_exists[i];
+        } else {
+            has_dir[i] = hook_dir_exists(cfg_roots[i]) ? 1 : 0;
+            dir_dirty[i] = 1;
+            any_dir_dirty = 1;
+        }
+    }
 
-    if (cacheable && (!found || strlen(out) < sizeof(g_ov_cache[0].resolved))) {
+    int found = resolve_overlay_buf_uncached(r, &cfg, has_dir[0], has_dir[1], has_dir[2], out, out_sz);
+
+    int store_entry = (cacheable && (!found || strlen(out) < sizeof(((OvCacheEntry*)0)->resolved)));
+    if (any_dir_dirty || store_entry) {
+        // Lock #2: commit dir cache updates and overlay cache entry in one critical section
         hook_mutex_lock(&g_ov_cache_mu);
         if (__sync_fetch_and_add(&g_ov_cfg_gen, 0) == cur_gen) {
-            uint32_t base = (uint32_t)(h & OV_CACHE_MASK);
-            OvCacheEntry* dst = NULL;
-            for (uint32_t k = 0; k < OV_PROBE_STEPS; k++) {
-                OvCacheEntry* e = &g_ov_cache[(base + k) & OV_CACHE_MASK];
-                if (e->gen != cur_gen || e->state == 0 ||
-                    (e->hash == h && strcmp(e->rel, r) == 0)) {
-                    dst = e;
-                    break;
+            if (any_dir_dirty) {
+                for (int i = 0; i < 3; i++) {
+                    if (!dir_dirty[i]) continue;
+                    OvDirCache* dc = &g_ov_dir_cache[i];
+                    dc->gen = cur_gen;
+                    dc->exists = has_dir[i];
+                    dc->ts_ms = now_ms;
+                    snprintf(dc->path, sizeof(dc->path), "%s", cfg_roots[i]);
                 }
             }
-            if (!dst) dst = &g_ov_cache[base];
-            dst->hash  = h;
-            dst->gen   = cur_gen;
-            dst->ts_ms = now_ms;
-            memcpy(dst->rel, r, rlen + 1);
-            if (found) {
-                dst->state = 1;
-                snprintf(dst->resolved, sizeof(dst->resolved), "%s", out);
-            } else {
-                dst->state = 2;
-                dst->resolved[0] = '\0';
+            if (store_entry) {
+                if (!g_ov_cache) {
+                    g_ov_cache = (OvCacheEntry*)calloc(OV_CACHE_SLOTS, sizeof(OvCacheEntry));
+                }
+                if (g_ov_cache) {
+                    uint32_t base = (uint32_t)(h & OV_CACHE_MASK);
+                    OvCacheEntry* dst = NULL;
+                    for (uint32_t k = 0; k < OV_PROBE_STEPS; k++) {
+                        OvCacheEntry* e = &g_ov_cache[(base + k) & OV_CACHE_MASK];
+                        if (e->gen != cur_gen || e->state == 0 ||
+                            (e->hash == h && strcmp(e->rel, r) == 0)) {
+                            dst = e;
+                            break;
+                        }
+                    }
+                    if (!dst) dst = &g_ov_cache[base];
+                    dst->hash  = h;
+                    dst->gen   = cur_gen;
+                    dst->ts_ms = now_ms;
+                    memcpy(dst->rel, r, rlen + 1);
+                    if (found) {
+                        dst->state = 1;
+                        snprintf(dst->resolved, sizeof(dst->resolved), "%s", out);
+                    } else {
+                        dst->state = 2;
+                        dst->resolved[0] = '\0';
+                    }
+                }
             }
         }
         hook_mutex_unlock(&g_ov_cache_mu);
@@ -1082,15 +1117,24 @@ static int resolve_overlay_buf(const char* r, char* out, size_t out_sz) {
     return found;
 }
 
-static void ensure_local_res_dir(void) {
-    if (g_hcfg.local_res_dir[0] != '\0') return;
+static void ensure_local_res_dir(char* out_dir, size_t out_sz) {
+    if (!out_dir || out_sz == 0) return;
+    plat_cfg_lock();
+    snprintf(out_dir, out_sz, "%s", g_hcfg.local_res_dir);
+    plat_cfg_unlock();
+    if (out_dir[0] != '\0') return;
     if (g_mi_get_local_data_path && p_runtime_invoke) {
         void* exc = NULL;
         void* res = p_runtime_invoke(g_mi_get_local_data_path, NULL, NULL, &exc);
         if (!exc && res) {
-            il2cpp_str_to_utf8(res, g_hcfg.local_res_dir, sizeof(g_hcfg.local_res_dir));
-            size_t n = strlen(g_hcfg.local_res_dir);
-            while (n > 1 && g_hcfg.local_res_dir[n - 1] == '/') g_hcfg.local_res_dir[--n] = '\0';
+            char tmp[sizeof(g_hcfg.local_res_dir)];
+            il2cpp_str_to_utf8(res, tmp, sizeof(tmp));
+            size_t n = strlen(tmp);
+            while (n > 1 && tmp[n - 1] == '/') tmp[--n] = '\0';
+            plat_cfg_lock();
+            snprintf(g_hcfg.local_res_dir, sizeof(g_hcfg.local_res_dir), "%s", tmp);
+            plat_cfg_unlock();
+            snprintf(out_dir, out_sz, "%s", tmp);
         }
     }
 }
@@ -1107,10 +1151,11 @@ static void* resolve_overlay_path(const char* r, void* fallback_str) {
         plat_log("[v6hook] WARN unresolved resource path (lang=%s plat=%s): %s", lang_buf, g_hcfg.platform, r);
     }
     if (fallback_str) return fallback_str;
-    ensure_local_res_dir();
+    char local_dir[sizeof(g_hcfg.local_res_dir)];
+    ensure_local_res_dir(local_dir, sizeof(local_dir));
     while (*r == '/') r++;
-    if (*r) snprintf(cand, sizeof(cand), "%s/%s", g_hcfg.local_res_dir, r);
-    else snprintf(cand, sizeof(cand), "%s", g_hcfg.local_res_dir);
+    if (*r) snprintf(cand, sizeof(cand), "%s/%s", local_dir, r);
+    else snprintf(cand, sizeof(cand), "%s", local_dir);
     return p_string_new(cand);
 }
 
@@ -1174,13 +1219,29 @@ static char g_slot_prefs_tag[96] = "s_slot_1_e1";
 static int g_slot_prefs_inited = 0;
 static int g_slot_prefs_dirty = 0;
 static volatile uint32_t g_slot_gen = 1;
+static volatile uint64_t g_gacha_gen = 0;
 static volatile int g_slot_poller_started = 0;
 static volatile int g_slot_poller_wake = 0;
 static char g_pref_enum_cache[256][64];
-static volatile uint8_t g_pref_enum_cached[256];
+static uint8_t g_pref_enum_cached[256];
 
 uint32_t hook_common_get_slot_gen(void) {
     return __sync_fetch_and_add(&g_slot_gen, 0);
+}
+
+uint64_t hook_common_get_gacha_gen(void) {
+    return __atomic_load_n(&g_gacha_gen, __ATOMIC_ACQUIRE);
+}
+
+void hook_common_note_gacha_gen(uint64_t gen) {
+    if (gen == 0) return;
+    uint64_t cur = __atomic_load_n(&g_gacha_gen, __ATOMIC_ACQUIRE);
+    while (gen > cur) {
+        if (__atomic_compare_exchange_n(&g_gacha_gen, &cur, gen, 0,
+                                        __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
 }
 
 static int is_global_device_pref_key(int32_t t) {
@@ -1229,6 +1290,23 @@ static int parse_json_int_field(const char* json, const char* key, int def_val) 
     return atoi(p);
 }
 
+static uint64_t parse_json_u64_field(const char* json, const char* key, uint64_t def_val) {
+    if (!json || !key) return def_val;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(json, pat);
+    if (!p) return def_val;
+    p += strlen(pat);
+    while (*p == ' ' || *p == ':' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return def_val;
+    uint64_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10ULL + (uint64_t)(*p - '0');
+        p++;
+    }
+    return v;
+}
+
 static void flush_playerprefs_cache(const char* tag_for_log) {
     if (!g_fld_prefs_cache || !p_field_static_get_value || !p_object_get_class || !p_runtime_invoke) return;
     void* dict = NULL;
@@ -1253,6 +1331,10 @@ static void poll_active_slot_once(void) {
     parse_json_str_field(resp, "slot_id", sid, sizeof(sid));
     int ep = parse_json_int_field(resp, "prefs_epoch", 1);
     if (ep <= 0) ep = 1;
+    uint64_t gg = parse_json_u64_field(resp, "gacha_gen", 0);
+    if (gg > 0) {
+        hook_common_note_gacha_gen(gg);
+    }
     if (sid[0] == '\0') snprintf(sid, sizeof(sid), "slot_1");
     char next_tag[96];
     snprintf(next_tag, sizeof(next_tag), "s_%s_e%d", sid, ep);
@@ -1369,7 +1451,7 @@ static void* hook_PlayerPrefsTypeExtend_GetKey(int32_t type, void* method) {
     (void)method;
     char base_key[96];
     base_key[0] = '\0';
-    if (type >= 0 && type < 256 && g_pref_enum_cached[type]) {
+    if (type >= 0 && type < 256 && __atomic_load_n(&g_pref_enum_cached[type], __ATOMIC_ACQUIRE) != 0) {
         snprintf(base_key, sizeof(base_key), "%s", g_pref_enum_cache[type]);
     } else {
         if (g_cls_prefs_type && g_mi_enum_tostring && p_value_box && p_runtime_invoke) {
@@ -1385,9 +1467,12 @@ static void* hook_PlayerPrefsTypeExtend_GetKey(int32_t type, void* method) {
             snprintf(base_key, sizeof(base_key), "PrefKey_%d", (int)type);
         }
         if (type >= 0 && type < 256) {
-            snprintf(g_pref_enum_cache[type], sizeof(g_pref_enum_cache[type]), "%s", base_key);
-            __sync_synchronize();
-            g_pref_enum_cached[type] = 1;
+            hook_mutex_lock(&g_slot_mu);
+            if (__atomic_load_n(&g_pref_enum_cached[type], __ATOMIC_RELAXED) == 0) {
+                snprintf(g_pref_enum_cache[type], sizeof(g_pref_enum_cache[type]), "%s", base_key);
+                __atomic_store_n(&g_pref_enum_cached[type], 1, __ATOMIC_RELEASE);
+            }
+            hook_mutex_unlock(&g_slot_mu);
         }
     }
     if (is_global_device_pref_key(type)) {
@@ -1404,12 +1489,14 @@ static void* hook_PlayerPrefsTypeExtend_GetKey(int32_t type, void* method) {
     return p_string_new(scoped);
 }
 
-// ---- 2g. Alter.UI.ItemConsumptionPopupBehaviour.Initialize (TW official word order + EN spacing) ----
+// ---- 2g. Alter.UI.ItemConsumptionPopupBehaviour.Initialize (TW official word order + EN spacing, dynamic lang) ----
+typedef void (*fn_icp_init)(void* self, void* item_name, int32_t item_count, void* decide_cb, void* cancel_cb, void* method);
 typedef void (*fn_popup_setup_close)(void* self, void* ua, void* method);
 typedef void (*fn_btn_change_normal)(void* btn, void* method);
 typedef void (*fn_btn_set_listener)(void* btn, int32_t sound_type, void* ua_arr, void* method);
 typedef void (*fn_ua_ctor)(void* ua, void* target, intptr_t method_ptr, void* method);
 
+static fn_icp_init p_orig_icp_init = NULL;
 static size_t g_icp_off_decide = 0;
 static size_t g_icp_off_cancel = 0;
 static size_t g_icp_off_btn_cancel = 0;
@@ -1443,8 +1530,15 @@ static void* make_unity_action_arr1(void* ua) {
 
 static void hook_ItemConsumptionPopup_Initialize(
     void* self, void* item_name, int32_t item_count, void* decide_cb, void* cancel_cb, void* method) {
-    (void)method;
     if (!self) return;
+    char lang_buf[32];
+    copy_cfg_lang(lang_buf, sizeof(lang_buf));
+    int is_tw = (strcmp(lang_buf, "zh-TW") == 0 || strcmp(lang_buf, "zh_tw") == 0);
+    int is_en = (strcmp(lang_buf, "en") == 0 || strcmp(lang_buf, "EN") == 0);
+    if (!is_tw && !is_en && p_orig_icp_init) {
+        p_orig_icp_init(self, item_name, item_count, decide_cb, cancel_cb, method);
+        return;
+    }
     if (g_icp_off_decide) set_managed_field(self, (void**)((uint8_t*)self + g_icp_off_decide), decide_cb);
     if (g_icp_off_cancel) set_managed_field(self, (void**)((uint8_t*)self + g_icp_off_cancel), cancel_cb);
 
@@ -1471,9 +1565,7 @@ static void hook_ItemConsumptionPopup_Initialize(
         char name_buf[256];
         hook_common_str_to_utf8(item_name, name_buf, sizeof(name_buf));
         char formatted[512];
-        char lang_buf[32];
-        copy_cfg_lang(lang_buf, sizeof(lang_buf));
-        if (strcmp(lang_buf, "zh-TW") == 0 || strcmp(lang_buf, "zh_tw") == 0) {
+        if (is_tw) {
             // Verbatim official TW 4.3.0 literals from ItemConsumptionPopupBehaviour::Initialize
             snprintf(formatted, sizeof(formatted), "將消耗%d個<color=#ff8c00>%s</color>。\n確定要出擊嗎?", (int)item_count, name_buf);
         } else {
@@ -1754,7 +1846,7 @@ static void hook_PopupController_LoadCb(void* self, void* method) {
     set_managed_field(controller, req_slot, closure_popup);
     p_orig_pc_load_cb(self, method);
 
-    if (pending_req != NULL && *req_slot == closure_popup) {
+    if (pending_req != NULL && (*req_slot == closure_popup || *req_slot == NULL)) {
         set_managed_field(controller, req_slot, pending_req);
         if (g_pc_off_flag && p_bitflag_add) {
             void* flag = *(void**)((uint8_t*)controller + g_pc_off_flag);
@@ -1804,7 +1896,7 @@ static void hook_PopupController_Update(void* self, void* method) {
     }
 }
 
-// ---- 2h4. P0-7: NetworkManager.ResolveApiList Finally1 Callback-Disable Guard ----
+// ---- 2h4. P0-7: NetworkManager.ResolveApiList Finally1 Callback-Disable Guard (re-entry safe stack) ----
 // Suppresses ONLY the single EventSystemUtility.Enable() inside <ResolveApiList>d__12.<>m__Finally1
 // when the API's Finish() callback in the same MoveNext() invocation explicitly called Disable()
 // (and did not re-Enable() before Finally1). Never alters global EventSystemUtility semantics.
@@ -1817,10 +1909,17 @@ static fn_void_static_0 p_orig_es_enable = NULL;
 static fn_void_static_0 p_orig_es_disable = NULL;
 static size_t           g_ral_off_state = 0;
 
+#define RAL_MAX_DEPTH 8
+typedef struct {
+    void* self;
+    int   armed;
+    int   cb_disabled;
+    int   in_finally1;
+} RalFrame;
+
 static uintptr_t g_ral_track_tid = 0;
-static int       g_ral_armed = 0;
-static int       g_ral_cb_disabled = 0;
-static int       g_ral_in_finally1 = 0;
+static RalFrame  g_ral_stack[RAL_MAX_DEPTH];
+static int       g_ral_depth = 0;
 
 static uint8_t hook_ResolveApiList_MoveNext(void* self, void* method) {
     if (!p_orig_ral_movenext) return 0;
@@ -1828,86 +1927,89 @@ static uint8_t hook_ResolveApiList_MoveNext(void* self, void* method) {
     uintptr_t tid = hook_current_tid();
 
     int arm_now = (st == 1 || st == 2 || st == 3);
-    if (arm_now) {
-        g_ral_track_tid = tid;
-        g_ral_armed = 1;
-        g_ral_cb_disabled = 0;
-        g_ral_in_finally1 = 0;
-    } else if (g_ral_armed && tid == g_ral_track_tid) {
-        // Defensive cleanup in case a previous MoveNext unwound via C++ exception
-        g_ral_armed = 0;
-        g_ral_cb_disabled = 0;
-        g_ral_in_finally1 = 0;
+    int pushed_idx = -1;
+    if (arm_now && (g_ral_depth == 0 || tid == g_ral_track_tid)) {
+        if (g_ral_depth == 0) {
+            g_ral_track_tid = tid;
+        }
+        if (g_ral_depth < RAL_MAX_DEPTH) {
+            pushed_idx = g_ral_depth++;
+            g_ral_stack[pushed_idx].self = self;
+            g_ral_stack[pushed_idx].armed = 1;
+            g_ral_stack[pushed_idx].cb_disabled = 0;
+            g_ral_stack[pushed_idx].in_finally1 = 0;
+        }
     }
 
     uint8_t res = p_orig_ral_movenext(self, method);
 
-    if (arm_now && tid == g_ral_track_tid) {
-        g_ral_armed = 0;
-        g_ral_cb_disabled = 0;
-        g_ral_in_finally1 = 0;
+    if (pushed_idx >= 0 && tid == g_ral_track_tid) {
+        if (g_ral_depth > pushed_idx) {
+            g_ral_depth = pushed_idx;
+        }
     }
     return res;
 }
 
 static void hook_ResolveApiList_Finally1(void* self, void* method) {
     if (!p_orig_ral_finally1) return;
-    if (g_ral_armed && hook_current_tid() == g_ral_track_tid) {
-        int prev_fin = g_ral_in_finally1;
-        g_ral_in_finally1 = 1;
-        p_orig_ral_finally1(self, method);
-        g_ral_in_finally1 = prev_fin;
-        if (prev_fin == 0) {
-            // Disarm immediately after terminal Finally1 so C++ exception unwind
-            // past MoveNext's C epilogue can never leave g_ral_armed stuck at 1.
-            g_ral_cb_disabled = 0;
-            g_ral_armed = 0;
+    if (g_ral_depth > 0 && hook_current_tid() == g_ral_track_tid) {
+        int match = -1;
+        for (int i = g_ral_depth - 1; i >= 0; i--) {
+            if (g_ral_stack[i].self == self && g_ral_stack[i].armed) {
+                match = i;
+                break;
+            }
         }
-        return;
+        if (match >= 0) {
+            int prev_fin = g_ral_stack[match].in_finally1;
+            g_ral_stack[match].in_finally1 = 1;
+            p_orig_ral_finally1(self, method);
+            g_ral_stack[match].in_finally1 = prev_fin;
+            if (prev_fin == 0) {
+                // Disarm & pop immediately after terminal Finally1 so C++ exception unwind
+                // past MoveNext's C epilogue can never leave a stale frame on the stack.
+                g_ral_stack[match].cb_disabled = 0;
+                g_ral_stack[match].armed = 0;
+                if (g_ral_depth > match) {
+                    g_ral_depth = match;
+                }
+            }
+            return;
+        }
     }
     p_orig_ral_finally1(self, method);
 }
 
 static void hook_EventSystemUtility_Disable(void* method) {
-    if (g_ral_armed && !g_ral_in_finally1 && hook_current_tid() == g_ral_track_tid) {
-        g_ral_cb_disabled = 1;
+    if (g_ral_depth > 0 && hook_current_tid() == g_ral_track_tid) {
+        RalFrame* top = &g_ral_stack[g_ral_depth - 1];
+        if (top->armed && !top->in_finally1) {
+            top->cb_disabled = 1;
+        }
     }
     if (p_orig_es_disable) p_orig_es_disable(method);
 }
 
 static void hook_EventSystemUtility_Enable(void* method) {
-    if (g_ral_armed && hook_current_tid() == g_ral_track_tid) {
-        if (g_ral_in_finally1) {
-            int suppress = g_ral_cb_disabled;
-            g_ral_cb_disabled = 0;
-            g_ral_in_finally1 = 0;
-            g_ral_armed = 0;
-            if (suppress) {
-                plat_log("[v6hook] P0-7 Suppressed ResolveApiList.Finally1 Enable() overriding callback Disable()");
-                return;
+    if (g_ral_depth > 0 && hook_current_tid() == g_ral_track_tid) {
+        RalFrame* top = &g_ral_stack[g_ral_depth - 1];
+        if (top->armed) {
+            if (top->in_finally1) {
+                int suppress = top->cb_disabled;
+                top->cb_disabled = 0;
+                top->in_finally1 = 0;
+                top->armed = 0;
+                if (suppress) {
+                    plat_log("[v6hook] P0-7 Suppressed ResolveApiList.Finally1 Enable() overriding callback Disable()");
+                    return;
+                }
+            } else {
+                top->cb_disabled = 0;
             }
-        } else {
-            g_ral_cb_disabled = 0;
         }
     }
     if (p_orig_es_enable) p_orig_es_enable(method);
-}
-
-// ---- 2h5. P0-2: Clamp BackgroundController.Open(5) transition duration to 0.15s ----
-// Reduces BackgroundController.IsRunProcess() input lockout during rapid page tab switches
-// from 500ms -> 150ms while preserving smooth cross-fade visuals. All callers of the 3-arg
-// overload delegate to this 5-arg overload; ADV and battle scenes do not use BackgroundController.
-typedef void (*fn_bg_open5)(void* self, void* resource_id, float duration, uint8_t has_blur,
-                            float blur_sampling, void* on_loaded, void* method);
-static fn_bg_open5 p_orig_bg_open5 = NULL;
-
-static void hook_BackgroundController_Open(void* self, void* resource_id, float duration,
-                                           uint8_t has_blur, float blur_sampling,
-                                           void* on_loaded, void* method) {
-    if (duration > 0.15f) duration = 0.15f;
-    if (p_orig_bg_open5) {
-        p_orig_bg_open5(self, resource_id, duration, has_blur, blur_sampling, on_loaded, method);
-    }
 }
 
 // ---- 3. Shared Synchronous Hook Installer ----
@@ -2453,12 +2555,8 @@ void hook_common_install_all(void* il2cpp_lib) {
         }
     }
 
-    // F1c) ItemConsumptionPopupBehaviour.Initialize localized wording (TW reordered official text + EN spacing)
+    // F1c) ItemConsumptionPopupBehaviour.Initialize localized wording (installed unconditionally for hot lang switch)
     {
-        char init_lang[32];
-        copy_cfg_lang(init_lang, sizeof(init_lang));
-        if (strcmp(init_lang, "zh-TW") == 0 || strcmp(init_lang, "zh_tw") == 0 ||
-            strcmp(init_lang, "en") == 0 || strcmp(init_lang, "EN") == 0) {
         void* icp_cls = p_class_from_name(img, "Alter.UI", "ItemConsumptionPopupBehaviour");
         void* pop_cls = p_class_from_name(img, "Base.Component", "PopupComponentBehaviour");
         void* bb_cls  = p_class_from_name(img, "Common", "BaseBehaviour");
@@ -2501,10 +2599,16 @@ void hook_common_install_all(void* il2cpp_lib) {
             if (m_init && *(void**)m_init && g_icp_off_message && g_icp_mi_b0 && g_icp_mi_b1 && g_icp_mi_b2 &&
                 p_ua_ctor && p_popup_setup_close && p_btn_change_normal && p_btn_set_listener &&
                 p_base_get_state && p_substate_set_state && g_mi_tmp_set_text_icp) {
-                int ok = plat_patch_jmp(*(void**)m_init, (void*)hook_ItemConsumptionPopup_Initialize);
-                plat_log("[v6hook] Hooked ItemConsumptionPopupBehaviour.Initialize (%s) ok=%d", init_lang, ok);
+                void* orig = NULL;
+                int ok = plat_patch_hook(*(void**)m_init, (void*)hook_ItemConsumptionPopup_Initialize, &orig);
+                if (ok && orig) {
+                    p_orig_icp_init = (fn_icp_init)orig;
+                    plat_log("[v6hook] Hooked ItemConsumptionPopupBehaviour.Initialize (dynamic lang trampoline) ok=1");
+                } else {
+                    ok = plat_patch_jmp(*(void**)m_init, (void*)hook_ItemConsumptionPopup_Initialize);
+                    plat_log("[v6hook] Hooked ItemConsumptionPopupBehaviour.Initialize (jmp fallback) ok=%d", ok);
+                }
             }
-        }
         }
     }
 
@@ -2690,20 +2794,6 @@ void hook_common_install_all(void* il2cpp_lib) {
                 if (ok_mn  && o_mn)  p_orig_ral_movenext = (fn_bool_self)o_mn;
                 plat_log("[v6hook] P0-7 Hooked ResolveApiList Finally1 guard ok=%d/%d/%d/%d",
                          ok_en, ok_dis, ok_fin, ok_mn);
-            }
-        }
-    }
-
-    // 5. P0-2: Clamp BackgroundController.Open(5) transition duration to 0.15s
-    {
-        void* bgc_cls = p_class_from_name(img, "Alter.UI", "BackgroundController");
-        if (bgc_cls) {
-            void* m_open5 = p_class_get_method_from_name(bgc_cls, "Open", 5);
-            if (m_open5 && *(void**)m_open5) {
-                void* orig = NULL;
-                int ok = plat_patch_hook(*(void**)m_open5, (void*)hook_BackgroundController_Open, &orig);
-                if (ok && orig) p_orig_bg_open5 = (fn_bg_open5)orig;
-                plat_log("[v6hook] P0-2 Hooked BackgroundController.Open(5) (duration clamp <=0.15s) ok=%d", ok);
             }
         }
     }
