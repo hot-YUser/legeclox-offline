@@ -580,16 +580,16 @@ func TestSaveEditorQuestTypesAndEquipmentPascalCase(t *testing.T) {
 	})
 	slotID := cr["active_slot_id"].(string)
 
-	// 1. Verify set_content_clears: sp_quests uses type=4, tower_floor uses type=6
+	// 1. Verify set_content_clears: sp_quests uses type=4, tower_floor uses type=6 (clamped to official max 80F)
 	doJSONReq(t, h, "POST", "/console/api/save/mutate", map[string]any{
 		"slot_id": slotID,
 		"op":      "set_content_clears",
-		"params":  map[string]any{"sp_quests": "none", "tower_floor": 80},
+		"params":  map[string]any{"sp_quests": "none", "tower_floor": 100},
 	})
 	insp := doJSONReq(t, h, "GET", "/console/api/save/inspector?slot_id="+slotID, nil)
 	counts := insp["counts"].(map[string]any)
 	if toInt(counts["sp_quests"], -1) != 0 || toInt(insp["tower_highest_floor"], -1) != 80 {
-		t.Fatalf("expected sp_quests=0 & tower=80, got sp=%v tower=%v", counts["sp_quests"], insp["tower_highest_floor"])
+		t.Fatalf("expected sp_quests=0 & tower=80 (clamped from 100), got sp=%v tower=%v", counts["sp_quests"], insp["tower_highest_floor"])
 	}
 	gs.mu.RLock()
 	uqs := gs.resultMapLocked()["UserQuestList"].([]any)

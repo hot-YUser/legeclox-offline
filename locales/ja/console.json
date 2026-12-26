@@ -86,7 +86,7 @@
   "editor_sub_quests": "サブクエスト",
   "editor_sp_quests": "SPクエスト",
   "editor_event_quests": "イベントクエスト",
-  "editor_tower_floor": "覇者の塔 最高到達階（0–100）",
+  "editor_tower_floor": "覇者の塔 最高到達階（0–80）",
   "editor_clear_all": "全クリア",
   "editor_clear_none": "リセット",
   "editor_economy_mode": "リソース消費モード",

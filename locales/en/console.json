@@ -86,7 +86,7 @@
   "editor_sub_quests": "Sub Quests",
   "editor_sp_quests": "SP Quests",
   "editor_event_quests": "Event Quests",
-  "editor_tower_floor": "Tower Highest Floor (0–100)",
+  "editor_tower_floor": "Tower Highest Floor (0–80)",
   "editor_clear_all": "Clear All",
   "editor_clear_none": "Reset",
   "editor_economy_mode": "Resource Economy",

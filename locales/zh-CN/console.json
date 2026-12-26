@@ -86,7 +86,7 @@
   "editor_sub_quests": "支线关卡",
   "editor_sp_quests": "SP 关卡",
   "editor_event_quests": "活动关卡",
-  "editor_tower_floor": "霸者之塔最高楼层（0–100）",
+  "editor_tower_floor": "霸者之塔最高楼层（0–80）",
   "editor_clear_all": "全通关",
   "editor_clear_none": "归零",
   "editor_economy_mode": "资源消耗模式",

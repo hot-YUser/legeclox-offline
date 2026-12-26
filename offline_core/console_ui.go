@@ -2434,19 +2434,19 @@ function renderEditor(){
   }).join('');
   const towerU = U.tower;
   const towerLocked = towerU && !towerU.unlocked;
-  const towerCur = INSP.tower_highest_floor || 0;
+  const towerCur = Math.min(80, Math.max(0, INSP.tower_highest_floor || 0));
   clearsHtml += '<div class="list-item list-item-wrap" style="flex-direction:column;align-items:stretch;gap:8px">' +
     '<div class="slider-head" style="margin:0"><span class="list-title">' + esc(t('editor_tower_floor')) +
     '</span><strong id="ed-tower-val">' + towerCur + 'F</strong></div>' +
     (towerLocked
       ? '<div class="lock-banner" style="margin-top:0"><span class="small">' + esc(t('editor_locked_req').replace('{req}', reqText(towerU))) + '</span>' +
-        '<button class="btn btn-tonal btn-sm" onclick="mutateSave(\'set_content_clears\',{tower_floor:100},true)">' + esc(t('editor_btn_auto_unlock')) + ' (100F)</button></div>'
-      : '<input type="range" id="ed-tower-sl" min="0" max="100" value="' + towerCur + '" oninput="document.getElementById(\'ed-tower-val\').textContent=this.value+\'F\'">' +
+        '<button class="btn btn-tonal btn-sm" onclick="mutateSave(\'set_content_clears\',{tower_floor:80},true)">' + esc(t('editor_btn_auto_unlock')) + ' (80F)</button></div>'
+      : '<input type="range" id="ed-tower-sl" min="0" max="80" value="' + towerCur + '" oninput="document.getElementById(\'ed-tower-val\').textContent=this.value+\'F\'">' +
         '<div class="btn-row">' +
           '<button class="btn btn-tonal btn-sm" onclick="mutateSave(\'set_content_clears\',{tower_floor:parseInt(document.getElementById(\'ed-tower-sl\').value,10)||0})">' + esc(t('btn_apply')) + '</button>' +
           '<button class="chip" onclick="mutateSave(\'set_content_clears\',{tower_floor:0})">0F</button>' +
           '<button class="chip" onclick="mutateSave(\'set_content_clears\',{tower_floor:50})">50F</button>' +
-          '<button class="chip" onclick="mutateSave(\'set_content_clears\',{tower_floor:100})">100F</button>' +
+          '<button class="chip" onclick="mutateSave(\'set_content_clears\',{tower_floor:80})">80F</button>' +
         '</div>') +
     '</div>';
   document.getElementById('ed-content-clears-list').innerHTML = clearsHtml;

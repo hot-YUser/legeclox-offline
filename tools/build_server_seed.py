@@ -3815,7 +3815,7 @@ def main():
                 "WeeklySkipQuestList": [],
                 "daily_reward_received_list": daily_reward_received_full if maxed else [],
                 "userQuestTreasureBox": treasure_boxes_full if maxed else [],
-                "TowerQuestRecord": {"HighestFloor": 100 if maxed else 0, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0},
+                "TowerQuestRecord": {"HighestFloor": 80 if maxed else 0, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0},
                 "AchievementList": achievements_full if maxed else [],
                 "TrialList": trials_full if maxed else [],
                 "MissionProgressList": missions_full if maxed else [],

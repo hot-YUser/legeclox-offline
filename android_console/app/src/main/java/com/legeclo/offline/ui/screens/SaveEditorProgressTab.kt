@@ -40,7 +40,7 @@ private const val MAX_RANK = 100
 private const val MAX_MASTER_RANK = 20
 private const val MAX_PART1_CHAPTER = 152
 private const val MAX_PART2_CHAPTER = 205
-private const val MAX_TOWER_FLOOR = 100
+private const val MAX_TOWER_FLOOR = 80
 private const val MILESTONE_CH_7 = 7
 private const val MILESTONE_CH_12 = 12
 private const val MILESTONE_CH_33 = 33
@@ -256,12 +256,14 @@ private fun ContentClearsCard(uiState: ConsoleUiState, insp: SaveInspector, onMu
 
 @Composable
 private fun TowerFloorSection(uiState: ConsoleUiState, insp: SaveInspector, onMutate: SaveMutateCallback) {
-    var towerFloor by remember(insp.towerHighestFloor) { mutableFloatStateOf(insp.towerHighestFloor.toFloat()) }
+    var towerFloor by remember(insp.towerHighestFloor) {
+        mutableFloatStateOf(insp.towerHighestFloor.coerceIn(0, MAX_TOWER_FLOOR).toFloat())
+    }
     val towerRule = insp.unlocks["tower"]
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (towerRule != null && !towerRule.unlocked) {
-            Text(uiState.t("editor_tower_floor", "霸者之塔最高樓層（0–100）"), style = MaterialTheme.typography.titleSmall)
+            Text(uiState.t("editor_tower_floor", "霸者之塔最高樓層（0–80）"), style = MaterialTheme.typography.titleSmall)
             LockedGateBanner(
                 uiState = uiState,
                 rule = towerRule,
@@ -271,7 +273,7 @@ private fun TowerFloorSection(uiState: ConsoleUiState, insp: SaveInspector, onMu
             )
         } else {
             EditorLabeledSlider(
-                label = "${uiState.t("editor_tower_floor", "霸者之塔最高樓層（0–100）")}: ${towerFloor.roundToInt()}F",
+                label = "${uiState.t("editor_tower_floor", "霸者之塔最高樓層（0–80）")}: ${towerFloor.roundToInt()}F",
                 value = towerFloor,
                 range = 0f..MAX_TOWER_FLOOR.toFloat(),
                 onValueChange = { towerFloor = it },

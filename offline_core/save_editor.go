@@ -1772,7 +1772,7 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 		subMode := strField(p, "sub_quests")     // "", "none", "all"
 		spMode := strField(p, "sp_quests")       // "", "none", "all"
 		evMode := strField(p, "event_quests")    // "", "none", "all"
-		towerPtr := optIntParam(p, "tower_floor") // nil or 0..100
+		towerPtr := optIntParam(p, "tower_floor") // nil or 0..80
 
 		if subMode == "all" {
 			if err := gs.checkGateLocked("sub_quest", req.AutoUnlockPrereqs, consoleLang); err != nil {
@@ -1839,8 +1839,8 @@ func (gs *GameState) executeSaveMutateLocked(req saveMutateRequest, consoleLang 
 			if fl < 0 {
 				fl = 0
 			}
-			if fl > 100 {
-				fl = 100
+			if fl > 80 {
+				fl = 80
 			}
 			res["TowerQuestRecord"] = map[string]any{
 				"HighestFloor":        fl,

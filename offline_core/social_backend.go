@@ -675,7 +675,7 @@ func (lb *LocalSocialBackend) HandleFriend(w http.ResponseWriter, r *http.Reques
 			"SubQuestAchievementHistoryCount": 0,
 			"CharacterStoryCount":             0,
 			"CharacterQuestCount":             0,
-			"TowerQuestRecord":                map[string]any{"HighestFloor": 100, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0},
+			"TowerQuestRecord":                map[string]any{"HighestFloor": 80, "CurrentQuestGroupId": "TOWER_D", "CurrentClearedFloor": 0, "CurrentUpdatedAt": 0},
 			"target_deleted":                  false,
 			"engaged_character_id_list":       []any{},
 		}})
