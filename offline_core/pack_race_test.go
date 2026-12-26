@@ -25,8 +25,8 @@ func newTestPackGameState(t *testing.T) *GameState {
 		SaveDir:     filepath.Join(dir, "save"),
 		MasterCache: map[string][]byte{},
 		Cfg: Config{
-			Language:     "zh-TW",
-			AutoDownload: true,
+			Language:        "zh-TW",
+			TranslationMode: "ai",
 		},
 	}
 	gs.I18n = NewTranslationOverlayManager(gs)
@@ -107,7 +107,7 @@ func TestPackStatusNoDeadlock(t *testing.T) {
 	}
 }
 
-func TestPackConcurrentQueueAndOnDemand(t *testing.T) {
+func TestPackConcurrentQueueAndStatusSnapshots(t *testing.T) {
 	gs := newTestPackGameState(t)
 	tmpSrc := t.TempDir()
 	packPath := filepath.Join(tmpSrc, "shared.lcpack")
@@ -141,7 +141,6 @@ func TestPackConcurrentQueueAndOnDemand(t *testing.T) {
 			return
 		}
 		hits.Add(1)
-		// Slight delay increases overlap window between runDownloadQueue and EnsurePackForAsset.
 		time.Sleep(40 * time.Millisecond)
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(packBytes)))
 		w.WriteHeader(http.StatusOK)
@@ -155,7 +154,7 @@ func TestPackConcurrentQueueAndOnDemand(t *testing.T) {
 		File:      "shared.lcpack",
 		Platform:  "common",
 		Tier:      "common",
-		Scope:     "optional",
+		Label:     "Shared Pack",
 		Size:      packSize,
 		SHA256:    packSHA,
 		FileCount: 1,
@@ -167,34 +166,60 @@ func TestPackConcurrentQueueAndOnDemand(t *testing.T) {
 		Packs:      []LcpackMeta{meta},
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	var wg sync.WaitGroup
-	onDemandResults := make([]bool, 4)
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		gs.Packs.runDownloadQueue(ctx, []LcpackMeta{meta})
-	}()
-
-	for i := range onDemandResults {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			onDemandResults[idx] = gs.Packs.EnsurePackForAsset("bundles/shared_asset.bin")
-		}(i)
+	if err := gs.Packs.StartDownload("all", nil); err != nil {
+		t.Fatalf("StartDownload failed: %v", err)
 	}
+
+	// Concurrent StartDownload calls while active must be rejected without starting duplicate downloads.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = gs.Packs.StartDownload("required", nil)
+		}()
+	}
+
+	// Concurrent Status() polling must never race or show overall_downloaded_bytes dipping backward.
+	stopPoll := make(chan struct{})
+	var pollErr atomic.Value
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var prev int64
+			for {
+				select {
+				case <-stopPoll:
+					return
+				default:
+					snap := gs.Packs.Status()
+					if snap.OverallDownloadedBytes < prev {
+						pollErr.Store(fmt.Sprintf("overall progress regressed: %d -> %d (state=%s)", prev, snap.OverallDownloadedBytes, snap.State))
+						return
+					}
+					prev = snap.OverallDownloadedBytes
+				}
+			}
+		}()
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := gs.Packs.Status()
+		if snap.State == "done" || snap.State == "error" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(stopPoll)
 	wg.Wait()
 
-	for i, ok := range onDemandResults {
-		if !ok {
-			t.Errorf("EnsurePackForAsset[%d] returned false", i)
-		}
+	if msg, ok := pollErr.Load().(string); ok && msg != "" {
+		t.Fatal(msg)
 	}
 	if got := hits.Load(); got != 1 {
-		t.Errorf("expected singleflight download hit count = 1, got %d", got)
+		t.Errorf("expected single download hit count = 1, got %d", got)
 	}
 	snap := gs.Packs.Status()
 	if snap.State != "done" || snap.Error != "" {

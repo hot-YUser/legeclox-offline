@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,8 +20,12 @@ import (
 const (
 	defaultAssetsReleaseURL = "https://github.com/hot-YUser/legeclox-offline/releases/download/v6.0-assets"
 	rangeWorkers            = 6
-	minRangeSize            = 4 << 20                       // 4 MiB
-	maxLcpackSize     int64 = (22 * (1 << 30)) / 10         // 2.2 GiB safety cap
+	minRangeSize            = 4 << 20               // 4 MiB
+	maxLcpackSize     int64 = (22 * (1 << 30)) / 10 // 2.2 GiB safety cap
+
+	speedWindowDuration = 8 * time.Second
+	speedSampleInterval = 500 * time.Millisecond
+	etaWarmupDuration   = 2 * time.Second
 )
 
 var errRangeNotSupported = errors.New("server ignored Range header and returned 200 OK")
@@ -31,13 +36,13 @@ type LcpackMeta struct {
 	File      string   `json:"file"`
 	Platform  string   `json:"platform"` // "common", "winr", "dgs"
 	Tier      string   `json:"tier"`     // unpack subdir: "common", "winr", "dgs"
-	Scope     string   `json:"scope"`    // "required", "recommended", "optional"
+	Scope     string   `json:"scope,omitempty"`
 	Lang      string   `json:"lang,omitempty"`
 	Size      int64    `json:"size"`
 	SHA256    string   `json:"sha256"`
 	FileCount int      `json:"file_count"`
 	Label     string   `json:"label,omitempty"`
-	Files     []string `json:"files,omitempty"` // optional exact file list for on-demand lookup
+	Files     []string `json:"files,omitempty"`
 }
 
 // LcpackManifest is the semantic pack index shared across Windows and Android.
@@ -58,27 +63,36 @@ type LcpackInstalledRecord struct {
 
 // PackDownloadSnapshot is returned by /console/api/packs/status for unified progress bars.
 type PackDownloadSnapshot struct {
-	State           string         `json:"state"` // idle | downloading | extracting | done | error | cancelled
-	Platform        string         `json:"platform"`
-	BaseReady       bool           `json:"base_ready"`
-	LegacyAssets    bool           `json:"legacy_assets"`
-	NeedsPrompt     bool           `json:"needs_prompt"`
-	ReleaseBaseURL  string         `json:"release_base_url"`
-	ActivePack      string         `json:"active_pack"`
-	CompletedPacks  int            `json:"completed_packs"`
-	QueuedPacks     int            `json:"queued_packs"`
-	DownloadedBytes int64          `json:"downloaded_bytes"`
-	TotalBytes      int64          `json:"total_bytes"`
-	SpeedBps        int64          `json:"speed_bps"`
-	Error           string         `json:"error,omitempty"`
-	Packs           []PackViewItem `json:"packs"`
+	State                  string         `json:"state"` // idle | downloading | verifying | extracting | done | error | cancelled
+	Platform               string         `json:"platform"`
+	Ready                  bool           `json:"ready"`
+	BaseReady              bool           `json:"base_ready"`
+	LegacyAssets           bool           `json:"legacy_assets"`
+	NeedsPrompt            bool           `json:"needs_prompt"`
+	ReleaseBaseURL         string         `json:"release_base_url"`
+	ActivePack             string         `json:"active_pack"`
+	ActivePackLabel        string         `json:"active_pack_label"`
+	ActivePackProgress     float64        `json:"active_pack_progress"`
+	InstalledPacks         int            `json:"installed_packs"`
+	TotalPacks             int            `json:"total_packs"`
+	CompletedPacks         int            `json:"completed_packs"`
+	QueuedPacks            int            `json:"queued_packs"`
+	InstalledBytes         int64          `json:"installed_bytes"`
+	OverallDownloadedBytes int64          `json:"overall_downloaded_bytes"`
+	OverallTotalBytes      int64          `json:"overall_total_bytes"`
+	RemainingBytes         int64          `json:"remaining_bytes"`
+	DownloadedBytes        int64          `json:"downloaded_bytes"`
+	TotalBytes             int64          `json:"total_bytes"`
+	SpeedBps               int64          `json:"speed_bps"`
+	ETASeconds             int64          `json:"eta_seconds"` // -1 means calculating / unavailable
+	Error                  string         `json:"error,omitempty"`
+	Packs                  []PackViewItem `json:"packs"`
 }
 
 type PackViewItem struct {
 	ID        string `json:"id"`
 	File      string `json:"file"`
 	Platform  string `json:"platform"`
-	Scope     string `json:"scope"`
 	Lang      string `json:"lang,omitempty"`
 	Label     string `json:"label,omitempty"`
 	Size      int64  `json:"size"`
@@ -86,38 +100,121 @@ type PackViewItem struct {
 	Installed bool   `json:"installed"`
 }
 
-type PackManager struct {
-	mu          sync.RWMutex
-	gs          *GameState
-	manifest    LcpackManifest
-	fileToPack  map[string]string // relSlash -> packID (filtered to common + gs.Platform)
-	installed   map[string]LcpackInstalledRecord
-	state       string
-	activePack  string
-	donePacks   int
-	queuedPacks int
-	dlBytes     atomic.Int64
-	totalBytes  int64
-	speedBps    atomic.Int64
-	lastErr     string
-	cancelFn    context.CancelFunc
+type speedSample struct {
+	t     time.Duration
+	bytes int64
+}
 
-	// Per-pack singleflight lock for on-demand auto-fetch
-	ondemandMu sync.Mutex
-	inFlight   map[string]*sync.Mutex
+// slidingSpeedMeter computes a smoothed bytes/sec rate across an active-download sliding window.
+// Elapsed time is only advanced while state == "downloading", keeping the last smoothed speed
+// stable during verifying/extracting phases and across pack boundaries.
+type slidingSpeedMeter struct {
+	window  time.Duration
+	elapsed time.Duration
+	samples []speedSample
+	speed   int64
+}
+
+func newSlidingSpeedMeter(window time.Duration) *slidingSpeedMeter {
+	if window <= 0 {
+		window = speedWindowDuration
+	}
+	return &slidingSpeedMeter{window: window}
+}
+
+func (m *slidingSpeedMeter) Record(dt time.Duration, totalBytes int64) int64 {
+	if dt < 0 {
+		dt = 0
+	}
+	if len(m.samples) == 0 {
+		m.samples = append(m.samples, speedSample{t: 0, bytes: totalBytes})
+		return m.speed
+	}
+	m.elapsed += dt
+	m.samples = append(m.samples, speedSample{t: m.elapsed, bytes: totalBytes})
+
+	cutoff := m.elapsed - m.window
+	if cutoff < 0 {
+		cutoff = 0
+	}
+	keepIdx := 0
+	for keepIdx+1 < len(m.samples) && m.samples[keepIdx+1].t <= cutoff {
+		keepIdx++
+	}
+	if keepIdx > 0 {
+		m.samples = append([]speedSample(nil), m.samples[keepIdx:]...)
+	}
+
+	first := m.samples[0]
+	last := m.samples[len(m.samples)-1]
+	span := last.t - first.t
+	if span <= 0 {
+		return m.speed
+	}
+	delta := last.bytes - first.bytes
+	if delta < 0 {
+		delta = 0
+	}
+	m.speed = int64(float64(delta) / span.Seconds())
+	return m.speed
+}
+
+func computeETASeconds(state string, elapsed time.Duration, hasStart bool, speedBps, remainingBytes int64) int64 {
+	if remainingBytes <= 0 {
+		return 0
+	}
+	if state != "downloading" && state != "verifying" && state != "extracting" {
+		return -1
+	}
+	if !hasStart || elapsed < etaWarmupDuration || speedBps <= 0 {
+		return -1
+	}
+	return int64(math.Ceil(float64(remainingBytes) / float64(speedBps)))
+}
+
+type PackManager struct {
+	mu                 sync.RWMutex
+	gs                 *GameState
+	manifest           LcpackManifest
+	installed          map[string]LcpackInstalledRecord
+	runID              uint64
+	activeDone         chan struct{}
+	state              string
+	activePack         string
+	activeLabel        string
+	activeSize         int64
+	activePackBytes    atomic.Int64
+	activeExtractBytes atomic.Int64
+	donePacks          int
+	queuedPacks        int
+	dlBytes            atomic.Int64 // session bytes including resumed .part offsets
+	sessionNetBytes    atomic.Int64 // actual network bytes read in this session (for speed meter)
+	totalBytes         int64
+	speedBps           atomic.Int64
+	dlStartTime        time.Time
+	hasDLStart         bool
+	lastErr            string
+	cancelFn           context.CancelFunc
+	nowFn              func() time.Time
 }
 
 func NewPackManager(gs *GameState) *PackManager {
 	pm := &PackManager{
-		gs:         gs,
-		fileToPack: map[string]string{},
-		installed:  map[string]LcpackInstalledRecord{},
-		state:      "idle",
-		inFlight:   map[string]*sync.Mutex{},
+		gs:        gs,
+		installed: map[string]LcpackInstalledRecord{},
+		state:     "idle",
+		nowFn:     time.Now,
 	}
 	pm.loadManifest()
 	pm.loadInstalledState()
 	return pm
+}
+
+func (pm *PackManager) nowTime() time.Time {
+	if pm.nowFn != nil {
+		return pm.nowFn()
+	}
+	return time.Now()
 }
 
 func (pm *PackManager) loadManifest() {
@@ -134,28 +231,13 @@ func (pm *PackManager) loadManifest() {
 	}
 	pm.mu.Lock()
 	pm.manifest = m
-	pm.rebuildIndexLocked()
 	pm.mu.Unlock()
 }
 
 func (pm *PackManager) SetManifest(m LcpackManifest) {
 	pm.mu.Lock()
 	pm.manifest = m
-	pm.rebuildIndexLocked()
 	pm.mu.Unlock()
-}
-
-func (pm *PackManager) rebuildIndexLocked() {
-	pm.fileToPack = make(map[string]string, 4096)
-	plat := pm.gs.Platform
-	for _, p := range pm.manifest.Packs {
-		if p.Platform != "common" && p.Platform != plat {
-			continue
-		}
-		for _, f := range p.Files {
-			pm.fileToPack[f] = p.ID
-		}
-	}
 }
 
 func (pm *PackManager) stateFilePath() string {
@@ -215,6 +297,12 @@ func (pm *PackManager) effectiveReleaseBaseURL() string {
 func (pm *PackManager) isPackInstalledLocked(p LcpackMeta, legacyReady bool) bool {
 	if rec, ok := pm.installed[p.ID]; ok {
 		if strings.TrimSpace(p.SHA256) != "" && strings.EqualFold(rec.SHA256, p.SHA256) {
+			if p.ID == "common-core" && !isNonEmptyDir(filepath.Join(pm.gs.AssetsRoot, "common")) {
+				return false
+			}
+			if p.ID == pm.gs.Platform+"-ui-core" && !pm.gs.hasUnifiedBaseAssets() {
+				return false
+			}
 			return true
 		}
 	}
@@ -234,10 +322,31 @@ func (pm *PackManager) isPackInstalledLocked(p LcpackMeta, legacyReady bool) boo
 	return false
 }
 
+// IsAllPacksInstalled returns true iff the manifest is loaded with at least one pack
+// applicable to the current platform and every applicable pack passed SHA-256 verified install.
+func (pm *PackManager) IsAllPacksInstalled() bool {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	plat := pm.gs.Platform
+	applicable := 0
+	for _, p := range pm.manifest.Packs {
+		if p.Platform != "common" && p.Platform != plat {
+			continue
+		}
+		applicable++
+		if !pm.isPackInstalledLocked(p, false) {
+			return false
+		}
+	}
+	return applicable > 0
+}
+
 // Status returns a snapshot of installed packs and live unified download progress.
 func (pm *PackManager) Status() PackDownloadSnapshot {
+	// Acquire GameState checks and config before pm.mu to keep global lock order gs.mu -> pm.mu.
 	legacy := pm.gs.hasLegacyBaseAssets()
-	baseReady := pm.gs.IsBaseAssetsReady()
+	ready := pm.gs.IsFullAssetsReady()
 	pm.gs.mu.RLock()
 	cfgURL := pm.gs.Cfg.AssetsBaseURL
 	pm.gs.mu.RUnlock()
@@ -247,59 +356,145 @@ func (pm *PackManager) Status() PackDownloadSnapshot {
 
 	plat := pm.gs.Platform
 	items := make([]PackViewItem, 0, len(pm.manifest.Packs))
+	var installedPacks int
+	var installedBytes, overallTotal int64
 	for _, p := range pm.manifest.Packs {
 		if p.Platform != "common" && p.Platform != plat {
 			continue
 		}
+		inst := pm.isPackInstalledLocked(p, legacy)
+		if inst {
+			installedPacks++
+			installedBytes += p.Size
+		}
+		overallTotal += p.Size
 		items = append(items, PackViewItem{
 			ID:        p.ID,
 			File:      p.File,
 			Platform:  p.Platform,
-			Scope:     p.Scope,
 			Lang:      p.Lang,
 			Label:     p.Label,
 			Size:      p.Size,
 			FileCount: p.FileCount,
-			Installed: pm.isPackInstalledLocked(p, legacy),
+			Installed: inst,
 		})
 	}
-	needsPrompt := !baseReady && len(items) > 0 && pm.state == "idle"
+	totalPacks := len(items)
+
+	activeSize := pm.activeSize
+	activePackDL := pm.activePackBytes.Load()
+	activeExtract := pm.activeExtractBytes.Load()
+
+	var overallDL int64
+	var activeProg float64
+	switch pm.state {
+	case "downloading":
+		if activeSize > 0 && activePackDL > activeSize {
+			activePackDL = activeSize
+		}
+		if activePackDL < 0 {
+			activePackDL = 0
+		}
+		overallDL = installedBytes + activePackDL
+		if activeSize > 0 {
+			activeProg = float64(activePackDL) / float64(activeSize)
+		}
+	case "verifying":
+		overallDL = installedBytes + activeSize
+		activeProg = 1.0
+	case "extracting":
+		overallDL = installedBytes + activeSize
+		if activeSize > 0 {
+			activeProg = float64(activeExtract) / float64(activeSize)
+			if activeProg > 1.0 {
+				activeProg = 1.0
+			}
+			if activeProg < 0 {
+				activeProg = 0
+			}
+		} else {
+			activeProg = 1.0
+		}
+	default:
+		overallDL = installedBytes
+		activeProg = 0
+	}
+
+	if overallTotal > 0 && overallDL > overallTotal {
+		overallDL = overallTotal
+	}
+	if overallDL < 0 {
+		overallDL = 0
+	}
+	remainingBytes := overallTotal - overallDL
+	if remainingBytes < 0 {
+		remainingBytes = 0
+	}
+
+	if legacy {
+		installedPacks = totalPacks
+		installedBytes = overallTotal
+		overallDL = overallTotal
+		remainingBytes = 0
+		activeProg = 0
+	}
+
+	speed := pm.speedBps.Load()
+	var elapsed time.Duration
+	if pm.hasDLStart {
+		elapsed = pm.nowTime().Sub(pm.dlStartTime)
+	}
+	etaSec := computeETASeconds(pm.state, elapsed, pm.hasDLStart, speed, remainingBytes)
+
+	needsPrompt := !ready && totalPacks > 0 && pm.state == "idle"
 	return PackDownloadSnapshot{
-		State:           pm.state,
-		Platform:        plat,
-		BaseReady:       baseReady,
-		LegacyAssets:    legacy,
-		NeedsPrompt:     needsPrompt,
-		ReleaseBaseURL:  pm.effectiveReleaseBaseURLLocked(cfgURL),
-		ActivePack:      pm.activePack,
-		CompletedPacks:  pm.donePacks,
-		QueuedPacks:     pm.queuedPacks,
-		DownloadedBytes: pm.dlBytes.Load(),
-		TotalBytes:      pm.totalBytes,
-		SpeedBps:        pm.speedBps.Load(),
-		Error:           pm.lastErr,
-		Packs:           items,
+		State:                  pm.state,
+		Platform:               plat,
+		Ready:                  ready,
+		BaseReady:              ready,
+		LegacyAssets:           legacy,
+		NeedsPrompt:            needsPrompt,
+		ReleaseBaseURL:         pm.effectiveReleaseBaseURLLocked(cfgURL),
+		ActivePack:             pm.activePack,
+		ActivePackLabel:        pm.activeLabel,
+		ActivePackProgress:     activeProg,
+		InstalledPacks:         installedPacks,
+		TotalPacks:             totalPacks,
+		CompletedPacks:         pm.donePacks,
+		QueuedPacks:            pm.queuedPacks,
+		InstalledBytes:         installedBytes,
+		OverallDownloadedBytes: overallDL,
+		OverallTotalBytes:      overallTotal,
+		RemainingBytes:         remainingBytes,
+		DownloadedBytes:        pm.dlBytes.Load(),
+		TotalBytes:             pm.totalBytes,
+		SpeedBps:               speed,
+		ETASeconds:             etaSec,
+		Error:                  pm.lastErr,
+		Packs:                  items,
 	}
 }
 
-// StartDownload starts an async unified download of missing packs matching scope ("required", "recommended", "all")
-// or an explicit list of packIDs.
-func (pm *PackManager) StartDownload(scope string, packIDs []string) error {
-	pm.mu.Lock()
-	if pm.state == "downloading" || pm.state == "extracting" {
-		pm.mu.Unlock()
-		return errors.New("download already in progress")
-	}
+// StartDownload starts an async download of all missing packs for the current platform
+// (common + gs.Platform). Legacy scope and packIDs arguments are ignored so partial
+// installs are no longer produced.
+func (pm *PackManager) StartDownload(_ string, _ []string) error {
 	legacy := pm.gs.hasLegacyBaseAssets()
-	plat := pm.gs.Platform
-	pm.gs.mu.RLock()
-	curLang := pm.gs.langKey(pm.gs.Cfg.Language)
-	pm.gs.mu.RUnlock()
 
-	wantSet := map[string]bool{}
-	for _, id := range packIDs {
-		wantSet[id] = true
+	for {
+		pm.mu.Lock()
+		if pm.state == "downloading" || pm.state == "verifying" || pm.state == "extracting" {
+			pm.mu.Unlock()
+			return errors.New("download already in progress")
+		}
+		if prevDone := pm.activeDone; prevDone != nil {
+			pm.mu.Unlock()
+			<-prevDone
+			continue
+		}
+		break
 	}
+	plat := pm.gs.Platform
 
 	var queue []LcpackMeta
 	var totalBytes int64
@@ -310,74 +505,78 @@ func (pm *PackManager) StartDownload(scope string, packIDs []string) error {
 		if pm.isPackInstalledLocked(p, legacy) {
 			continue
 		}
-		match := false
-		if len(wantSet) > 0 {
-			match = wantSet[p.ID]
-		} else {
-			switch scope {
-			case "required":
-				match = p.Scope == "required" || (p.Lang != "" && p.Lang == curLang)
-			case "recommended":
-				match = p.Scope == "required" || p.Scope == "recommended" || (p.Lang != "" && p.Lang == curLang)
-			default: // "all"
-				match = true
-			}
-		}
-		if match {
-			queue = append(queue, p)
-			totalBytes += p.Size
-		}
+		queue = append(queue, p)
+		totalBytes += p.Size
 	}
 
 	if len(queue) == 0 {
+		pm.runID++
 		pm.state = "done"
 		pm.lastErr = ""
+		pm.activePack = ""
+		pm.activeLabel = ""
+		pm.activeSize = 0
+		pm.activePackBytes.Store(0)
+		pm.activeExtractBytes.Store(0)
+		pm.donePacks = 0
+		pm.queuedPacks = 0
+		pm.totalBytes = 0
+		pm.dlBytes.Store(0)
+		pm.sessionNetBytes.Store(0)
+		pm.speedBps.Store(0)
+		pm.hasDLStart = false
+		pm.cancelFn = nil
 		pm.mu.Unlock()
 		return nil
 	}
 
-	// Download smallest required packs first so base UI is ready rapidly
+	// Download smallest packs first for deterministic ordering and quick initial progress.
 	sort.SliceStable(queue, func(i, j int) bool {
-		ri := scopeRank(queue[i].Scope)
-		rj := scopeRank(queue[j].Scope)
-		if ri != rj {
-			return ri < rj
+		if queue[i].Size != queue[j].Size {
+			return queue[i].Size < queue[j].Size
 		}
-		return queue[i].Size < queue[j].Size
+		return queue[i].ID < queue[j].ID
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
+	pm.runID++
+	myRunID := pm.runID
+	doneCh := make(chan struct{})
+	pm.activeDone = doneCh
 	pm.state = "downloading"
 	pm.activePack = queue[0].ID
+	pm.activeLabel = queue[0].Label
+	pm.activeSize = queue[0].Size
+	pm.activePackBytes.Store(0)
+	pm.activeExtractBytes.Store(0)
 	pm.donePacks = 0
 	pm.queuedPacks = len(queue)
 	pm.totalBytes = totalBytes
 	pm.dlBytes.Store(0)
+	pm.sessionNetBytes.Store(0)
 	pm.speedBps.Store(0)
+	pm.dlStartTime = pm.nowTime()
+	pm.hasDLStart = true
 	pm.lastErr = ""
 	pm.cancelFn = cancel
 	pm.mu.Unlock()
 
-	go pm.runDownloadQueue(ctx, queue)
+	go pm.runDownloadQueue(ctx, myRunID, doneCh, queue)
 	return nil
 }
 
-func scopeRank(s string) int {
-	switch s {
-	case "required":
-		return 0
-	case "recommended":
-		return 1
-	default:
-		return 2
-	}
+func (pm *PackManager) isRunActive(runID uint64) bool {
+	pm.mu.RLock()
+	active := pm.runID == runID
+	pm.mu.RUnlock()
+	return active
 }
 
 func (pm *PackManager) CancelDownload() {
 	pm.mu.Lock()
 	cancel := pm.cancelFn
 	pm.cancelFn = nil
-	if pm.state == "downloading" || pm.state == "extracting" {
+	if pm.state == "downloading" || pm.state == "verifying" || pm.state == "extracting" {
 		pm.state = "cancelled"
 	}
 	pm.mu.Unlock()
@@ -386,182 +585,195 @@ func (pm *PackManager) CancelDownload() {
 	}
 }
 
-func (pm *PackManager) acquirePackLock(packID string) *sync.Mutex {
-	pm.ondemandMu.Lock()
-	lk := pm.inFlight[packID]
-	if lk == nil {
-		lk = &sync.Mutex{}
-		pm.inFlight[packID] = lk
-	}
-	pm.ondemandMu.Unlock()
-	return lk
-}
+func (pm *PackManager) runDownloadQueue(ctx context.Context, runID uint64, doneCh chan struct{}, queue []LcpackMeta) {
+	defer func() {
+		pm.mu.Lock()
+		if pm.activeDone == doneCh {
+			pm.activeDone = nil
+		}
+		pm.mu.Unlock()
+		close(doneCh)
+	}()
 
-func (pm *PackManager) runDownloadQueue(ctx context.Context, queue []LcpackMeta) {
 	baseURL := pm.effectiveReleaseBaseURL()
 	tmpDir := filepath.Join(pm.gs.AssetsRoot, ".lcpack_tmp")
 	_ = os.MkdirAll(tmpDir, 0o755)
 
-	// Background speed meter (sampled every 500ms)
+	// Background 8-second sliding-window speed meter (sampled every 500ms while downloading).
 	meterStop := make(chan struct{})
+	meterDone := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(500 * time.Millisecond)
+		defer close(meterDone)
+		meter := newSlidingSpeedMeter(speedWindowDuration)
+		meter.Record(0, pm.sessionNetBytes.Load())
+		ticker := time.NewTicker(speedSampleInterval)
 		defer ticker.Stop()
-		prevBytes := pm.dlBytes.Load()
-		prevTime := time.Now()
+		prevTime := pm.nowTime()
 		for {
 			select {
 			case <-meterStop:
-				pm.speedBps.Store(0)
-				return
-			case now := <-ticker.C:
-				cur := pm.dlBytes.Load()
-				dt := now.Sub(prevTime).Seconds()
-				if dt > 0 {
-					pm.speedBps.Store(int64(float64(cur-prevBytes) / dt))
+				if pm.isRunActive(runID) {
+					pm.speedBps.Store(0)
 				}
-				prevBytes = cur
+				return
+			case <-ticker.C:
+				now := pm.nowTime()
+				dt := now.Sub(prevTime)
 				prevTime = now
+				pm.mu.RLock()
+				ok := pm.runID == runID && pm.state == "downloading"
+				pm.mu.RUnlock()
+				if ok {
+					cur := pm.sessionNetBytes.Load()
+					pm.speedBps.Store(meter.Record(dt, cur))
+				}
 			}
 		}
 	}()
-	defer close(meterStop)
+	defer func() {
+		close(meterStop)
+		<-meterDone
+	}()
 
 	for _, p := range queue {
-		if ctx.Err() != nil {
-			pm.finishWith("cancelled", "")
+		if ctx.Err() != nil || !pm.isRunActive(runID) {
+			pm.finishWith(runID, "cancelled", "")
 			return
 		}
 		pm.mu.Lock()
-		pm.state = "downloading"
-		pm.activePack = p.ID
-		pm.mu.Unlock()
-
-		// Share per-pack singleflight lock with EnsurePackForAsset to avoid racing on .part files.
-		lk := pm.acquirePackLock(p.ID)
-		lk.Lock()
-		if ctx.Err() != nil {
-			lk.Unlock()
-			pm.finishWith("cancelled", "")
+		if pm.runID != runID {
+			pm.mu.Unlock()
 			return
 		}
-		pm.mu.RLock()
 		already := pm.isPackInstalledLocked(p, false)
-		pm.mu.RUnlock()
-		var err error
 		if !already {
-			err = pm.fetchAndInstallPack(ctx, baseURL, tmpDir, p, true)
+			pm.state = "downloading"
+			pm.activePack = p.ID
+			pm.activeLabel = p.Label
+			pm.activeSize = p.Size
+			pm.activePackBytes.Store(0)
+			pm.activeExtractBytes.Store(0)
+		} else {
+			pm.donePacks++
 		}
-		lk.Unlock()
+		pm.mu.Unlock()
+		if already {
+			continue
+		}
 
-		if err != nil {
-			if ctx.Err() != nil {
-				pm.finishWith("cancelled", "")
+		if err := pm.fetchAndInstallPack(ctx, runID, baseURL, tmpDir, p); err != nil {
+			if ctx.Err() != nil || !pm.isRunActive(runID) {
+				pm.finishWith(runID, "cancelled", "")
 				return
 			}
-			pm.finishWith("error", fmt.Sprintf("%s: %v", p.ID, err))
+			pm.finishWith(runID, "error", err.Error())
 			return
 		}
-
-		pm.mu.Lock()
-		pm.donePacks++
-		pm.mu.Unlock()
 	}
 
-	// Ensure local root manifest (winr / dgs) is seeded right after unpacking
+	if ctx.Err() != nil || !pm.isRunActive(runID) {
+		pm.finishWith(runID, "cancelled", "")
+		return
+	}
+
+	// Ensure local root manifest (winr / dgs) is seeded right after unpacking.
 	pm.gs.SeedLocalRootManifest()
-	pm.finishWith("done", "")
+	pm.finishWith(runID, "done", "")
 }
 
-func (pm *PackManager) finishWith(st, errMsg string) {
+func (pm *PackManager) finishWith(runID uint64, st, errMsg string) {
 	pm.mu.Lock()
+	if pm.runID != runID {
+		pm.mu.Unlock()
+		return
+	}
 	pm.state = st
 	pm.lastErr = errMsg
-	pm.activePack = ""
+	if st != "error" {
+		pm.activePack = ""
+		pm.activeLabel = ""
+	}
+	pm.activeSize = 0
+	pm.activePackBytes.Store(0)
+	pm.activeExtractBytes.Store(0)
+	pm.hasDLStart = false
 	pm.cancelFn = nil
 	pm.mu.Unlock()
+	if st != "downloading" {
+		pm.speedBps.Store(0)
+	}
 }
 
-// EnsurePackForAsset downloads a single missing optional .lcpack on demand (with singleflight dedup).
-func (pm *PackManager) EnsurePackForAsset(relSlash string) bool {
-	pm.gs.mu.RLock()
-	auto := pm.gs.Cfg.AutoDownload
-	pm.gs.mu.RUnlock()
-	if !auto {
-		return false
-	}
-	pm.mu.RLock()
-	packID := pm.fileToPack[relSlash]
-	var target *LcpackMeta
-	for i := range pm.manifest.Packs {
-		if pm.manifest.Packs[i].ID == packID {
-			cp := pm.manifest.Packs[i]
-			target = &cp
-			break
-		}
-	}
-	pm.mu.RUnlock()
-	if target == nil {
-		return false
-	}
-
-	// Singleflight per packID so concurrent asset requests and queue downloads serialize cleanly.
-	lk := pm.acquirePackLock(packID)
-	lk.Lock()
-	defer lk.Unlock()
-
-	pm.mu.RLock()
-	already := pm.isPackInstalledLocked(*target, false)
-	pm.mu.RUnlock()
-	if already {
-		return true
-	}
-
-	tmpDir := filepath.Join(pm.gs.AssetsRoot, ".lcpack_tmp")
-	_ = os.MkdirAll(tmpDir, 0o755)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	if err := pm.fetchAndInstallPack(ctx, pm.effectiveReleaseBaseURL(), tmpDir, *target, false); err != nil {
-		return false
-	}
-	return true
-}
-
-func (pm *PackManager) fetchAndInstallPack(ctx context.Context, baseURL, tmpDir string, p LcpackMeta, trackGlobal bool) error {
+func (pm *PackManager) fetchAndInstallPack(ctx context.Context, runID uint64, baseURL, tmpDir string, p LcpackMeta) error {
 	url := strings.TrimRight(baseURL, "/") + "/" + p.File
 	if err := validateExternalURL(url); err != nil {
 		return fmt.Errorf("invalid asset download URL: %w", err)
 	}
 	partPath := filepath.Join(tmpDir, p.File+".part")
 
-	if err := pm.downloadFileHighSpeed(ctx, url, partPath, p.Size, trackGlobal); err != nil {
+	if err := pm.downloadFileHighSpeed(ctx, url, partPath, p.Size, true); err != nil {
 		return err
 	}
+
+	pm.mu.Lock()
+	if pm.runID != runID || ctx.Err() != nil {
+		pm.mu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
+	}
+	pm.state = "verifying"
+	pm.activePackBytes.Store(p.Size)
+	pm.mu.Unlock()
 
 	if err := VerifyFileSHA256(partPath, p.SHA256); err != nil {
 		_ = os.Remove(partPath)
 		return err
 	}
 
-	if trackGlobal {
-		pm.mu.Lock()
-		pm.state = "extracting"
+	pm.mu.Lock()
+	if pm.runID != runID || ctx.Err() != nil {
 		pm.mu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
 	}
+	pm.state = "extracting"
+	pm.activeExtractBytes.Store(0)
+	pm.mu.Unlock()
 
-	count, err := UnpackLcpack(partPath, pm.gs.AssetsRoot, pm.gs.Platform, nil)
+	count, err := UnpackLcpack(partPath, pm.gs.AssetsRoot, pm.gs.Platform, func(n int64) {
+		if pm.isRunActive(runID) {
+			pm.activeExtractBytes.Add(n)
+		}
+	})
 	if err != nil {
 		return err
 	}
 	_ = os.Remove(partPath)
 
+	// Atomically record installed state and clear active counters under one lock
+	// so overall_downloaded_bytes never dips or double-counts.
 	pm.mu.Lock()
+	if pm.runID != runID || ctx.Err() != nil {
+		pm.mu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return context.Canceled
+	}
 	pm.installed[p.ID] = LcpackInstalledRecord{
 		SHA256:      p.SHA256,
 		Size:        p.Size,
 		FileCount:   count,
-		InstalledAt: time.Now().Unix(),
+		InstalledAt: pm.nowTime().Unix(),
 	}
+	pm.activePackBytes.Store(0)
+	pm.activeExtractBytes.Store(0)
+	pm.activeSize = 0
+	pm.donePacks++
 	pm.saveInstalledStateLocked()
 	pm.mu.Unlock()
 	return nil
@@ -620,6 +832,7 @@ func (pm *PackManager) downloadParallelRange(ctx context.Context, client *http.C
 	var wg sync.WaitGroup
 	var firstErr error
 	var errMu sync.Mutex
+	var added atomic.Int64
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -687,7 +900,10 @@ func (pm *PackManager) downloadParallelRange(ctx context.Context, client *http.C
 						}
 						cur += int64(n)
 						if trackGlobal {
+							added.Add(int64(n))
 							pm.dlBytes.Add(int64(n))
+							pm.sessionNetBytes.Add(int64(n))
+							pm.activePackBytes.Add(int64(n))
 						}
 						if cur > e {
 							break
@@ -720,6 +936,13 @@ func (pm *PackManager) downloadParallelRange(ctx context.Context, client *http.C
 	}
 	wg.Wait()
 	if firstErr != nil {
+		if trackGlobal && errors.Is(firstErr, errRangeNotSupported) {
+			if prev := added.Load(); prev > 0 {
+				pm.dlBytes.Add(-prev)
+				pm.sessionNetBytes.Add(-prev)
+			}
+			pm.activePackBytes.Store(0)
+		}
 		return firstErr
 	}
 	if ctx.Err() != nil {
@@ -781,6 +1004,7 @@ func (pm *PackManager) downloadSingleStream(ctx context.Context, client *http.Cl
 		writtenTotal = existing
 		if trackGlobal {
 			pm.dlBytes.Add(existing)
+			pm.activePackBytes.Add(existing)
 		}
 	} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, url)
@@ -820,6 +1044,8 @@ func (pm *PackManager) downloadSingleStream(ctx context.Context, client *http.Cl
 			}
 			if trackGlobal {
 				pm.dlBytes.Add(int64(n))
+				pm.sessionNetBytes.Add(int64(n))
+				pm.activePackBytes.Add(int64(n))
 			}
 		}
 		if rerr != nil {

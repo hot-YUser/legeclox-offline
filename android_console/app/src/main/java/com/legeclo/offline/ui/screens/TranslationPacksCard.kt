@@ -35,84 +35,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.legeclo.offline.ui.model.ConsoleAction
 import com.legeclo.offline.ui.model.ConsoleUiState
 import com.legeclo.offline.ui.model.TranslationPackInfo
 import com.legeclo.offline.ui.model.TranslationsStatus
 import java.text.NumberFormat
 import java.util.Locale
 
-private val GameLanguages = listOf(
-    "ja" to "日本語",
-    "zh-TW" to "繁體中文",
-    "en" to "English",
-)
-
 private val TranslationModes = listOf(
     Triple("official", "trans_mode_official", "僅官方"),
     Triple("community", "trans_mode_community", "官方＋人工"),
     Triple("ai", "trans_mode_ai", "＋AI機翻"),
 )
-
-@Composable
-internal fun GameLanguageCard(
-    uiState: ConsoleUiState,
-    onSelectLang: (String) -> Unit,
-    onSelectTranslationMode: (String) -> Unit,
-) {
-    val st = uiState.status
-    val currentLang = st.config.language
-    val showTranslationSource = currentLang == "zh-TW" || currentLang == "en"
-    val tr = st.translations
-    val activeMode = tr.mode.ifEmpty { tr.configuredMode.ifEmpty { st.translationMode.ifEmpty { "official" } } }
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(
-                text = uiState.t("section_language", "遊戲顯示語言"),
-                style = MaterialTheme.typography.titleMedium,
-            )
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                GameLanguages.forEachIndexed { idx, (code, label) ->
-                    SegmentedButton(
-                        selected = currentLang == code,
-                        onClick = { onSelectLang(code) },
-                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = GameLanguages.size),
-                    ) {
-                        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-            if (showTranslationSource) {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    TranslationModes.forEachIndexed { idx, (modeCode, labelKey, fallback) ->
-                        SegmentedButton(
-                            selected = activeMode == modeCode,
-                            enabled = !uiState.busy,
-                            onClick = { if (activeMode != modeCode) onSelectTranslationMode(modeCode) },
-                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = TranslationModes.size),
-                        ) {
-                            Text(uiState.t(labelKey, fallback), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-                if (tr.loaded) {
-                    Text(
-                        text = formatCoverageSummary(uiState, tr),
-                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            Text(
-                text = uiState.t("btn_restart_notice", "切換語言後請重新啟動遊戲"),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
 
 private fun formatCoverageSummary(uiState: ConsoleUiState, tr: TranslationsStatus): String {
     val intFmt = NumberFormat.getIntegerInstance(Locale.US)
@@ -128,18 +62,26 @@ private fun formatCoverageSummary(uiState: ConsoleUiState, tr: TranslationsStatu
 @Composable
 internal fun TranslationPacksCard(
     uiState: ConsoleUiState,
-    onSync: () -> Unit,
-    onSaveCommunityUrl: (String) -> Unit,
+    onAction: (ConsoleAction) -> Unit,
     onImport: () -> Unit,
     onImportAi: () -> Unit,
-    onClear: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val tr = uiState.status.translations
+    val st = uiState.status
+    val tr = st.translations
+    val currentLang = st.config.language
+    val showTranslationSource = currentLang == "zh-TW" || currentLang == "en"
     var showClearDialog by remember { mutableStateOf(false) }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = modifier.fillMaxWidth()) {
         Column {
             TranslationPackHeader(uiState = uiState, tr = tr)
+            if (showTranslationSource) {
+                TranslationSourceSelector(
+                    uiState = uiState,
+                    onSelectMode = { onAction(ConsoleAction.SetTranslationMode(it)) },
+                )
+            }
             TranslationPackRow(
                 title = uiState.t("label_trans_ai_pack", "AI 機翻包"),
                 pack = tr.aiPack,
@@ -155,7 +97,7 @@ internal fun TranslationPacksCard(
             )
             TranslationPackActions(
                 uiState = uiState,
-                onSync = onSync,
+                onSync = { onAction(ConsoleAction.SyncTranslations) },
                 onImport = onImport,
                 onImportAi = onImportAi,
                 onOpenClear = { showClearDialog = true },
@@ -164,7 +106,7 @@ internal fun TranslationPacksCard(
             CommunityUrlEditorSection(
                 uiState = uiState,
                 initialUrl = tr.communityUrl,
-                onSaveUrl = onSaveCommunityUrl,
+                onSaveUrl = { onAction(ConsoleAction.SaveCommunityTransUrl(it)) },
             )
         }
     }
@@ -175,7 +117,7 @@ internal fun TranslationPacksCard(
             onDismiss = { showClearDialog = false },
             onSelectLayer = { layer ->
                 showClearDialog = false
-                onClear(layer)
+                onAction(ConsoleAction.ClearTranslations(layer))
             },
         )
     }
@@ -187,9 +129,47 @@ private fun TranslationPackHeader(uiState: ConsoleUiState, tr: TranslationsStatu
     Column(modifier = Modifier.padding(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 4.dp)) {
         Text(
             text = uiState.t("section_translation_packs", "翻譯包") + langSuffix,
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.titleMedium,
         )
+    }
+}
+
+@Composable
+private fun TranslationSourceSelector(
+    uiState: ConsoleUiState,
+    onSelectMode: (String) -> Unit,
+) {
+    val st = uiState.status
+    val tr = st.translations
+    val activeMode = tr.mode.ifEmpty { tr.configuredMode.ifEmpty { st.translationMode.ifEmpty { "ai" } } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            TranslationModes.forEachIndexed { idx, (modeCode, labelKey, fallback) ->
+                SegmentedButton(
+                    selected = activeMode == modeCode,
+                    enabled = !uiState.busy,
+                    onClick = { if (activeMode != modeCode) onSelectMode(modeCode) },
+                    shape = SegmentedButtonDefaults.itemShape(index = idx, count = TranslationModes.size),
+                ) {
+                    Text(uiState.t(labelKey, fallback), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        if (tr.loaded) {
+            Text(
+                text = formatCoverageSummary(uiState, tr),
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

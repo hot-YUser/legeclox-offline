@@ -34,20 +34,6 @@ public final class OfflineConfig {
         return ext != null ? ext : ctx.getFilesDir();
     }
 
-    public static boolean isBaseAssetsReady(Context ctx) {
-        if (!hasStorageAccess()) return false;
-        File root = resolveSharedRoot(ctx);
-        File[] cands = new File[] {
-                new File(new File(root, "dgs"), "dgs"),
-                new File(new File(root, "jp_dgs"), "dgs"),
-                new File(new File(root, "data"), "dgs"),
-        };
-        for (File f : cands) {
-            if (f.isFile() && f.length() > 0 && f.canRead()) return true;
-        }
-        return false;
-    }
-
     public static File resolveSaveDir(Context ctx) {
         String sub = ctx.getPackageName().endsWith(".offline")
                 ? "LegecloOffline/save_offline"

@@ -98,7 +98,6 @@ internal class ConsoleRepository(private val port: Int) {
             put("console_lang", cur.consoleLang)
             put("save_mode", cur.saveMode)
             put("skip_opening_movie", cur.skipOpeningMovie)
-            put("auto_download", cur.autoDownload)
             put("social_server_url", cur.socialServerUrl)
             patch()
         }

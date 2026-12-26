@@ -4,24 +4,19 @@ import android.content.res.Configuration
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.SettingsEthernet
-import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -30,7 +25,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -53,9 +47,7 @@ import com.legeclo.offline.ui.model.PacksStatus
 import com.legeclo.offline.ui.model.TranslationPackInfo
 import com.legeclo.offline.ui.model.TranslationsStatus
 import com.legeclo.offline.ui.theme.LegecloOfflineTheme
-import java.util.Locale
 
-private const val BYTES_PER_MB = 1_048_576.0
 private const val MAX_VISIBLE_LOGS = 12
 private const val SAMPLE_PACK_SIZE_BYTES = 524_288_000L
 private const val SAMPLE_AI_SCENARIO_LINES = 20_040
@@ -70,133 +62,32 @@ fun AssetsScreen(
     modifier: Modifier = Modifier,
 ) {
     val st = uiState.status
-    val readyText = uiState.t("status_ready", "就緒")
-    val missingText = uiState.t("status_missing", "未配置")
-
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        packTransferBannerItem(uiState = uiState, onAction = onAction)
-        item(key = "game_language") {
-            GameLanguageCard(
+        item(key = "game_assets") {
+            GameAssetsPackCard(
                 uiState = uiState,
-                onSelectLang = host.onGameLanguageChanged,
-                onSelectTranslationMode = { onAction(ConsoleAction.SetTranslationMode(it)) },
+                onStartDownload = {
+                    if (!st.hasStoragePermission) {
+                        host.onGrantStorage()
+                    } else {
+                        onAction(ConsoleAction.StartPackDownload)
+                    }
+                },
+                onCancelDownload = { onAction(ConsoleAction.CancelPackDownload) },
             )
         }
         item(key = "translation_packs") {
             TranslationPacksCard(
                 uiState = uiState,
-                onSync = { onAction(ConsoleAction.SyncTranslations) },
-                onSaveCommunityUrl = { onAction(ConsoleAction.SaveCommunityTransUrl(it)) },
+                onAction = onAction,
                 onImport = host.onImportTranslation,
                 onImportAi = host.onImportAiTranslation,
-                onClear = { onAction(ConsoleAction.ClearTranslations(it)) },
             )
         }
-        item(key = "status_card") {
-            AssetsOverviewCard(
-                uiState = uiState,
-                readyText = readyText,
-                missingText = missingText,
-                onToggleAutoDownload = { enabled ->
-                    onAction(ConsoleAction.UpdateConfig { put("auto_download", enabled) })
-                },
-            )
-        }
-        item(key = "pack_actions") {
-            PackDownloadActionsRow(
-                uiState = uiState,
-                onDownload = { onAction(ConsoleAction.StartPackDownload(it)) },
-            )
-        }
-        items(st.packs.packs, key = { it.id }) { pack ->
-            PackStatusCard(pack = pack, readyText = readyText, missingText = missingText)
-        }
-    }
-}
-
-@Composable
-private fun AssetsOverviewCard(
-    uiState: ConsoleUiState,
-    readyText: String,
-    missingText: String,
-    onToggleAutoDownload: (Boolean) -> Unit,
-) {
-    val st = uiState.status
-    val overlayText = buildList {
-        if (st.overlayTw) add("TW")
-        if (st.overlayEn) add("EN")
-    }.joinToString(" / ").ifEmpty { missingText }
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column {
-            ListItem(
-                supportingContent = { Text(st.assetsRoot.ifEmpty { "-" }) },
-                leadingContent = { Icon(Icons.Rounded.Storage, contentDescription = null) },
-                trailingContent = {
-                    Text(
-                        text = if (st.assetsBaseReady) readyText else missingText,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (st.assetsBaseReady) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.error
-                        },
-                    )
-                },
-            ) { Text(uiState.t("label_assets_base", "JP 5.1.0 基底資源")) }
-            HorizontalDivider()
-            ListItem(
-                leadingContent = { Icon(Icons.Rounded.Translate, contentDescription = null) },
-                trailingContent = { Text(overlayText, style = MaterialTheme.typography.labelLarge) },
-            ) { Text(uiState.t("label_assets_overlay", "多語覆蓋層")) }
-            HorizontalDivider()
-            ListItem(
-                supportingContent = {
-                    Text(uiState.t("toggle_auto_download_desc", "使用行動數據且未安裝完整分包時可關閉"))
-                },
-                leadingContent = { Icon(Icons.Rounded.CloudDownload, contentDescription = null) },
-                trailingContent = {
-                    Switch(checked = st.config.autoDownload, onCheckedChange = onToggleAutoDownload)
-                },
-            ) { Text(uiState.t("toggle_auto_download", "缺檔時按需自動補載語音／影片")) }
-        }
-    }
-}
-
-@Composable
-private fun PackDownloadActionsRow(uiState: ConsoleUiState, onDownload: (String) -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        FilledTonalButton(onClick = { onDownload("required") }, modifier = Modifier.weight(1f)) {
-            Text(uiState.t("btn_download_required", "下載必要資源"))
-        }
-        OutlinedButton(onClick = { onDownload("all") }, modifier = Modifier.weight(1f)) {
-            Text(uiState.t("btn_download_all", "下載全部資源"))
-        }
-    }
-}
-
-@Composable
-private fun PackStatusCard(pack: PackEntry, readyText: String, missingText: String) {
-    val mb = String.format(Locale.US, "%.1f MB", pack.sizeBytes / BYTES_PER_MB)
-    Card(modifier = Modifier.fillMaxWidth()) {
-        ListItem(
-            supportingContent = { Text(mb) },
-            trailingContent = {
-                Text(
-                    text = if (pack.installed) readyText else missingText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (pack.installed) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-            },
-        ) { Text(pack.id) }
     }
 }
 
@@ -384,9 +275,7 @@ private fun AssetsScreenPreview() {
                     loading = false,
                     status = ConsoleStatus(
                         config = OfflineConfigData(language = "zh-TW"),
-                        assetsBaseReady = true,
-                        overlayTw = true,
-                        overlayEn = true,
+                        assetsReady = true,
                         assetsRoot = "/sdcard/Download/LegecloOffline",
                         translations = TranslationsStatus(
                             loaded = true,
@@ -402,7 +291,21 @@ private fun AssetsScreenPreview() {
                                 gachaFields = SAMPLE_AI_GACHA_FIELDS,
                             ),
                         ),
-                        packs = PacksStatus(packs = listOf(PackEntry("dgs-core", SAMPLE_PACK_SIZE_BYTES, true))),
+                        packs = PacksStatus(
+                            ready = true,
+                            installedPacks = 1,
+                            totalPacks = 1,
+                            overallTotalBytes = SAMPLE_PACK_SIZE_BYTES,
+                            overallDownloadedBytes = SAMPLE_PACK_SIZE_BYTES,
+                            packs = listOf(
+                                PackEntry(
+                                    id = "common-core",
+                                    label = "核心共用資源",
+                                    sizeBytes = SAMPLE_PACK_SIZE_BYTES,
+                                    installed = true,
+                                ),
+                            ),
+                        ),
                     ),
                 ),
                 onAction = {},

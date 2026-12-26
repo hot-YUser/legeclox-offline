@@ -43,7 +43,6 @@ type Config struct {
 	ShowAllGachas            bool     `json:"show_all_gachas"`                       // always true in offline console
 	UnlimitedStamina         bool     `json:"unlimited_stamina"`                     // always true in offline console
 	SkipOpeningMovie         bool     `json:"skip_opening_movie"`                    // optional: skip cold-start OP video
-	AutoDownload             bool     `json:"auto_download"`                         // on-demand .lcpack fetch
 	AssetsBaseURL            string   `json:"assets_base_url,omitempty"`             // override GitHub Release v6.0-assets base URL
 	SocialServerURL          string   `json:"social_server_url,omitempty"`           // optional future private server for Friend/Guild/Chat/Ranking
 	RemoteServerURL          string   `json:"remote_server_url,omitempty"`           // optional future full private server URL
@@ -79,7 +78,7 @@ func DefaultConfig(sysLang, sysConsoleLang string) Config {
 		ShowAllGachas:       true,
 		UnlimitedStamina:  true,
 		SkipOpeningMovie:  false,
-		AutoDownload:      true,
+		TranslationMode:   "ai",
 		CommunityTransURL: commURL,
 	}
 }
@@ -412,6 +411,9 @@ func NewGameState(opts Options) (*GameState, error) {
 		gs.Cfg.ShowAllGachas = true
 		gs.Cfg.UnlimitedStamina = true
 		gs.Cfg.TranslationMode = normalizeTranslationMode(gs.Cfg.TranslationMode)
+		if gs.Cfg.TranslationMode == "" {
+			gs.Cfg.TranslationMode = "ai"
+		}
 	} else {
 		_ = gs.saveConfigLocked()
 	}
@@ -918,7 +920,7 @@ func (gs *GameState) ConsumeLaunchTicket(token string, pid int) (bool, string) {
 	if now.After(exp) {
 		return false, "TOKEN_EXPIRED"
 	}
-	if !gs.IsBaseAssetsReady() {
+	if !gs.IsFullAssetsReady() {
 		return false, "ASSETS_NOT_READY"
 	}
 	if pid > 0 {
@@ -1219,8 +1221,21 @@ func (gs *GameState) hasUnifiedBaseAssets() bool {
 	return gs.hasExclusiveGachaBanners()
 }
 
+// IsFullAssetsReady returns true when legacy complete archive assets exist, or when
+// every applicable manifest pack is SHA-256 verified installed alongside the unified
+// platform root manifest, exclusive banners, and a non-empty AssetsRoot/common directory.
+func (gs *GameState) IsFullAssetsReady() bool {
+	if gs.hasLegacyBaseAssets() {
+		return true
+	}
+	return gs.Packs != nil &&
+		gs.Packs.IsAllPacksInstalled() &&
+		gs.hasUnifiedBaseAssets() &&
+		isNonEmptyDir(filepath.Join(gs.AssetsRoot, "common"))
+}
+
 func (gs *GameState) IsBaseAssetsReady() bool {
-	return gs.hasUnifiedBaseAssets() || gs.hasLegacyBaseAssets()
+	return gs.IsFullAssetsReady()
 }
 
 func (gs *GameState) hasOverlayDir(lang string) bool {
@@ -1349,12 +1364,18 @@ func defaultLaunchGameProcess(exe, token string, port int) (int, func(), func() 
 	return pid, waitFn, killFn, nil
 }
 
+var errAssetsNotReady = errors.New("ASSETS_NOT_READY")
+
 // LaunchOrRestartGame starts the game executable while preventing accidental duplicate instances.
 // When restart=true and the game is already running, it gracefully stops the existing process,
 // rewrites legeclo_offline.ini, purges stale cached overlay files, and launches a fresh instance.
 func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool, alreadyRunning bool, err error) {
 	gs.launchMu.Lock()
 	defer gs.launchMu.Unlock()
+
+	if !gs.IsFullAssetsReady() {
+		return 0, false, false, errAssetsNotReady
+	}
 
 	gs.mu.RLock()
 	exe := gs.GameExe

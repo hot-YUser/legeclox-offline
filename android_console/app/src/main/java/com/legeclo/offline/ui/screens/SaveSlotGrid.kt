@@ -15,17 +15,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.MilitaryTech
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -49,31 +47,28 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.legeclo.offline.ui.model.ConsoleAction
 import com.legeclo.offline.ui.model.ConsoleUiState
+import com.legeclo.offline.ui.model.PrimaryTab
 import com.legeclo.offline.ui.model.SlotSummary
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 private const val GRID_COLUMNS = 2
-private const val TWO_DIGIT_THRESHOLD = 10
 private const val MILLIS_PER_SECOND = 1000L
-private val SLOT_CARD_MIN_HEIGHT = 144.dp
+private val SLOT_CARD_MIN_HEIGHT = 140.dp
 private val ACTIVE_BORDER_WIDTH = 1.5.dp
 private val DASH_STROKE_WIDTH = 1.5.dp
 private val DASH_LENGTH = 6.dp
 private val DASH_GAP = 5.dp
 private val DASH_CORNER_RADIUS = 12.dp
 private val CHECK_ICON_SIZE = 16.dp
-private val MORE_BTN_SIZE = 28.dp
-private val MORE_ICON_SIZE = 18.dp
 private val MODE_BADGE_SIZE = 28.dp
 private val MODE_ICON_SIZE = 16.dp
 private val ADD_BADGE_SIZE = 34.dp
-private val IMPORT_ICON_SIZE = 18.dp
+private val MANAGE_ICON_SIZE = 18.dp
 
 internal data class SlotModalState(
     val showNew: Boolean = false,
-    val menu: SlotSummary? = null,
     val rename: SlotSummary? = null,
     val reset: SlotSummary? = null,
     val resetConfirm: Pair<SlotSummary, String>? = null,
@@ -85,7 +80,7 @@ private sealed interface SaveGridCell {
     data object AddCell : SaveGridCell
 }
 
-private data class ModeBadgeStyle(
+internal data class ModeBadgeStyle(
     val icon: ImageVector,
     val containerColor: Color,
     val contentColor: Color,
@@ -103,13 +98,13 @@ internal fun formatSlotProgress(
     return "$lv · $story · $totalChars"
 }
 
-private fun formatSlotTimestamp(updatedAtSec: Long): String {
+internal fun formatSlotTimestamp(updatedAtSec: Long): String {
     if (updatedAtSec <= 0L) return ""
     return SimpleDateFormat("MM/dd HH:mm", Locale.US).format(Date(updatedAtSec * MILLIS_PER_SECOND))
 }
 
 @Composable
-private fun modeBadgeStyle(mode: String, active: Boolean): ModeBadgeStyle {
+internal fun modeBadgeStyle(mode: String, active: Boolean): ModeBadgeStyle {
     val cs = MaterialTheme.colorScheme
     val icon = when (mode) {
         "fresh" -> Icons.Rounded.Flag
@@ -128,13 +123,10 @@ private fun modeBadgeStyle(mode: String, active: Boolean): ModeBadgeStyle {
 fun SaveSlotGridSection(
     uiState: ConsoleUiState,
     onAction: (ConsoleAction) -> Unit,
-    onExportSlot: (String) -> Unit,
-    onImportSlot: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val slots = uiState.status.slots
-    val activeSlotId = slots.firstOrNull { it.active }?.id ?: uiState.status.activeSlotId
-    var modals by remember { mutableStateOf(SlotModalState()) }
+    var showNewSheet by remember { mutableStateOf(false) }
     val cells: List<SaveGridCell> = remember(slots) {
         buildList(slots.size + 1) {
             slots.forEachIndexed { idx, slot -> add(SaveGridCell.SlotCell(idx, slot)) }
@@ -146,8 +138,7 @@ fun SaveSlotGridSection(
         SaveGridHeader(
             uiState = uiState,
             slotCount = slots.size,
-            importEnabled = uiState.status.coreReady && activeSlotId.isNotEmpty(),
-            onImportClick = { if (activeSlotId.isNotEmpty()) onImportSlot(activeSlotId) },
+            onManageClick = { onAction(ConsoleAction.SelectTab(PrimaryTab.SAVES)) },
         )
         cells.chunked(GRID_COLUMNS).forEach { rowCells ->
             Row(
@@ -163,14 +154,13 @@ fun SaveSlotGridSection(
                             slot = cell.slot,
                             uiState = uiState,
                             onClick = { if (!cell.slot.active) onAction(ConsoleAction.SelectSlot(cell.slot.id)) },
-                            onMoreClick = { modals = modals.copy(menu = cell.slot) },
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight(),
                         )
                         SaveGridCell.AddCell -> NewSaveSlotCard(
                             label = uiState.t("btn_new_slot", "新增存檔"),
-                            onClick = { modals = modals.copy(showNew = true) },
+                            onClick = { showNewSheet = true },
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight(),
@@ -182,23 +172,25 @@ fun SaveSlotGridSection(
         }
     }
 
-    SlotModalsHost(
-        uiState = uiState,
-        modals = modals,
-        canDelete = slots.size > 1,
-        onUpdateModals = { modals = it },
-        onAction = onAction,
-        onExportSlot = onExportSlot,
-        onImportSlot = onImportSlot,
-    )
+    if (showNewSheet) {
+        PresetPickerSheet(
+            uiState = uiState,
+            title = uiState.t("btn_new_slot", "新增存檔"),
+            showNameField = true,
+            onDismiss = { showNewSheet = false },
+            onPick = { mode, name ->
+                showNewSheet = false
+                onAction(ConsoleAction.CreateSlot(mode, name))
+            },
+        )
+    }
 }
 
 @Composable
 private fun SaveGridHeader(
     uiState: ConsoleUiState,
     slotCount: Int,
-    importEnabled: Boolean,
-    onImportClick: () -> Unit,
+    onManageClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -219,10 +211,14 @@ private fun SaveGridHeader(
                 )
             }
         }
-        TextButton(onClick = onImportClick, enabled = importEnabled) {
-            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(IMPORT_ICON_SIZE))
+        TextButton(onClick = onManageClick) {
+            Text(uiState.t("btn_manage_saves", "管理"))
             Spacer(Modifier.width(4.dp))
-            Text(uiState.t("btn_import_save", "匯入存檔"))
+            Icon(
+                Icons.AutoMirrored.Rounded.ArrowForward,
+                contentDescription = null,
+                modifier = Modifier.size(MANAGE_ICON_SIZE),
+            )
         }
     }
 }
@@ -233,7 +229,6 @@ fun SaveSlotGridCard(
     slot: SlotSummary,
     uiState: ConsoleUiState,
     onClick: () -> Unit,
-    onMoreClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -247,7 +242,7 @@ fun SaveSlotGridCard(
     } else {
         BorderStroke(1.dp, cs.outlineVariant)
     }
-    val slotNo = if (index + 1 < TWO_DIGIT_THRESHOLD) "NO.0${index + 1}" else "NO.${index + 1}"
+    val slotNo = formatSlotNumber(index)
 
     Card(
         onClick = onClick,
@@ -261,7 +256,7 @@ fun SaveSlotGridCard(
                 .padding(12.dp),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            SaveSlotCardTopRow(slotNo = slotNo, active = slot.active, uiState = uiState, onMoreClick = onMoreClick)
+            SaveSlotCardTopRow(slotNo = slotNo, active = slot.active, uiState = uiState)
             SaveSlotCardBody(slotNo = slotNo, slot = slot)
             SaveSlotCardFooter(slot = slot, uiState = uiState)
         }
@@ -273,7 +268,6 @@ private fun SaveSlotCardTopRow(
     slotNo: String,
     active: Boolean,
     uiState: ConsoleUiState,
-    onMoreClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     Row(
@@ -281,26 +275,17 @@ private fun SaveSlotCardTopRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                text = slotNo,
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = if (active) cs.onPrimaryContainer else cs.onSurfaceVariant,
-            )
-            if (active) {
-                Icon(
-                    Icons.Rounded.CheckCircle,
-                    contentDescription = uiState.t("slot_active", "使用中"),
-                    modifier = Modifier.size(CHECK_ICON_SIZE),
-                    tint = cs.primary,
-                )
-            }
-        }
-        IconButton(onClick = onMoreClick, modifier = Modifier.size(MORE_BTN_SIZE)) {
+        Text(
+            text = slotNo,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            color = if (active) cs.onPrimaryContainer else cs.onSurfaceVariant,
+        )
+        if (active) {
             Icon(
-                Icons.Rounded.MoreVert,
-                contentDescription = uiState.t("slot_more_actions", "存檔操作"),
-                modifier = Modifier.size(MORE_ICON_SIZE),
+                Icons.Rounded.CheckCircle,
+                contentDescription = uiState.t("slot_active", "使用中"),
+                modifier = Modifier.size(CHECK_ICON_SIZE),
+                tint = cs.primary,
             )
         }
     }

@@ -114,7 +114,7 @@ func TestLcpackWriteUnpackAndPlatformPatch(t *testing.T) {
 	}
 }
 
-func TestPackManagerParallelDownloadAndOnDemand(t *testing.T) {
+func TestPackManagerFullDownloadAndNoOnDemand(t *testing.T) {
 	tmp := t.TempDir()
 	packDir := filepath.Join(tmp, "remote")
 	_ = os.MkdirAll(packDir, 0o755)
@@ -130,11 +130,20 @@ func TestPackManagerParallelDownloadAndOnDemand(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Build a small optional pack for on-demand auto-fetch
+	// Build a second pack previously tagged "optional" + platform root & sentinel banner
 	optPayload := []byte("optional-movie-bytes-12345678")
 	p2Path := filepath.Join(packDir, "common-movie-adv-1.lcpack")
 	p2Sz, p2Sha, err := WriteLcpack(p2Path, "common-movie-adv-1", "common", []LcpackWriteItem{
 		{RelPath: "adv/movie/hs_test_01.usm.bytes", TargetDir: "common", RawBytes: optPayload, PlatOff: -1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p3Path := filepath.Join(packDir, "winr-core.lcpack")
+	p3Sz, p3Sha, err := WriteLcpack(p3Path, "winr-core", "winr", []LcpackWriteItem{
+		{RelPath: "winr", TargetDir: "winr", RawBytes: []byte("root-manifest"), PlatOff: -1},
+		{RelPath: "ui/gacha/banner/gch_sp99999.png", TargetDir: "winr", RawBytes: []byte("png"), PlatOff: -1},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -160,8 +169,10 @@ func TestPackManagerParallelDownloadAndOnDemand(t *testing.T) {
 		AssetTag:   "v6.0-assets",
 		ReleaseURL: srv.URL,
 		Packs: []LcpackMeta{
-			{ID: "common-core", File: "common-core.lcpack", Platform: "common", Tier: "common", Scope: "required", Size: p1Sz, SHA256: p1Sha, FileCount: 1, Files: []string{"sound/native/se/se_ui.acb.bytes"}},
-			{ID: "common-movie-adv-1", File: "common-movie-adv-1.lcpack", Platform: "common", Tier: "common", Scope: "optional", Size: p2Sz, SHA256: p2Sha, FileCount: 1, Files: []string{"adv/movie/hs_test_01.usm.bytes"}},
+			{ID: "common-core", File: "common-core.lcpack", Platform: "common", Tier: "common", Scope: "required", Label: "Core", Size: p1Sz, SHA256: p1Sha, FileCount: 1, Files: []string{"sound/native/se/se_ui.acb.bytes"}},
+			{ID: "common-movie-adv-1", File: "common-movie-adv-1.lcpack", Platform: "common", Tier: "common", Scope: "optional", Label: "Movie", Size: p2Sz, SHA256: p2Sha, FileCount: 1, Files: []string{"adv/movie/hs_test_01.usm.bytes"}},
+			{ID: "winr-core", File: "winr-core.lcpack", Platform: "winr", Tier: "winr", Scope: "required", Label: "Winr", Size: p3Sz, SHA256: p3Sha, FileCount: 2},
+			{ID: "dgs-core", File: "dgs-core.lcpack", Platform: "dgs", Tier: "dgs", Scope: "required", Size: 123, SHA256: strings.Repeat("a", 64), FileCount: 1},
 		},
 	}
 	mb, _ := json.Marshal(manifest)
@@ -181,37 +192,59 @@ func TestPackManagerParallelDownloadAndOnDemand(t *testing.T) {
 	}
 	defer gs.Close()
 
-	// 1. Trigger required download via PackManager (exercises 6-worker parallel range!)
-	if err := gs.Packs.StartDownload("required", nil); err != nil {
+	// 1. Before downloading, requesting a missing asset must NOT trigger on-demand fetch.
+	h := gs.NewHandler()
+	req := httptest.NewRequest(http.MethodGet, "/assets/winr/adv/movie/hs_test_01.usm.bytes", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 with on-demand download removed, got code=%d len=%d", rec.Code, rec.Body.Len())
+	}
+
+	// 2. Trigger StartDownload with legacy scope="required"; it must download ALL 3 applicable winr+common packs!
+	totalWant := p1Sz + p2Sz + p3Sz
+	if err := gs.Packs.StartDownload("required", []string{"common-core"}); err != nil {
 		t.Fatalf("StartDownload failed: %v", err)
 	}
+	var prevOverall int64
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		st := gs.Packs.Status()
+		if st.OverallDownloadedBytes < prevOverall {
+			t.Fatalf("overall_downloaded_bytes regressed: prev=%d cur=%d state=%s", prevOverall, st.OverallDownloadedBytes, st.State)
+		}
+		prevOverall = st.OverallDownloadedBytes
 		if st.State == "done" {
 			break
 		}
 		if st.State == "error" {
 			t.Fatalf("download error: %s", st.Error)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 	st := gs.Packs.Status()
-	if st.State != "done" || st.DownloadedBytes != p1Sz || st.TotalBytes != p1Sz {
+	if st.State != "done" || !st.Ready || !st.BaseReady || st.NeedsPrompt {
 		t.Fatalf("unexpected download state: %+v", st)
+	}
+	if st.InstalledPacks != 3 || st.TotalPacks != 3 || st.CompletedPacks != 3 || st.QueuedPacks != 3 {
+		t.Fatalf("unexpected pack counts: %+v", st)
+	}
+	if st.OverallDownloadedBytes != totalWant || st.OverallTotalBytes != totalWant || st.InstalledBytes != totalWant || st.RemainingBytes != 0 || st.ETASeconds != 0 {
+		t.Fatalf("unexpected overall byte counters: %+v (want %d)", st, totalWant)
+	}
+	if st.DownloadedBytes != totalWant || st.TotalBytes != totalWant {
+		t.Fatalf("unexpected session byte counters: got %d/%d want %d", st.DownloadedBytes, st.TotalBytes, totalWant)
 	}
 	unpacked, err := os.ReadFile(filepath.Join(assetsOut, "common", "sound", "native", "se", "se_ui.acb.bytes"))
 	if err != nil || binary.LittleEndian.Uint32(unpacked[64:68]) != 19 {
 		t.Fatalf("unpacked winr file invalid: err=%v", err)
 	}
 
-	// 2. Exercise on-demand auto-fetch through HTTP /assets/winr/...
-	h := gs.NewHandler()
-	req := httptest.NewRequest(http.MethodGet, "/assets/winr/adv/movie/hs_test_01.usm.bytes", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	// 3. Previously "optional" pack is now installed and served directly.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/winr/adv/movie/hs_test_01.usm.bytes", nil))
 	if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), optPayload) {
-		t.Fatalf("on-demand fetch failed: code=%d len=%d", rec.Code, rec.Body.Len())
+		t.Fatalf("expected installed movie pack served 200, got code=%d len=%d", rec.Code, rec.Body.Len())
 	}
 }
 

@@ -19,7 +19,6 @@ data class OfflineConfigData(
     val consoleLang: String = "auto",
     val saveMode: String = "full_max",
     val skipOpeningMovie: Boolean = false,
-    val autoDownload: Boolean = true,
     val socialServerUrl: String = "",
 )
 
@@ -43,16 +42,33 @@ data class SlotSummary(
 @Immutable
 data class PackEntry(
     val id: String,
-    val sizeBytes: Long,
-    val installed: Boolean,
+    val file: String = "",
+    val platform: String = "",
+    val lang: String = "",
+    val label: String = "",
+    val sizeBytes: Long = 0L,
+    val fileCount: Int = 0,
+    val installed: Boolean = false,
 )
 
 @Immutable
 data class PacksStatus(
     val state: String = "idle",
+    val ready: Boolean = false,
+    val legacyAssets: Boolean = false,
     val currentPack: String = "",
+    val activePackLabel: String = "",
+    val activePackProgress: Double = 0.0,
+    val installedPacks: Int = 0,
+    val totalPacks: Int = 0,
+    val installedBytes: Long = 0L,
+    val overallDownloadedBytes: Long = 0L,
+    val overallTotalBytes: Long = 0L,
+    val remainingBytes: Long = 0L,
     val doneBytes: Long = 0L,
     val totalBytes: Long = 0L,
+    val speedBps: Long = 0L,
+    val etaSeconds: Long = -1L,
     val error: String = "",
     val packs: List<PackEntry> = emptyList(),
 )
@@ -94,7 +110,7 @@ data class TranslationsStatus(
     val loaded: Boolean = false,
     val language: String = "ja",
     val supported: Boolean = false,
-    val mode: String = "official",
+    val mode: String = "ai",
     val configuredMode: String = "",
     val communityUrl: String = "",
     val aiPack: TranslationPackInfo = TranslationPackInfo(),
@@ -121,9 +137,7 @@ data class ConsoleStatus(
     val activeSlotId: String = "",
     val saveDir: String = "",
     val assetsRoot: String = "",
-    val assetsBaseReady: Boolean = false,
-    val overlayTw: Boolean = false,
-    val overlayEn: Boolean = false,
+    val assetsReady: Boolean = false,
     val slots: List<SlotSummary> = emptyList(),
     val packs: PacksStatus = PacksStatus(),
     val translationMode: String = "",
@@ -246,7 +260,7 @@ data class EditorCatalogData(
     val items: List<EditorItemMeta> = emptyList(),
 )
 
-enum class PrimaryTab { HOME, ASSETS }
+enum class PrimaryTab { HOME, SAVES, ASSETS }
 
 enum class ConsoleRoute { MAIN, SETTINGS, SAVE_EDITOR }
 
@@ -280,7 +294,7 @@ sealed interface ConsoleAction {
     data class RenameSlot(val slotId: String, val newName: String) : ConsoleAction
     data class ResetSlot(val slotId: String, val mode: String) : ConsoleAction
     data class DeleteSlot(val slotId: String) : ConsoleAction
-    data class StartPackDownload(val scope: String) : ConsoleAction
+    data object StartPackDownload : ConsoleAction
     data object CancelPackDownload : ConsoleAction
     data class SetTranslationMode(val mode: String) : ConsoleAction
     data object SyncTranslations : ConsoleAction
@@ -316,7 +330,6 @@ internal object ConsoleJsonParser {
             consoleLang = cfgObj.optString("console_lang", "auto"),
             saveMode = cfgObj.optString("save_mode", "full_max"),
             skipOpeningMovie = cfgObj.optBoolean("skip_opening_movie", false),
-            autoDownload = cfgObj.optBoolean("auto_download", true),
             socialServerUrl = cfgObj.optString("social_server_url", ""),
         )
         val translationMode = obj.optString("translation_mode", "")
@@ -343,9 +356,11 @@ internal object ConsoleJsonParser {
             activeSlotId = obj.optString("active_slot_id", ""),
             saveDir = obj.optString("save_dir", ""),
             assetsRoot = obj.optString("assets_root", ""),
-            assetsBaseReady = obj.optBoolean("assets_base", false),
-            overlayTw = obj.optBoolean("overlay_tw", false),
-            overlayEn = obj.optBoolean("overlay_en", false),
+            assetsReady = if (obj.has("assets_ready")) {
+                obj.optBoolean("assets_ready", false)
+            } else {
+                obj.optBoolean("assets_base", false)
+            },
             slots = parseSlots(obj.optJSONArray("slots")),
             packs = parsePacks(obj.optJSONObject("packs")),
             translationMode = translationMode.ifEmpty { translations.mode },
@@ -364,11 +379,11 @@ internal object ConsoleJsonParser {
                 loaded = false,
                 language = fallbackLang,
                 supported = fallbackLang == "zh-TW" || fallbackLang == "en",
-                mode = fallbackMode.ifEmpty { "official" },
+                mode = fallbackMode.ifEmpty { "ai" },
             )
         }
         val lang = obj.optString("language", fallbackLang).ifEmpty { fallbackLang }
-        val mode = obj.optString("mode", fallbackMode).ifEmpty { fallbackMode.ifEmpty { "official" } }
+        val mode = obj.optString("mode", fallbackMode).ifEmpty { fallbackMode.ifEmpty { "ai" } }
         return TranslationsStatus(
             loaded = true,
             language = lang,
@@ -418,18 +433,40 @@ internal object ConsoleJsonParser {
                     add(
                         PackEntry(
                             id = p.optString("id"),
+                            file = p.optString("file"),
+                            platform = p.optString("platform"),
+                            lang = p.optString("lang"),
+                            label = p.optString("label"),
                             sizeBytes = p.optLong("size", 0L),
+                            fileCount = p.optInt("file_count", 0),
                             installed = p.optBoolean("installed", false),
                         )
                     )
                 }
             }
         }
+        val computedTotalBytes = list.sumOf { it.sizeBytes }
+        val computedInstalledBytes = list.filter { it.installed }.sumOf { it.sizeBytes }
+        val overallTotalBytes = obj.optLong("overall_total_bytes", computedTotalBytes)
+        val installedBytes = obj.optLong("installed_bytes", computedInstalledBytes)
+        val defaultRemaining = (overallTotalBytes - installedBytes).coerceAtLeast(0L)
         return PacksStatus(
             state = obj.optString("state", "idle"),
+            ready = obj.optBoolean("ready", obj.optBoolean("base_ready", false)),
+            legacyAssets = obj.optBoolean("legacy_assets", false),
             currentPack = obj.optString("active_pack", ""),
+            activePackLabel = obj.optString("active_pack_label", ""),
+            activePackProgress = safeOptDouble(obj, "active_pack_progress").coerceIn(0.0, 1.0),
+            installedPacks = obj.optInt("installed_packs", list.count { it.installed }),
+            totalPacks = obj.optInt("total_packs", list.size),
+            installedBytes = installedBytes,
+            overallDownloadedBytes = obj.optLong("overall_downloaded_bytes", installedBytes),
+            overallTotalBytes = overallTotalBytes,
+            remainingBytes = obj.optLong("remaining_bytes", defaultRemaining),
             doneBytes = obj.optLong("downloaded_bytes", 0L),
             totalBytes = obj.optLong("total_bytes", 0L),
+            speedBps = obj.optLong("speed_bps", 0L),
+            etaSeconds = obj.optLong("eta_seconds", -1L),
             error = obj.optString("error", ""),
             packs = list,
         )

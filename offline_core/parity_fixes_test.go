@@ -270,13 +270,34 @@ func TestPortablePathDecouplingAndHonestAssetReadiness(t *testing.T) {
 		t.Fatalf("overlay dirs should be false")
 	}
 
-	// 3. Unpacking winr root manifest + exclusive banner into assets_root makes unified base ready
+	// 3. Unpacking winr root manifest + exclusive banner WITHOUT verified packs/common/ MUST remain false
 	_ = os.MkdirAll(filepath.Join(assetsRoot, "winr", "ui", "gacha", "banner"), 0o755)
 	_ = os.WriteFile(filepath.Join(assetsRoot, "winr", "winr"), []byte("root-manifest"), 0o644)
 	_ = os.WriteFile(filepath.Join(assetsRoot, "winr", "ui", "gacha", "banner", "gch_sp99999.png"), []byte("png-from-assets"), 0o644)
 
-	if !gs.IsBaseAssetsReady() {
-		t.Fatalf("IsBaseAssetsReady() should be true once assets_root has winr root + gch_sp99999.png")
+	if gs.IsFullAssetsReady() || gs.IsBaseAssetsReady() {
+		t.Fatalf("IsFullAssetsReady() must be false when manifest packs are not installed")
+	}
+
+	// Install all manifest packs and populate non-empty AssetsRoot/common -> ready!
+	const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	gs.Packs.SetManifest(LcpackManifest{
+		Version: 1,
+		Packs: []LcpackMeta{
+			{ID: "common-core", File: "common-core.lcpack", Platform: "common", Tier: "common", Size: 10, SHA256: sha},
+		},
+	})
+	gs.Packs.mu.Lock()
+	gs.Packs.installed["common-core"] = LcpackInstalledRecord{SHA256: sha, Size: 10, FileCount: 1}
+	gs.Packs.mu.Unlock()
+	if gs.IsFullAssetsReady() {
+		t.Fatalf("IsFullAssetsReady() must be false when AssetsRoot/common is missing/empty")
+	}
+	_ = os.MkdirAll(filepath.Join(assetsRoot, "common"), 0o755)
+	_ = os.WriteFile(filepath.Join(assetsRoot, "common", "marker.bin"), []byte("ok"), 0o644)
+
+	if !gs.IsFullAssetsReady() || !gs.IsBaseAssetsReady() {
+		t.Fatalf("IsFullAssetsReady() should be true once all packs verified + common non-empty + winr root + gch_sp99999.png")
 	}
 	got := gs.resolveAssetOnDisk("winr", "ja", "ui/gacha/banner/gch_sp99999.png")
 	if !strings.HasPrefix(got, assetsRoot) {
@@ -556,10 +577,12 @@ func TestLaunchLifecycleDuplicateGuardNeedsRestartAndDesktopEndpoints(t *testing
 	var openedDir string
 	var shutdownCalled atomic.Bool
 
+	assetsRoot := filepath.Join(tmp, "assets")
 	gs, err := NewGameState(Options{
 		Platform:       "winr",
 		Port:           18590,
 		CoreDataSource: coreDir,
+		AssetsRoot:     assetsRoot,
 		SaveDir:        filepath.Join(tmp, "save"),
 		GameExe:        fakeExe,
 		SysGameLang:    "ja",
@@ -593,7 +616,7 @@ func TestLaunchLifecycleDuplicateGuardNeedsRestartAndDesktopEndpoints(t *testing
 	defer gs.Close()
 	h := gs.NewHandler()
 
-	// 1. Status exposes webview2_ready=false, game_running=false, needs_game_restart=false
+	// 1. Status exposes webview2_ready=false, game_running=false, needs_game_restart=false, assets_ready=false
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18590/console/api/status", nil))
 	var st map[string]any
@@ -601,6 +624,22 @@ func TestLaunchLifecycleDuplicateGuardNeedsRestartAndDesktopEndpoints(t *testing
 	if st["webview2_ready"] != false || st["game_running"] != false || st["needs_game_restart"] != false {
 		t.Fatalf("unexpected initial status flags: wv2=%v running=%v restart=%v", st["webview2_ready"], st["game_running"], st["needs_game_restart"])
 	}
+	if st["assets_ready"] != false || st["assets_base"] != false {
+		t.Fatalf("expected assets_ready/assets_base false before assets installed, got %v/%v", st["assets_ready"], st["assets_base"])
+	}
+
+	// 1b. Launch before assets ready must return 409 ASSETS_NOT_READY without launching game
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/launch", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "ASSETS_NOT_READY") {
+		t.Fatalf("launch before ready expected 409 ASSETS_NOT_READY, got %d %s", rec.Code, rec.Body.String())
+	}
+	if nextPID.Load() != 4000 {
+		t.Fatalf("LaunchGameFn must not be invoked when assets are not ready")
+	}
+
+	// Seed complete unified assets so launch proceeds
+	seedCompleteWinrAssetsForTest(t, gs)
 
 	// 2. First launch succeeds
 	rec = httptest.NewRecorder()

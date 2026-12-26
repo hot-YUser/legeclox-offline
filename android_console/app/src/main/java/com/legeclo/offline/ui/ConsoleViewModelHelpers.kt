@@ -20,14 +20,15 @@ import java.io.IOException
 private const val HELPER_TAG = "ConsoleViewModel"
 
 internal fun PacksStatus.isActiveTransfer(): Boolean =
-    state == "downloading" || state == "extracting"
+    state == "downloading" || state == "verifying" || state == "extracting"
 
 internal fun PacksStatus.errorSignature(): String =
     if (state == "error" && error.isNotBlank()) "$currentPack|$error" else ""
 
 internal fun formatPackErrorMessage(state: ConsoleUiState, packs: PacksStatus): String {
-    val detail = if (packs.currentPack.isNotEmpty()) {
-        "${packs.currentPack}: ${packs.error}"
+    val label = packs.activePackLabel.ifEmpty { packs.currentPack }
+    val detail = if (label.isNotEmpty()) {
+        "$label: ${packs.error}"
     } else {
         packs.error
     }
@@ -51,7 +52,10 @@ internal fun applyPackSnapshot(
     val shouldNotify = errSig.isNotEmpty() && errSig != lastSig
     stateFlow.update { cur ->
         cur.copy(
-            status = cur.status.copy(packs = pk),
+            status = cur.status.copy(
+                packs = pk,
+                assetsReady = pk.ready,
+            ),
             snackbarMessage = if (shouldNotify) formatPackErrorMessage(cur, pk) else cur.snackbarMessage,
         )
     }

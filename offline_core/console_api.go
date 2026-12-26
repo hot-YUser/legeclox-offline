@@ -2,6 +2,7 @@ package offlinecore
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -93,6 +94,7 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		logsSnap := make([]RequestLogEntry, len(gs.LogBuf))
 		copy(logsSnap, gs.LogBuf)
+		assetsReady := gs.IsFullAssetsReady()
 		out := map[string]any{
 			"version":               ReleaseVersion,
 			"platform":              gs.Platform,
@@ -120,7 +122,8 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			"webview2_ready":        wv2Ready,
 			"embedded_webview":      embeddedWV,
 			"needs_game_restart":    needsRestart,
-			"assets_base":           gs.IsBaseAssetsReady(),
+			"assets_ready":          assetsReady,
+			"assets_base":           assetsReady,
 			"overlay_tw":            gs.hasOverlayDir("zh-TW"),
 			"overlay_en":            gs.hasOverlayDir("en"),
 			"logs":                  logsSnap,
@@ -196,6 +199,9 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			nc.ShowAllGachas = true
 			nc.UnlimitedStamina = true
 			nc.TranslationMode = normalizeTranslationMode(nc.TranslationMode)
+			if nc.TranslationMode == "" {
+				nc.TranslationMode = "ai"
+			}
 			nc.AssetsBaseURL = strings.TrimSpace(nc.AssetsBaseURL)
 			nc.RemoteServerURL = strings.TrimSpace(nc.RemoteServerURL)
 			nc.SocialServerURL = strings.TrimSpace(nc.SocialServerURL)
@@ -390,9 +396,6 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			PackIDs []string `json:"pack_ids"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if req.Scope == "" && len(req.PackIDs) == 0 {
-			req.Scope = "required"
-		}
 		if err := gs.Packs.StartDownload(req.Scope, req.PackIDs); err != nil {
 			writeJSON(w, 409, map[string]any{"error": err.Error()})
 			return
@@ -421,6 +424,10 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
 		}
 		pid, restarted, alreadyRunning, err := gs.LaunchOrRestartGame(req.Restart)
+		if errors.Is(err, errAssetsNotReady) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "ASSETS_NOT_READY"})
+			return
+		}
 		if alreadyRunning {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error": "GAME_ALREADY_RUNNING",

@@ -95,7 +95,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             action is ConsoleAction.StartPackDownload -> {
                 lastReportedPackErrorSig = ""
                 launchAction("msg_saved", action) {
-                    repo.postJson("/console/api/packs/download", JSONObject().put("scope", action.scope))
+                    repo.postJson("/console/api/packs/download", JSONObject())
                     "msg_saved"
                 }
             }

@@ -14,9 +14,17 @@ import (
 	"time"
 )
 
-func seedUnifiedWinrAssets(t *testing.T, assetsRoot string) {
+func seedCompleteWinrAssetsForTest(t *testing.T, gs *GameState) {
 	t.Helper()
+	assetsRoot := gs.AssetsRoot
+	commonDir := filepath.Join(assetsRoot, "common")
 	winrDir := filepath.Join(assetsRoot, "winr")
+	if err := os.MkdirAll(commonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(commonDir, "marker.bin"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(winrDir, "ui", "gacha", "banner"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -26,6 +34,19 @@ func seedUnifiedWinrAssets(t *testing.T, assetsRoot string) {
 	if err := os.WriteFile(filepath.Join(winrDir, "ui", "gacha", "banner", "gch_sp99999.png"), []byte("png"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	gs.Packs.SetManifest(LcpackManifest{
+		Version: 1,
+		Packs: []LcpackMeta{
+			{ID: "common-core", File: "common-core.lcpack", Platform: "common", Tier: "common", Size: 10, SHA256: sha},
+			{ID: "winr-core", File: "winr-core.lcpack", Platform: "winr", Tier: "winr", Size: 10, SHA256: sha},
+		},
+	})
+	gs.Packs.mu.Lock()
+	gs.Packs.installed["common-core"] = LcpackInstalledRecord{SHA256: sha, Size: 10, FileCount: 1}
+	gs.Packs.installed["winr-core"] = LcpackInstalledRecord{SHA256: sha, Size: 10, FileCount: 1}
+	gs.Packs.saveInstalledStateLocked()
+	gs.Packs.mu.Unlock()
 }
 
 func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
@@ -159,8 +180,8 @@ func TestWinLauncherGuardTicketsAndEndpoints(t *testing.T) {
 		t.Fatalf("expected 403 ASSETS_NOT_READY, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 6. Seed base assets -> ticket consumes once, updates PID, rejects replay
-	seedUnifiedWinrAssets(t, assetsRoot)
+	// 6. Seed complete assets -> ticket consumes once, updates PID, rejects replay
+	seedCompleteWinrAssetsForTest(t, gs)
 	tok := gs.IssueLaunchTicket()
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:19123/console/api/launch_ticket/consume",
@@ -288,6 +309,7 @@ func TestWinLauncherGuardRestartAndConcurrencyRaces(t *testing.T) {
 		Platform:       "winr",
 		Port:           19124,
 		CoreDataSource: coreDir,
+		AssetsRoot:     filepath.Join(tmp, "assets"),
 		SaveDir:        filepath.Join(tmp, "save"),
 		GameExe:        fakeExe,
 		ExeDir:         exeDir,
@@ -325,6 +347,7 @@ func TestWinLauncherGuardRestartAndConcurrencyRaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer gs.Close()
+	seedCompleteWinrAssetsForTest(t, gs)
 
 	// 1. Concurrent LaunchOrRestartGame(false): strictly 1 spawns, 7 get alreadyRunning=true
 	var wins, alreadyCnt atomic.Int32
@@ -441,6 +464,7 @@ func TestWinLauncherGuardOfflineDirIniLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer gs.Close()
+	seedCompleteWinrAssetsForTest(t, gs)
 
 	expectedIni := filepath.Join(offlineDir, "legeclo_offline.ini")
 	if got := gs.HookIniPath(); got != expectedIni {

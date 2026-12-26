@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
@@ -40,6 +42,7 @@ import com.legeclo.offline.ui.model.PrimaryTab
 import com.legeclo.offline.ui.screens.AssetsScreen
 import com.legeclo.offline.ui.screens.HomeScreen
 import com.legeclo.offline.ui.screens.SaveEditorScreen
+import com.legeclo.offline.ui.screens.SaveManageScreen
 import com.legeclo.offline.ui.screens.SettingsScreen
 
 private data class NavDestination(
@@ -52,6 +55,7 @@ private data class NavDestination(
 
 private val PrimaryDestinations = listOf(
     NavDestination(PrimaryTab.HOME, "tab_home", "首頁", Icons.Rounded.Home, Icons.Outlined.Home),
+    NavDestination(PrimaryTab.SAVES, "tab_save", "存檔", Icons.Rounded.Bookmarks, Icons.Outlined.Bookmarks),
     NavDestination(
         PrimaryTab.ASSETS,
         "tab_assets",
@@ -125,6 +129,7 @@ private fun MainNavigationScaffold(
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val topTitle = when (uiState.tab) {
         PrimaryTab.HOME -> uiState.t("app_title", "Legend Clover X")
+        PrimaryTab.SAVES -> uiState.t("tab_save", "存檔")
         PrimaryTab.ASSETS -> uiState.t("tab_assets", "資源")
     }
 
@@ -157,24 +162,40 @@ private fun MainNavigationScaffold(
             },
             snackbarHost = { SnackbarHost(snackbarHostState) },
         ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .padding(innerPadding)
-                    .fillMaxSize(),
-            ) {
-                when (uiState.tab) {
-                    PrimaryTab.HOME -> HomeScreen(
-                        uiState = uiState,
-                        onAction = onAction,
-                        host = host,
-                    )
-                    PrimaryTab.ASSETS -> AssetsScreen(
-                        uiState = uiState,
-                        onAction = onAction,
-                        host = host,
-                    )
-                }
-            }
+            MainTabContent(
+                uiState = uiState,
+                onAction = onAction,
+                host = host,
+                modifier = Modifier.padding(innerPadding),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MainTabContent(
+    uiState: ConsoleUiState,
+    onAction: (ConsoleAction) -> Unit,
+    host: ConsoleHostCallbacks,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.fillMaxSize()) {
+        when (uiState.tab) {
+            PrimaryTab.HOME -> HomeScreen(
+                uiState = uiState,
+                onAction = onAction,
+                host = host,
+            )
+            PrimaryTab.SAVES -> SaveManageScreen(
+                uiState = uiState,
+                onAction = onAction,
+                host = host,
+            )
+            PrimaryTab.ASSETS -> AssetsScreen(
+                uiState = uiState,
+                onAction = onAction,
+                host = host,
+            )
         }
     }
 }

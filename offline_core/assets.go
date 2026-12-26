@@ -276,14 +276,6 @@ func (gs *GameState) serveAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. On-demand .lcpack fetch (when enabled and mapped in manifest)
-	if gs.Packs != nil && gs.Packs.EnsurePackForAsset(relSlash) {
-		if full := gs.resolveAssetOnDisk(platform, lang, relSlash); full != "" {
-			http.ServeFile(w, r, full)
-			return
-		}
-	}
-
 	gs.addLog(r.Method, r.URL.Path, 404)
 	http.NotFound(w, r)
 }
@@ -417,15 +409,15 @@ func renderOfflineNotificationFallbackHTML(lang string) []byte {
 	case "zh-TW":
 		htmlLang = "zh-Hant"
 		title = "離線公告尚未下載"
-		msg = "此公告頁面包含於基礎資源包（common-core.lcpack）中。請開啟離線控制台下載基礎資源包後重新檢視。"
+		msg = "此公告頁面包含於完整資源包中。請開啟離線控制台下載完整資源包後重新檢視。"
 	case "en":
 		htmlLang = "en"
 		title = "Offline Announcement Not Downloaded"
-		msg = "This announcement is packaged in the base asset pack (common-core.lcpack). Please download the base asset packs in the Offline Console and reopen."
+		msg = "This announcement is packaged in the complete asset pack. Please download the complete asset packs in the Offline Console and reopen."
 	default:
 		htmlLang = "ja"
 		title = "オフラインお知らせ未ダウンロード"
-		msg = "このお知らせは基本アセットパック（common-core.lcpack）に含まれています。オフラインコンソールから基本パックをダウンロードしてから再度開いてください。"
+		msg = "このお知らせは完全アセットパックに含まれています。オフラインコンソールから完全アセットパックをダウンロードしてから再度開いてください。"
 	}
 	return []byte(`<!doctype html><html lang="` + htmlLang + `"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>` + title + `</title><style>body{margin:0;padding:24px;background:#f6f7f9;color:#222;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft JhengHei","Hiragino Sans",sans-serif;line-height:1.6}.card{max-width:560px;margin:24px auto;padding:20px 24px;background:#fff;border:1px solid #e2e6ec;border-radius:12px}h1{margin:0 0 10px;font-size:18px;color:#1b2430}p{margin:0;font-size:14px;color:#4a5568}</style></head><body><div class="card"><h1>` + title + `</h1><p>` + msg + `</p></div></body></html>`)
 }

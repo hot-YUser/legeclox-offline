@@ -18,6 +18,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.legeclo.offline.ui.ConsoleApp
 import com.legeclo.offline.ui.ConsoleViewModel
+import com.legeclo.offline.ui.isActiveTransfer
 import com.legeclo.offline.ui.model.ConsoleAction
 import com.legeclo.offline.ui.model.ConsoleHostCallbacks
 import com.legeclo.offline.ui.model.ConsoleUiEvent
@@ -173,15 +174,16 @@ class OfflineConsoleActivity : ComponentActivity() {
     }
 
     private fun launchUnityGame() {
-        val st = viewModel.state.value.status
+        val uiState = viewModel.state.value
+        val st = uiState.status
         if (!OfflineConfig.hasStorageAccess()) {
             openStoragePermissionSettings()
             return
         }
-        if (!st.assetsBaseReady && !OfflineConfig.isBaseAssetsReady(this)) {
+        if (!st.coreReady || !st.assetsReady || st.packs.isActiveTransfer()) {
             Toast.makeText(
                 this,
-                OfflineConfig.resolveSharedRoot(this).absolutePath,
+                uiState.t("err_assets_not_ready", "請先下載完整資源包再啟動遊戲"),
                 Toast.LENGTH_LONG,
             ).show()
             return

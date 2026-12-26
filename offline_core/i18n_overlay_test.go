@@ -458,6 +458,10 @@ func TestFourTierPriorityAndAutoMode(t *testing.T) {
 
 	// 2. Auto-mode detection & physical layer isolation (bundled vs local & wrong-layer rejection)
 	gs, coreDir, saveDir := makeMinimalOverlayWorkspace(t, "zh-TW")
+	// Clear configured mode to exercise auto-detection fallback (no packs -> official, community -> community, ai -> ai).
+	gs.mu.Lock()
+	gs.Cfg.TranslationMode = ""
+	gs.mu.Unlock()
 
 	// Neither AI nor community pack installed -> auto mode = "official"
 	st := gs.TranslationStatus()
@@ -1002,8 +1006,8 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 	}
 	var cStatus map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &cStatus)
-	if cStatus["translation_mode"] != "official" {
-		t.Fatalf("expected translation_mode=official, got %v", cStatus["translation_mode"])
+	if cStatus["translation_mode"] != "ai" {
+		t.Fatalf("expected default translation_mode=ai, got %v", cStatus["translation_mode"])
 	}
 	transObj, ok := cStatus["translations"].(map[string]any)
 	if !ok {
@@ -1084,7 +1088,7 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 	}
 	var st TranslationStatusResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &st)
-	if !st.CommunityPack.Installed || st.CommunityPack.Version != "sync-v1" || st.Mode != "community" {
+	if !st.CommunityPack.Installed || st.CommunityPack.Version != "sync-v1" || st.Mode != "ai" {
 		t.Fatalf("unexpected status after sync: %+v", st)
 	}
 
