@@ -431,8 +431,7 @@ static void hook_GetDmmGamesMyProfileApi(void* on_success, void* on_error, void*
     invoke_action0(on_success, "GetDmmGamesMyProfileApi onSuccess");
 }
 
-static void hook_LinkAccount(void* on_success, void* on_error, void* method) {
-    (void)method;
+static int query_active_slot_needs_player_name(void) {
     char resp[512];
     resp[0] = '\0';
     int n = plat_http_local("GET", "/offline/slot/active", NULL, resp, sizeof(resp));
@@ -442,6 +441,21 @@ static void hook_LinkAccount(void* on_success, void* on_error, void* method) {
         needs_name = parse_json_bool_field(resp, "needs_player_name", 0);
     }
     refresh_active_slot_tag(1);
+    return needs_name;
+}
+
+static uint8_t hook_HasPlayerAccount(void* method) {
+    (void)method;
+    int needs_name = query_active_slot_needs_player_name();
+    uint8_t has_account = needs_name ? 0 : 1;
+    plat_log("[v6hook] TitleUseCase.HasPlayerAccount -> %u (needs_player_name=%d)",
+             (unsigned)has_account, needs_name);
+    return has_account;
+}
+
+static void hook_LinkAccount(void* on_success, void* on_error, void* method) {
+    (void)method;
+    int needs_name = query_active_slot_needs_player_name();
 
     if (needs_name && on_error && p_object_get_class && p_runtime_invoke) {
         void* cls = p_object_get_class(on_error);
@@ -2356,15 +2370,19 @@ void hook_common_install_all(void* il2cpp_lib) {
             void* mi = p_class_get_method_from_name(title_cls, false_fns[i], 0);
             if (mi && *(void**)mi) plat_patch_ret0(*(void**)mi);
         }
-        const char* true_fns[4] = {
-            "HasPlayerAccount",
+        const char* true_fns[3] = {
             "HasAgreedPrivacyPolicy",
             "HasAgreedTerms",
             "HasAgreedGameCurrency"
         };
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 3; i++) {
             void* mi = p_class_get_method_from_name(title_cls, true_fns[i], 0);
             if (mi && *(void**)mi) plat_patch_ret1(*(void**)mi);
+        }
+        void* hpa = p_class_get_method_from_name(title_cls, "HasPlayerAccount", 0);
+        if (hpa && *(void**)hpa) {
+            int ok = plat_patch_jmp(*(void**)hpa, (void*)hook_HasPlayerAccount);
+            plat_log("[v6hook] Hooked TitleUseCase.HasPlayerAccount ok=%d", ok);
         }
         const char* link_fns[2] = { "LinkPlayerAccountForDmmGamePlayer", "LinkDmmGamesPlayerAccount" };
         for (int i = 0; i < 2; i++) {
