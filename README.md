@@ -1,49 +1,159 @@
+<div align="center">
+
+<img src="docs/images/hero-banner.webp" alt="Legend Clover X Offline" width="100%" />
+
 # Legend Clover X Offline
 
-《れじぇくろ！X指定／傳奇四葉草 X／Legend Clover X》單機離線版（`v6.0.1`），整合日文、繁體中文、英文官方內容，支援 Windows x64 與 Android ARM64 雙平台遊玩。
+《れじぇくろ！X指定／傳奇四葉草 X／Legend Clover X》Windows × Android 雙平台單機離線版
 
-## 主要特色
+<table>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/hot-YUser/legeclox-offline/releases/latest/download/legeclo-win64-setup.exe">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-win-setup-dark.svg" />
+          <img src="docs/images/btn-win-setup-light.svg" alt="Windows 安裝版下載" width="420" />
+        </picture>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/hot-YUser/legeclox-offline/releases/latest/download/legeclo-win64-portable.zip">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-win-portable-dark.svg" />
+          <img src="docs/images/btn-win-portable-light.svg" alt="Windows 免安裝版下載" width="420" />
+        </picture>
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/hot-YUser/legeclox-offline/releases/latest/download/legeclo-arm64.apk">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-android-std-dark.svg" />
+          <img src="docs/images/btn-android-std-light.svg" alt="Android 標準版下載" width="420" />
+        </picture>
+      </a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/hot-YUser/legeclox-offline/releases/latest/download/legeclo-offline-arm64.apk">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-android-offline-dark.svg" />
+          <img src="docs/images/btn-android-offline-light.svg" alt="Android 共存版下載" width="420" />
+        </picture>
+      </a>
+    </td>
+  </tr>
+</table>
 
-- **日／繁／英三語內建與社群翻譯連動**：保留日、繁、英三語官方文本、貼圖、音效與影片，未涵蓋的新增段落維持日文原文。玩家也可於控制台連動社群翻譯倉 [legeclox-translations](https://github.com/hot-YUser/legeclox-translations)，一鍵下載或手動匯入翻譯包。
-- **全功能單機遊玩**：支援「全解鎖」與「從零開荒」兩種預設模式，內建多格存檔管理、進度編輯器、角色與道具調整，並支援 JSON 匯出與匯入。
-- **公會 Ex 年代切換與轉蛋篩選**：可切換各期公會 Ex 年代與活動狀態，並透過轉蛋篩選面板快速尋找與抽取常駐化轉蛋池。
-- **完整離線資源包下載**：遊戲資源統一打包為 `.lcpack` 完整套件（標籤 `v6.0-assets`，約 16.2–16.4 GB），支援續傳、SHA-256 校驗與雙端共用外部唯讀資源，完整下載後即可純離線遊玩。
+<sub>點擊上方卡片直接下載最新版本 · <a href="https://github.com/hot-YUser/legeclox-offline/releases/latest">發行說明與校驗碼</a> · <a href="https://github.com/hot-YUser/legeclox-translations">社群翻譯協作倉</a></sub>
 
-## 快速開始
+</div>
 
-### Windows
+---
 
-本專案提供兩種發行包：
+## 日・繁・英三語即時切換
 
-- **安裝版（`legeclo-v6.0.1-win64-setup.exe`）**：執行安裝精靈並建立桌面／開始選單捷徑，適合首次使用。
-- **免安裝版（`legeclo-v6.0.1-win64-portable.zip`）**：完整解壓縮至無特殊權限的資料夾即可使用，升級時請保留存檔目錄。
+<table>
+  <tr>
+    <td align="center" width="33.3%">
+      <img src="docs/images/lang-tw.webp" alt="繁體中文介面" width="100%" /><br />
+      <b>繁體中文</b>
+    </td>
+    <td align="center" width="33.3%">
+      <img src="docs/images/lang-ja.webp" alt="日本語介面" width="100%" /><br />
+      <b>日本語</b>
+    </td>
+    <td align="center" width="33.3%">
+      <img src="docs/images/lang-en.webp" alt="English 介面" width="100%" /><br />
+      <b>English</b>
+    </td>
+  </tr>
+</table>
 
-使用步驟：
+## 專屬啟動器與離線控制台
 
-1. 雙擊 `legeclox_cl.exe` 啟動（會自動拉起本機離線核心與控制台視窗）。
-2. 首次啟動於控制台首頁或「資源」分頁下載完整資源包（約 16.2 GB，支援中斷續傳）；若已有本機完整資源可略過下載。
-3. 於首頁選擇遊戲顯示語言（日本語／繁體中文／English）與存檔槽，點擊 **啟動遊戲**。
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/console-home-light.webp" alt="控制台首頁淺色模式" width="100%" /><br />
+      <b>首頁（淺色）· 語言選擇、快捷存檔格與一鍵啟動</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/console-home-dark.webp" alt="控制台首頁深色模式" width="100%" /><br />
+      <b>首頁（深色）· Material Design 3 深淺主題</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/console-saves-light.webp" alt="多格存檔管理" width="100%" /><br />
+      <b>多格存檔管理 · 全解鎖／第一部通關／從零開荒與進度編輯</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/console-assets-light.webp" alt="資源與翻譯管理" width="100%" /><br />
+      <b>資源與翻譯管理 · 完整離線包續傳下載與翻譯來源切換</b>
+    </td>
+  </tr>
+</table>
 
-### Android
+## 實機遊戲畫面
 
-本專案提供兩個 ARM64 套件：
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/game-battle.webp" alt="戰棋編隊與戰鬥" width="100%" /><br />
+      <b>戰棋編隊與關卡戰鬥</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/game-char-hub.webp" alt="角色系統全解鎖" width="100%" /><br />
+      <b>角色頁面 · 六大養成功能完整可用</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/game-master-rank.webp" alt="大師等級" width="100%" /><br />
+      <b>大師等級</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/game-legend-mastery.webp" alt="傳奇精通" width="100%" /><br />
+      <b>傳奇精通與強化</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/game-gacha.webp" alt="常駐轉蛋池" width="100%" /><br />
+      <b>全期常駐轉蛋與篩選</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/game-guild.webp" alt="公會與公會關卡 EX" width="100%" /><br />
+      <b>公會與公會關卡 EX 年代切換</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/images/game-story.webp" alt="主支線與角色個人劇情" width="100%" /><br />
+      <b>主支線與角色個人劇情完整收錄</b>
+    </td>
+  </tr>
+</table>
 
-- **標準版（`legeclo-v6.0.1-arm64.apk`）**：套件名稱 `jp.co.dmm.dmmgames.legeclox`。
-- **共存版（`legeclo-v6.0.1-offline-arm64.apk`）**：套件名稱 `jp.co.dmm.dmmgames.legeclox.offline`，可與其他版本同時安裝。
+## 社群翻譯協作（官方 × 人工 × AI 機翻嚴格分層）
 
-使用步驟：
+<div align="center">
+  <a href="https://github.com/hot-YUser/legeclox-translations">
+    <img src="docs/images/community-trans.webp" alt="社群翻譯校對平台" width="100%" />
+  </a>
+  <br />
+  <sub>保留完整三語官方文本，未譯段落提供獨立分層的社群人工翻譯與 AI 機翻，可於控制台一鍵同步 · <a href="https://github.com/hot-YUser/legeclox-translations">前往參與翻譯校對</a></sub>
+</div>
 
-1. 安裝對應的 APK，首次開啟依畫面提示授予儲存權限。
-2. 於控制台首頁或「資源」分頁下載完整資源包（約 16.4 GB，支援中斷續傳）。兩個套件共用外部唯讀資源，並各自隔離存檔。
-3. 於首頁選擇遊戲顯示語言與存檔槽後點擊 **啟動遊戲**。遊玩時點擊右側半透明按鈕 `≡` 可返回控制台。
+## 快速上手
 
-## 控制台分頁與翻譯
+| 步驟 | Windows | Android |
+| :---: | --- | --- |
+| **1. 下載安裝** | 執行安裝精靈或解壓縮免安裝版，開啟 `legeclox_cl.exe` | 安裝標準版（原套件名）或共存版（可與原版並存）APK |
+| **2. 下載資源** | 首次開啟依畫面提示下載完整離線資源包（支援續傳） | 授予儲存權限後於控制台下載完整離線資源包（雙套件共用） |
+| **3. 開始遊玩** | 選擇顯示語言與存檔槽，點擊 **啟動遊戲** | 選擇顯示語言與存檔槽，點擊 **啟動遊戲**（右側 `≡` 返回控制台） |
 
-- **首頁**：集中呈現目前存檔摘要、啟動按鈕（未下載完整資源包時直接切換為下載與進度列）、遊戲顯示語言（日本語／繁體中文／English）及存檔快速切換格。
-- **存檔**：管理所有存檔槽，可直接套用、調整進度、切換經濟模式、改名、複製、匯出、匯入、重置或刪除存檔。
-- **資源**：檢視與下載完整遊戲資源包、展開套件明細，以及管理翻譯來源（僅官方／官方＋人工／＋AI 機翻）與同步／匯入 [legeclox-translations](https://github.com/hot-YUser/legeclox-translations) 發布的 `.lctrans.gz` 翻譯包。
+---
 
-## 開發與文件
-
-- 建置環境變數、雙平台打包與發版檢查請參閱 [docs/BUILD.md](docs/BUILD.md)。
-- 安全邊界與漏洞回報方式請參閱 [SECURITY.md](SECURITY.md)。
+<sub>進階開發與自建指南：[docs/BUILD.md](docs/BUILD.md) · 安全政策：[SECURITY.md](SECURITY.md)</sub>

@@ -64,8 +64,8 @@ python3 tools/build_windows.py --release-version 6.0.1
 產物位於 `out/`：
 
 - `out/windows_v6.0.1/`：執行期工作目錄
-- `out/legeclo-v6.0.1-win64-portable.zip`：免安裝版壓縮包
-- `out/legeclo-v6.0.1-win64-setup.exe`：Inno Setup 6 安裝程式
+- `out/legeclo-win64-portable.zip`：免安裝版壓縮包
+- `out/legeclo-win64-setup.exe`：Inno Setup 6 安裝程式
 
 ## 建置 Android ARM64 雙套件 APK
 
@@ -79,8 +79,8 @@ python3 tools/build_apk.py --release-version 6.0.1 --version-code 186001
 
 產物位於 `out/`：
 
-- `out/legeclo-v6.0.1-arm64.apk`：標準版
-- `out/legeclo-v6.0.1-offline-arm64.apk`：共存版
+- `out/legeclo-arm64.apk`：標準版
+- `out/legeclo-offline-arm64.apk`：共存版
 
 ## 發行驗證與雜湊產出
 

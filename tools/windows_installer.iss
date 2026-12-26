@@ -14,7 +14,7 @@
   #define OutputDir "..\out"
 #endif
 #ifndef OutputBaseName
-  #define OutputBaseName "legeclo-v" + AppVersion + "-win64-setup"
+  #define OutputBaseName "legeclo-win64-setup"
 #endif
 
 [Setup]

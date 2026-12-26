@@ -1039,7 +1039,7 @@ def main():
         expected_res,
         pkg_name="jp.co.dmm.dmmgames.legeclox",
         app_label="れじぇくろ！X",
-        out_apk=out_dir / f"legeclo-v{release_version}-arm64.apk",
+        out_apk=out_dir / "legeclo-arm64.apk",
         ks_pass=ks_pass,
         key_alias=key_alias,
     )
@@ -1048,7 +1048,7 @@ def main():
         expected_res,
         pkg_name="jp.co.dmm.dmmgames.legeclox.offline",
         app_label="れじぇくろ！X Offline",
-        out_apk=out_dir / f"legeclo-v{release_version}-offline-arm64.apk",
+        out_apk=out_dir / "legeclo-offline-arm64.apk",
         ks_pass=ks_pass,
         key_alias=key_alias,
     )

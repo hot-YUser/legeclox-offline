@@ -698,7 +698,7 @@ def build_windows_installer(
     ico_path: Path,
     version: str = DEFAULT_RELEASE_VERSION,
 ) -> Path:
-    """Compile Inno Setup 6 Windows x64 installer (legeclo-v<ver>-win64-setup.exe)."""
+    """Compile Inno Setup 6 Windows x64 installer (legeclo-win64-setup.exe)."""
     _purge_stale_files(out_dir)
     iscc = _find_iscc()
     iss_path = REPO / "tools" / "windows_installer.iss"
@@ -708,7 +708,7 @@ def build_windows_installer(
         raise RuntimeError(f"Missing official icon file for installer: {ico_path}")
 
     installer_out_dir.mkdir(parents=True, exist_ok=True)
-    base_name = f"legeclo-v{version}-win64-setup"
+    base_name = "legeclo-win64-setup"
     setup_exe = installer_out_dir / f"{base_name}.exe"
 
     cmd = [
@@ -776,8 +776,8 @@ def main():
         sync_runtime_files(out_dir)
 
         if not args.skip_zip:
-            portable_zip = out_dir.parent / f"legeclo-v{release_version}-win64-portable.zip"
-            build_portable_zip(out_dir, portable_zip, f"legeclo-v{release_version}-win64")
+            portable_zip = out_dir.parent / "legeclo-win64-portable.zip"
+            build_portable_zip(out_dir, portable_zip, "legeclo-win64")
         else:
             print("[win] Skipped portable ZIP packaging (--skip-zip)", flush=True)
 

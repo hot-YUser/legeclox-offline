@@ -85,7 +85,7 @@ def _check_versions(release_version: str) -> list[str]:
 
 def _iter_scannable_files() -> list[Path]:
     skip_dirs = {".git", ".agents", "out", "generated", "assets_rescued", "__pycache__", "build", ".gradle"}
-    skip_exts = {".so", ".dll", ".exe", ".apk", ".png", ".jpg", ".ico", ".zip", ".gz", ".unity3d", ".syso"}
+    skip_exts = {".so", ".dll", ".exe", ".apk", ".png", ".jpg", ".webp", ".ico", ".zip", ".gz", ".unity3d", ".syso"}
     skip_names = {"verify_release.py", "prepare_release.py", "GEMINI.md"}
 
     files: list[Path] = []
@@ -272,10 +272,10 @@ def main() -> int:
 
     print("[prepare] 2/4 計算主程式 SHA-256...")
     main_names = [
-        f"legeclo-v{ver}-win64-setup.exe",
-        f"legeclo-v{ver}-win64-portable.zip",
-        f"legeclo-v{ver}-arm64.apk",
-        f"legeclo-v{ver}-offline-arm64.apk",
+        "legeclo-win64-setup.exe",
+        "legeclo-win64-portable.zip",
+        "legeclo-arm64.apk",
+        "legeclo-offline-arm64.apk",
     ]
     main_rows: list[tuple[str, int, str]] = []
     missing = [n for n in main_names if not (out_dir / n).is_file()]

@@ -449,12 +449,12 @@ def verify_assets_and_fonts(release_version: str):
     assert any((win_data / "StreamingAssets").rglob("*")), "Empty Windows StreamingAssets directory"
 
     # Verify isolated Windows release deliverables: portable ZIP + Inno Setup installer EXE
-    portable_zip = REPO / "out" / f"legeclo-v{release_version}-win64-portable.zip"
+    portable_zip = REPO / "out" / "legeclo-win64-portable.zip"
     assert portable_zip.is_file() and portable_zip.stat().st_size > 50_000_000, f"Missing/invalid portable ZIP: {portable_zip}"
     with zipfile.ZipFile(portable_zip, "r") as zport:
         pnames = zport.namelist()
         pnames_set = set(pnames)
-        prefix = f"legeclo-v{release_version}-win64/"
+        prefix = "legeclo-win64/"
         assert pnames and all(n.startswith(prefix) for n in pnames), (
             f"Portable ZIP entries must all be wrapped under {prefix}"
         )
@@ -476,12 +476,12 @@ def verify_assets_and_fonts(release_version: str):
             assert not base.endswith(".log"), f"Portable ZIP must not contain .log file: {n}"
             assert not base.endswith(".ini"), f"Portable ZIP must not contain .ini file: {n}"
 
-    setup_exe = REPO / "out" / f"legeclo-v{release_version}-win64-setup.exe"
+    setup_exe = REPO / "out" / "legeclo-win64-setup.exe"
     assert setup_exe.is_file() and setup_exe.stat().st_size > 50_000_000, f"Missing/invalid Windows installer: {setup_exe}"
     _verify_gui_pe_with_icon(setup_exe)
 
     # Cross-check core_data.zip against shipped APK assets/ (decompressed SHA-256 parity)
-    apk_ref = REPO / "out" / f"legeclo-v{release_version}-arm64.apk"
+    apk_ref = REPO / "out" / "legeclo-arm64.apk"
     if apk_ref.is_file():
         with zipfile.ZipFile(offline_dir / "core_data.zip", "r") as zwin, zipfile.ZipFile(apk_ref, "r") as zapk:
             w_names = set(zwin.namelist())
@@ -921,8 +921,8 @@ def verify_standalone_zero_arg(release_version: str):
 def verify_apks(release_version: str):
     print("[5/7] Verifying dual-package Android APKs...")
     apks = [
-        REPO / "out" / f"legeclo-v{release_version}-arm64.apk",
-        REPO / "out" / f"legeclo-v{release_version}-offline-arm64.apk",
+        REPO / "out" / "legeclo-arm64.apk",
+        REPO / "out" / "legeclo-offline-arm64.apk",
     ]
     for apk in apks:
         assert apk.is_file(), f"Missing APK: {apk}"
@@ -983,7 +983,7 @@ def verify_no_secrets():
         dirs[:] = [d for d in dirs if d not in (".git", ".agents", "out", "generated", "assets_rescued", "__pycache__", "build", ".gradle")]
         for fn in files:
             p = Path(root) / fn
-            if p.suffix.lower() in (".so", ".dll", ".exe", ".apk", ".png", ".jpg", ".zip", ".gz", ".unity3d"):
+            if p.suffix.lower() in (".so", ".dll", ".exe", ".apk", ".png", ".jpg", ".webp", ".zip", ".gz", ".unity3d"):
                 continue
             if p.name in ("verify_release.py", "prepare_release.py"):
                 continue
@@ -1041,7 +1041,7 @@ def verify_security_and_privacy_gate(release_version: str, skip_apks: bool = Fal
         scanned += 1
 
     if not skip_apks:
-        for apk_name in (f"legeclo-v{release_version}-arm64.apk", f"legeclo-v{release_version}-offline-arm64.apk"):
+        for apk_name in ("legeclo-arm64.apk", "legeclo-offline-arm64.apk"):
             apk_path = REPO / "out" / apk_name
             assert apk_path.is_file(), f"Missing APK for security scan: {apk_path}"
             with zipfile.ZipFile(apk_path, "r") as zf:
