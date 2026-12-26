@@ -404,6 +404,9 @@ func TestPart1ClearPresetDuplicateEconomyAndUndo(t *testing.T) {
 }
 
 func TestConfigSkipOpeningMovieAndAutoConsoleLang(t *testing.T) {
+	if _, err := os.Stat("../generated/seed/full_max_user_data.json"); err != nil {
+		t.Skip("generated/seed not present")
+	}
 	tmp := t.TempDir()
 	fakeExe := filepath.Join(tmp, "legeclox_cl.exe")
 	_ = os.WriteFile(fakeExe, []byte("exe"), 0o644)

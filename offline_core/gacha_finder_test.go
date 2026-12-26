@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 )
 
@@ -33,6 +34,9 @@ func doGachaJSON(t *testing.T, h http.Handler, method, target string, body any) 
 }
 
 func TestGachaFinderExactVersionsSearchSortPinAndConsoleSync(t *testing.T) {
+	if _, err := os.Stat("../generated/seed/full_max_user_data.json"); err != nil {
+		t.Skip("generated/seed not present")
+	}
 	saveDir := t.TempDir()
 	gs, err := NewGameState(Options{
 		Platform:       "winr",
