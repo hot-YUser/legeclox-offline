@@ -30,7 +30,7 @@ import (
 
 const (
 	// ReleaseVersion is the public release version shared by offline_core and launchers.
-	ReleaseVersion = "6.0.4"
+	ReleaseVersion = "6.0.5"
 	// DefaultCommunityTransURL points to the public rolling community zh-TW translation pack release.
 	DefaultCommunityTransURL = "https://github.com/hot-YUser/legeclox-translations/releases/download/community-latest/community_zh_tw.lctrans.gz"
 	// DefaultCommunityTransURLEn points to the public rolling community en translation pack release.
@@ -243,7 +243,9 @@ type GameState struct {
 	Catalog        map[string]any
 	StatusTables   *StatusTables  // exact JP 5.1.0 progression & status tables
 	Era            *EraCatalog    // auto-derived Guild Ex 1-57 schedules, char/equip/amulet versions, 125 events
-	GachaIdx       *GachaIndex    // auto-derived 976-pool trilingual + exact-version gacha finder index
+	GachaIdx         *GachaIndex       // auto-derived 976-pool trilingual + exact-version gacha finder index
+	gachaOverlayMu   sync.RWMutex
+	gachaOverlayView *gachaOverlayView
 	EditorCat      *EditorCatalog // auto-derived trilingual Save Progress Editor catalog
 	fullMaxTpl     map[string]any // lazy-cached authoritative full_max_user_data.json result map
 	Slots          *SlotsIndex    // multi-slot save manager index

@@ -33,6 +33,7 @@ type GachaIndexPool struct {
 	NameEN    string   `json:"name_en"`
 	CharIDs   []string `json:"char_ids"`
 
+	idx        int
 	searchBlob string
 }
 
@@ -41,7 +42,32 @@ type GachaIndex struct {
 	Versions []GachaVersionEntry       `json:"versions"`
 	Pools    []GachaIndexPool          `json:"pools"`
 
-	byID map[string]*GachaIndexPool
+	byID         map[string]*GachaIndexPool
+	jaAliasesTW  map[string][]string // ja char name -> sorted unique non-kana official TW names
+	jaAliasesEN  map[string][]string // ja char name -> sorted unique non-kana official EN names
+	jaOfficialEN map[string]string   // ja char name -> canonical non-kana official EN name (prefer != ja)
+}
+
+type gachaOverlayCacheKey struct {
+	cfgMode      string
+	twDispHash   string
+	twSearchHash string
+	enDispHash   string
+	enSearchHash string
+}
+
+// gachaOverlayView is an immutable cached projection of GachaIndex with active
+// TranslationOverlayManager overrides applied for both display and trilingual search.
+type gachaOverlayView struct {
+	gi           *GachaIndex
+	key          gachaOverlayCacheKey
+	searchBlobs  []string                  // indexed by pool.idx
+	dispNameTW   []string                  // indexed by pool.idx
+	dispNameEN   []string                  // indexed by pool.idx
+	dispCharTW   map[string]string         // charID -> effective display TW name
+	dispCharEN   map[string]string         // charID -> effective display EN name
+	catalogPools []GachaIndexPool          // immutable snapshot for /console/api/gacha/catalog
+	catalogChars map[string]GachaCharNames // immutable snapshot for /console/api/gacha/catalog
 }
 
 var (
@@ -73,17 +99,29 @@ func gachaCatAliases(cat string) string {
 	}
 }
 
-// normalizeSearchText folds ASCII uppercase and full-width ASCII/space into lowercase half-width text.
+func isSearchDigit(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 0xFF10 && r <= 0xFF19)
+}
+
+// normalizeSearchText folds ASCII uppercase, full-width ASCII/space, middle dots,
+// and non-numeric full-width periods into lowercase half-width searchable text.
 func normalizeSearchText(s string) string {
 	if s == "" {
 		return ""
 	}
+	runes := []rune(s)
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range s {
+	for i, r := range runes {
 		switch {
-		case r == 0x3000:
+		case r == 0x3000 || r == 0x30FB || r == 0x2027 || r == 0x00B7:
 			b.WriteByte(' ')
+		case r == 0xFF0E:
+			if i > 0 && i+1 < len(runes) && isSearchDigit(runes[i-1]) && isSearchDigit(runes[i+1]) {
+				b.WriteByte('.')
+			} else {
+				b.WriteByte(' ')
+			}
 		case r >= 0xFF01 && r <= 0xFF5E:
 			r = r - 0xFEE0
 			if r >= 'A' && r <= 'Z' {
@@ -110,10 +148,10 @@ func normalizeGachaCat(s string) string {
 
 func normalizeGachaSort(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "newest", "oldest", "pinned":
+	case "default", "newest", "oldest", "pinned":
 		return strings.ToLower(strings.TrimSpace(s))
 	default:
-		return "default"
+		return "newest"
 	}
 }
 
@@ -130,9 +168,74 @@ func (gi *GachaIndex) buildLookup() {
 	if gi == nil {
 		return
 	}
+
+	// Build cross-character alias tables keyed by Japanese character name so post-4.3
+	// alternate outfits inherit non-kana official TW/EN names for search and EN fallback.
+	charIDs := make([]string, 0, len(gi.Chars))
+	for cid := range gi.Chars {
+		charIDs = append(charIDs, cid)
+	}
+	sort.Strings(charIDs)
+
+	twSet := make(map[string]map[string]struct{})
+	enSet := make(map[string]map[string]struct{})
+	for _, cid := range charIDs {
+		cn := gi.Chars[cid]
+		ja := strings.TrimSpace(cn.Ja)
+		if ja == "" {
+			continue
+		}
+		if tw := strings.TrimSpace(cn.TW); tw != "" && !hasStrictKana(tw) {
+			if twSet[ja] == nil {
+				twSet[ja] = make(map[string]struct{})
+			}
+			twSet[ja][tw] = struct{}{}
+		}
+		if en := strings.TrimSpace(cn.EN); en != "" && !hasStrictKana(en) {
+			if enSet[ja] == nil {
+				enSet[ja] = make(map[string]struct{})
+			}
+			enSet[ja][en] = struct{}{}
+		}
+	}
+
+	gi.jaAliasesTW = make(map[string][]string, len(twSet))
+	for ja, m := range twSet {
+		list := make([]string, 0, len(m))
+		for v := range m {
+			list = append(list, v)
+		}
+		sort.Strings(list)
+		gi.jaAliasesTW[ja] = list
+	}
+	gi.jaAliasesEN = make(map[string][]string, len(enSet))
+	gi.jaOfficialEN = make(map[string]string, len(enSet))
+	for ja, m := range enSet {
+		list := make([]string, 0, len(m))
+		for v := range m {
+			list = append(list, v)
+		}
+		sort.Strings(list)
+		gi.jaAliasesEN[ja] = list
+		picked := ""
+		for _, v := range list {
+			if v != ja {
+				picked = v
+				break
+			}
+		}
+		if picked == "" && len(list) > 0 {
+			picked = list[0]
+		}
+		if picked != "" {
+			gi.jaOfficialEN[ja] = picked
+		}
+	}
+
 	gi.byID = make(map[string]*GachaIndexPool, len(gi.Pools))
 	for i := range gi.Pools {
 		p := &gi.Pools[i]
+		p.idx = i
 		gi.byID[p.ID] = p
 		var sb strings.Builder
 		sb.WriteString(p.ID)
@@ -156,10 +259,288 @@ func (gi *GachaIndex) buildLookup() {
 				sb.WriteString(cn.TW)
 				sb.WriteByte(' ')
 				sb.WriteString(cn.EN)
+				if ja := strings.TrimSpace(cn.Ja); ja != "" {
+					for _, alias := range gi.jaAliasesTW[ja] {
+						sb.WriteByte(' ')
+						sb.WriteString(alias)
+					}
+					for _, alias := range gi.jaAliasesEN[ja] {
+						sb.WriteByte(' ')
+						sb.WriteString(alias)
+					}
+				}
 			}
 		}
 		p.searchBlob = normalizeSearchText(sb.String())
 	}
+}
+
+func buildGachaOverlayView(
+	gi *GachaIndex,
+	key gachaOverlayCacheKey,
+	twDispGacha map[string]resolvedGachaEntry,
+	twDispChars map[string]ResolvedCell,
+	twSearchGacha map[string]resolvedGachaEntry,
+	twSearchChars map[string]ResolvedCell,
+	enDispGacha map[string]resolvedGachaEntry,
+	enDispChars map[string]ResolvedCell,
+	enSearchGacha map[string]resolvedGachaEntry,
+	enSearchChars map[string]ResolvedCell,
+) *gachaOverlayView {
+	dispCharTW := make(map[string]string, len(gi.Chars))
+	dispCharEN := make(map[string]string, len(gi.Chars))
+	catalogChars := make(map[string]GachaCharNames, len(gi.Chars))
+
+	for cid, cn := range gi.Chars {
+		tw := cn.TW
+		if cell, ok := twDispChars[cid]; ok && strings.TrimSpace(cell.Value) != "" {
+			tw = cell.Value
+		}
+		en := cn.EN
+		if cell, ok := enDispChars[cid]; ok && strings.TrimSpace(cell.Value) != "" {
+			en = cell.Value
+		}
+		if ja := strings.TrimSpace(cn.Ja); ja != "" {
+			if fbEN := gi.jaOfficialEN[ja]; fbEN != "" {
+				if en == "" || hasStrictKana(en) || (en == ja && fbEN != ja) {
+					en = fbEN
+				}
+			}
+		}
+		dispCharTW[cid] = tw
+		dispCharEN[cid] = en
+		catalogChars[cid] = GachaCharNames{
+			Ja: cn.Ja,
+			TW: tw,
+			EN: en,
+		}
+	}
+
+	n := len(gi.Pools)
+	searchBlobs := make([]string, n)
+	dispNameTW := make([]string, n)
+	dispNameEN := make([]string, n)
+	catalogPools := make([]GachaIndexPool, n)
+	hasExtraENDisp := key.enDispHash != key.enSearchHash
+
+	for i := range gi.Pools {
+		p := &gi.Pools[i]
+
+		nameTW := p.NameTW
+		if ov, ok := twDispGacha[p.ID]; ok && strings.TrimSpace(ov.name.val) != "" {
+			nameTW = ov.name.val
+		}
+		nameEN := p.NameEN
+		if ov, ok := enDispGacha[p.ID]; ok && strings.TrimSpace(ov.name.val) != "" {
+			nameEN = ov.name.val
+		}
+		dispNameTW[i] = nameTW
+		dispNameEN[i] = nameEN
+
+		cp := *p
+		cp.NameTW = nameTW
+		cp.NameEN = nameEN
+		catalogPools[i] = cp
+
+		var extra strings.Builder
+		appendExtra := func(s string) {
+			if s == "" {
+				return
+			}
+			extra.WriteByte(' ')
+			extra.WriteString(s)
+		}
+		if ov, ok := twSearchGacha[p.ID]; ok {
+			appendExtra(ov.name.val)
+			appendExtra(ov.tabName.val)
+		}
+		if ov, ok := enSearchGacha[p.ID]; ok {
+			appendExtra(ov.name.val)
+			appendExtra(ov.tabName.val)
+		}
+		if hasExtraENDisp {
+			if ov, ok := enDispGacha[p.ID]; ok {
+				appendExtra(ov.name.val)
+				appendExtra(ov.tabName.val)
+			}
+		}
+		for _, cid := range p.CharIDs {
+			if cell, ok := twSearchChars[cid]; ok {
+				appendExtra(cell.Value)
+			}
+			if cell, ok := enSearchChars[cid]; ok {
+				appendExtra(cell.Value)
+			}
+			if hasExtraENDisp {
+				if cell, ok := enDispChars[cid]; ok {
+					appendExtra(cell.Value)
+				}
+			}
+		}
+
+		if extra.Len() == 0 {
+			searchBlobs[i] = p.searchBlob
+		} else if normExtra := normalizeSearchText(extra.String()); normExtra != "" {
+			searchBlobs[i] = p.searchBlob + " " + normExtra
+		} else {
+			searchBlobs[i] = p.searchBlob
+		}
+	}
+
+	return &gachaOverlayView{
+		gi:           gi,
+		key:          key,
+		searchBlobs:  searchBlobs,
+		dispNameTW:   dispNameTW,
+		dispNameEN:   dispNameEN,
+		dispCharTW:   dispCharTW,
+		dispCharEN:   dispCharEN,
+		catalogPools: catalogPools,
+		catalogChars: catalogChars,
+	}
+}
+
+// getGachaOverlayView resolves and caches an immutable overlay view for GachaIdx.
+// Lock ordering: NEVER call while holding gs.mu (calls gs.I18n.resolveMasterLoadOverrides).
+func (gs *GameState) getGachaOverlayView() *gachaOverlayView {
+	gs.mu.RLock()
+	gi := gs.GachaIdx
+	cfgMode := gs.Cfg.TranslationMode
+	mgr := gs.I18n
+	gs.mu.RUnlock()
+
+	if gi == nil {
+		return nil
+	}
+
+	normMode := normalizeTranslationMode(cfgMode)
+	var (
+		twDispHash, twSearchHash, enDispHash, enSearchHash string
+		twDispGacha, twSearchGacha                         map[string]resolvedGachaEntry
+		twDispChars, twSearchChars                         map[string]ResolvedCell
+		enDispGacha, enSearchGacha                         map[string]resolvedGachaEntry
+		enDispChars, enSearchChars                         map[string]ResolvedCell
+	)
+
+	if mgr != nil {
+		_, twSearchHash, twSearchGacha, twSearchChars = mgr.resolveMasterLoadOverrides("zh-TW", "ai")
+		if normMode == "ai" {
+			twDispHash, twDispGacha, twDispChars = twSearchHash, twSearchGacha, twSearchChars
+		} else {
+			_, twDispHash, twDispGacha, twDispChars = mgr.resolveMasterLoadOverrides("zh-TW", cfgMode)
+		}
+
+		_, enSearchHash, enSearchGacha, enSearchChars = mgr.resolveMasterLoadOverrides("en", "community")
+		if normMode == "community" {
+			enDispHash, enDispGacha, enDispChars = enSearchHash, enSearchGacha, enSearchChars
+		} else {
+			_, enDispHash, enDispGacha, enDispChars = mgr.resolveMasterLoadOverrides("en", cfgMode)
+		}
+	}
+
+	key := gachaOverlayCacheKey{
+		cfgMode:      normMode,
+		twDispHash:   twDispHash,
+		twSearchHash: twSearchHash,
+		enDispHash:   enDispHash,
+		enSearchHash: enSearchHash,
+	}
+
+	gs.gachaOverlayMu.RLock()
+	cached := gs.gachaOverlayView
+	gs.gachaOverlayMu.RUnlock()
+	if cached != nil && cached.gi == gi && cached.key == key {
+		return cached
+	}
+
+	view := buildGachaOverlayView(
+		gi, key,
+		twDispGacha, twDispChars,
+		twSearchGacha, twSearchChars,
+		enDispGacha, enDispChars,
+		enSearchGacha, enSearchChars,
+	)
+
+	gs.gachaOverlayMu.Lock()
+	gs.gachaOverlayView = view
+	gs.gachaOverlayMu.Unlock()
+	return view
+}
+
+func (v *gachaOverlayView) searchBlobFor(p *GachaIndexPool) string {
+	if p == nil {
+		return ""
+	}
+	if v != nil && p.idx >= 0 && p.idx < len(v.searchBlobs) {
+		return v.searchBlobs[p.idx]
+	}
+	return p.searchBlob
+}
+
+func (v *gachaOverlayView) poolNameForLang(p *GachaIndexPool, lang string) string {
+	if p == nil {
+		return ""
+	}
+	if v != nil && p.idx >= 0 && p.idx < len(v.dispNameTW) {
+		switch normalizeLang(lang) {
+		case "zh-TW":
+			if s := v.dispNameTW[p.idx]; s != "" {
+				return s
+			}
+		case "en":
+			if s := v.dispNameEN[p.idx]; s != "" {
+				return s
+			}
+		default:
+			if p.NameJa != "" {
+				return p.NameJa
+			}
+		}
+	}
+	return p.nameForLang(lang)
+}
+
+func (v *gachaOverlayView) charSummaryForLang(gi *GachaIndex, p *GachaIndexPool, lang string, maxChars int) string {
+	if gi == nil || p == nil || len(p.CharIDs) == 0 || maxChars <= 0 {
+		return ""
+	}
+	nk := normalizeLang(lang)
+	parts := make([]string, 0, maxChars)
+	seen := map[string]bool{}
+	for _, cid := range p.CharIDs {
+		cn, ok := gi.Chars[cid]
+		if !ok {
+			continue
+		}
+		nm := cn.Ja
+		switch nk {
+		case "zh-TW":
+			if v != nil {
+				if s := v.dispCharTW[cid]; s != "" {
+					nm = s
+				}
+			} else if cn.TW != "" {
+				nm = cn.TW
+			}
+		case "en":
+			if v != nil {
+				if s := v.dispCharEN[cid]; s != "" {
+					nm = s
+				}
+			} else if cn.EN != "" {
+				nm = cn.EN
+			}
+		}
+		if nm == "" || seen[nm] {
+			continue
+		}
+		seen[nm] = true
+		parts = append(parts, nm)
+		if len(parts) >= maxChars {
+			break
+		}
+	}
+	return strings.Join(parts, " / ")
 }
 
 func matchGachaVersion(p *GachaIndexPool, verFilter string) bool {
@@ -179,11 +560,12 @@ func matchGachaVersion(p *GachaIndexPool, verFilter string) bool {
 	return strings.Contains(p.Version, vf)
 }
 
-func matchGachaQuery(p *GachaIndexPool, rawQuery string) bool {
+func matchGachaQuery(p *GachaIndexPool, view *gachaOverlayView, rawQuery string) bool {
 	nq := normalizeSearchText(rawQuery)
 	if nq == "" {
 		return true
 	}
+	blob := view.searchBlobFor(p)
 	tokens := strings.Fields(nq)
 	for _, tok := range tokens {
 		if reExactVerToken.MatchString(tok) || reMajorVerToken.MatchString(tok) {
@@ -192,7 +574,7 @@ func matchGachaQuery(p *GachaIndexPool, rawQuery string) bool {
 			}
 			continue
 		}
-		if !strings.Contains(p.searchBlob, tok) {
+		if !strings.Contains(blob, tok) {
 			return false
 		}
 	}
@@ -269,7 +651,7 @@ func (gs *GameState) sanitizePinnedIDsLocked(ids []string) []string {
 	return out
 }
 
-func (gs *GameState) queryGachaPoolsLocked(cat, ver, sortMode, query string) []*GachaIndexPool {
+func (gs *GameState) queryGachaPoolsLocked(view *gachaOverlayView, cat, ver, sortMode, query string) []*GachaIndexPool {
 	if gs.GachaIdx == nil || len(gs.GachaIdx.Pools) == 0 {
 		return nil
 	}
@@ -296,7 +678,7 @@ func (gs *GameState) queryGachaPoolsLocked(cat, ver, sortMode, query string) []*
 		if ver != "" && !matchGachaVersion(p, ver) {
 			continue
 		}
-		if query != "" && !matchGachaQuery(p, query) {
+		if query != "" && !matchGachaQuery(p, view, query) {
 			continue
 		}
 		matched = append(matched, p)
@@ -349,7 +731,7 @@ func (gs *GameState) queryGachaPoolsLocked(cat, ver, sortMode, query string) []*
 
 // hasAnyGachaPoolLocked checks whether at least one pool matches the filter
 // with zero slice allocation, zero sorting, and early exit on the first hit.
-func (gs *GameState) hasAnyGachaPoolLocked(cat, ver, sortMode, query string) bool {
+func (gs *GameState) hasAnyGachaPoolLocked(view *gachaOverlayView, cat, ver, sortMode, query string) bool {
 	if gs.GachaIdx == nil || len(gs.GachaIdx.Pools) == 0 {
 		return false
 	}
@@ -379,7 +761,7 @@ func (gs *GameState) hasAnyGachaPoolLocked(cat, ver, sortMode, query string) boo
 		if ver != "" && !matchGachaVersion(p, ver) {
 			continue
 		}
-		if query != "" && !matchGachaQuery(p, query) {
+		if query != "" && !matchGachaQuery(p, view, query) {
 			continue
 		}
 		return true
@@ -390,7 +772,7 @@ func (gs *GameState) hasAnyGachaPoolLocked(cat, ver, sortMode, query string) boo
 // activeGachaOrderLocked computes the ordered active pool ID list based on persisted gs.Cfg,
 // guaranteeing a non-empty list (falling back to unfiltered pools if filters match 0 pools)
 // and ensuring any pending console jump_target is present in the active list.
-func (gs *GameState) activeGachaOrderLocked(ensureJumpID string) (activeIDs []string, isFiltered bool, fallbackUnfiltered bool) {
+func (gs *GameState) activeGachaOrderLocked(view *gachaOverlayView, ensureJumpID string) (activeIDs []string, isFiltered bool, fallbackUnfiltered bool) {
 	if gs.GachaIdx == nil || len(gs.GachaIdx.Pools) == 0 {
 		return []string{}, false, false
 	}
@@ -400,14 +782,14 @@ func (gs *GameState) activeGachaOrderLocked(ensureJumpID string) (activeIDs []st
 	sortMode := normalizeGachaSort(gs.Cfg.GachaSort)
 
 	isFiltered = cat != "" || ver != "" || q != "" || sortMode == "pinned"
-	pools := gs.queryGachaPoolsLocked(cat, ver, sortMode, q)
+	pools := gs.queryGachaPoolsLocked(view, cat, ver, sortMode, q)
 	if len(pools) == 0 && isFiltered {
 		fallbackUnfiltered = true
 		fbSort := sortMode
 		if fbSort == "pinned" {
-			fbSort = "default"
+			fbSort = "newest"
 		}
-		pools = gs.queryGachaPoolsLocked("", "", fbSort, "")
+		pools = gs.queryGachaPoolsLocked(view, "", "", fbSort, "")
 		isFiltered = false
 	}
 
@@ -448,6 +830,9 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 		var cfgSnap Config
 		var cfgSeq uint64
 		needCfgWrite := false
+
+		// Resolve translation overlay view BEFORE acquiring gs.mu (lock ordering rule).
+		view := gs.getGachaOverlayView()
 
 		if shouldConsume {
 			gs.mu.Lock()
@@ -499,7 +884,7 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 			// while keeping is_filtered / fallback_unfiltered 100% consistent with full mode.
 			rawFiltered := savedCat != "" || savedVer != "" || savedQ != "" || savedSort == "pinned"
 			if rawFiltered {
-				if gs.hasAnyGachaPoolLocked(savedCat, savedVer, savedSort, savedQ) {
+				if gs.hasAnyGachaPoolLocked(view, savedCat, savedVer, savedSort, savedQ) {
 					isFiltered = true
 				} else {
 					isFiltered = false
@@ -516,7 +901,7 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 			for _, pid := range pinnedCopy {
 				pinSet[pid] = true
 			}
-			matched := gs.queryGachaPoolsLocked(cat, ver, sortMode, q)
+			matched := gs.queryGachaPoolsLocked(view, cat, ver, sortMode, q)
 			total = len(matched)
 			pages = 1
 			if total > 0 {
@@ -538,17 +923,17 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 					"ver":    p.Version,
 					"cat":    p.Cat,
 					"pinned": pinSet[p.ID],
-					"name":   p.nameForLang(lang),
-					"chars":  gs.GachaIdx.charSummaryForLang(p, lang, 2),
+					"name":   view.poolNameForLang(p, lang),
+					"chars":  view.charSummaryForLang(gs.GachaIdx, p, lang, 2),
 				})
 			}
 
 			if !liteMode {
-				activeIDs, isFiltered, fallbackUnfiltered = gs.activeGachaOrderLocked(jumpTarget)
+				activeIDs, isFiltered, fallbackUnfiltered = gs.activeGachaOrderLocked(view, jumpTarget)
 			} else {
 				rawFiltered := savedCat != "" || savedVer != "" || savedQ != "" || savedSort == "pinned"
 				if rawFiltered {
-					if gs.hasAnyGachaPoolLocked(savedCat, savedVer, savedSort, savedQ) {
+					if gs.hasAnyGachaPoolLocked(view, savedCat, savedVer, savedSort, savedQ) {
 						isFiltered = true
 					} else {
 						isFiltered = false
@@ -612,12 +997,14 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 
+		view := gs.getGachaOverlayView()
+
 		gs.mu.Lock()
 		if req.Reset {
 			gs.Cfg.GachaFilterCategory = ""
 			gs.Cfg.GachaFilterVersion = ""
 			gs.Cfg.GachaFilterQuery = ""
-			gs.Cfg.GachaSort = "default"
+			gs.Cfg.GachaSort = "newest"
 		} else {
 			gs.Cfg.GachaFilterCategory = normalizeGachaCat(req.Cat)
 			gs.Cfg.GachaFilterVersion = normalizeGachaVer(req.Ver)
@@ -626,7 +1013,7 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 		}
 		gs.bumpGachaGenLocked()
 		_ = gs.saveConfigLocked()
-		activeIDs, isFiltered, fallbackUnfiltered := gs.activeGachaOrderLocked("")
+		activeIDs, isFiltered, fallbackUnfiltered := gs.activeGachaOrderLocked(view, "")
 		resp := map[string]any{
 			"ok":                  true,
 			"gacha_gen":           gs.GachaGen,
@@ -659,6 +1046,8 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 			return
 		}
 
+		view := gs.getGachaOverlayView()
+
 		gs.mu.Lock()
 		if gs.GachaIdx != nil && gs.GachaIdx.byID != nil {
 			if _, ok := gs.GachaIdx.byID[id]; !ok {
@@ -685,7 +1074,7 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 		}
 		gs.bumpGachaGenLocked()
 		_ = gs.saveConfigLocked()
-		activeIDs, isFiltered, fallbackUnfiltered := gs.activeGachaOrderLocked("")
+		activeIDs, isFiltered, fallbackUnfiltered := gs.activeGachaOrderLocked(view, "")
 		resp := map[string]any{
 			"ok":                  true,
 			"gacha_gen":           gs.GachaGen,
@@ -708,15 +1097,22 @@ func (gs *GameState) handleOfflineGachaAPI(w http.ResponseWriter, r *http.Reques
 func (gs *GameState) handleConsoleGachaAPI(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/console/api/gacha/catalog":
+		view := gs.getGachaOverlayView()
+
 		gs.mu.RLock()
 		lang := gs.langKey(gs.Cfg.Language)
 		var pools []GachaIndexPool
 		var versions []GachaVersionEntry
 		var chars map[string]GachaCharNames
 		if gs.GachaIdx != nil {
-			pools = gs.GachaIdx.Pools
 			versions = gs.GachaIdx.Versions
-			chars = gs.GachaIdx.Chars
+			if view != nil {
+				pools = view.catalogPools
+				chars = view.catalogChars
+			} else {
+				pools = gs.GachaIdx.Pools
+				chars = gs.GachaIdx.Chars
+			}
 		}
 		if pools == nil {
 			pools = []GachaIndexPool{}
@@ -765,12 +1161,14 @@ func (gs *GameState) handleConsoleGachaAPI(w http.ResponseWriter, r *http.Reques
 		_ = json.Unmarshal(b, &req)
 		_, hasPinned := rawBody["pinned_ids"]
 
+		view := gs.getGachaOverlayView()
+
 		gs.mu.Lock()
 		if req.Reset {
 			gs.Cfg.GachaFilterCategory = ""
 			gs.Cfg.GachaFilterVersion = ""
 			gs.Cfg.GachaFilterQuery = ""
-			gs.Cfg.GachaSort = "default"
+			gs.Cfg.GachaSort = "newest"
 		} else {
 			if req.Cat != nil {
 				gs.Cfg.GachaFilterCategory = normalizeGachaCat(*req.Cat)
@@ -798,7 +1196,7 @@ func (gs *GameState) handleConsoleGachaAPI(w http.ResponseWriter, r *http.Reques
 		}
 		gs.bumpGachaGenLocked()
 		_ = gs.saveConfigLocked()
-		activeIDs, isFiltered, fallbackUnfiltered := gs.activeGachaOrderLocked(gs.Cfg.GachaJumpTargetID)
+		activeIDs, isFiltered, fallbackUnfiltered := gs.activeGachaOrderLocked(view, gs.Cfg.GachaJumpTargetID)
 		prefs := map[string]any{
 			"cat":            normalizeGachaCat(gs.Cfg.GachaFilterCategory),
 			"ver":            normalizeGachaVer(gs.Cfg.GachaFilterVersion),

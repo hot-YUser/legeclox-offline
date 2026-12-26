@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PW = b"ajR%Lv3x-_6W$c@E"
-DEFAULT_RELEASE_VERSION = "6.0.4"
+DEFAULT_RELEASE_VERSION = "6.0.5"
 EXPECTED_ASSET_TAG = "v6.0-assets"
 
 
@@ -1142,7 +1142,7 @@ def verify_windows_fast(release_version: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.4)")
+    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.5)")
     ap.add_argument("--archive-dir", default=None, help="Optional archive directory for live HTTP test")
     ap.add_argument("--skip-apks", action="store_true")
     ap.add_argument(

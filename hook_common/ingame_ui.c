@@ -2813,12 +2813,12 @@ static int g_in_gch_uc = 0;
 
 static char g_gch_cat[16] = "";
 static char g_gch_ver[16] = "";
-static char g_gch_sort[16] = "default";
+static char g_gch_sort[16] = "newest";
 static char g_gch_q[128] = "";
 
 static char g_gch_saved_cat[16] = "";
 static char g_gch_saved_ver[16] = "";
-static char g_gch_saved_sort[16] = "default";
+static char g_gch_saved_sort[16] = "newest";
 static char g_gch_saved_q[128] = "";
 static char g_gch_jump_target[48] = "";
 
@@ -3075,7 +3075,7 @@ static void parse_gacha_state_json(const char* buf, int update_ui_filters, int p
     json_get_str(buf, "saved_ver",  g_gch_saved_ver,  sizeof(g_gch_saved_ver));
     json_get_str(buf, "saved_sort", g_gch_saved_sort, sizeof(g_gch_saved_sort));
     json_get_str(buf, "saved_q",    g_gch_saved_q,    sizeof(g_gch_saved_q));
-    if (g_gch_saved_sort[0] == '\0') snprintf(g_gch_saved_sort, sizeof(g_gch_saved_sort), "default");
+    if (g_gch_saved_sort[0] == '\0') snprintf(g_gch_saved_sort, sizeof(g_gch_saved_sort), "newest");
 
     if (update_ui_filters) {
         snprintf(g_gch_cat,  sizeof(g_gch_cat),  "%s", g_gch_saved_cat);
@@ -3244,7 +3244,7 @@ static void gacha_post_apply(int do_reset) {
             if (do_reset) {
                 g_gch_cat[0] = '\0';
                 g_gch_ver[0] = '\0';
-                snprintf(g_gch_sort, sizeof(g_gch_sort), "default");
+                snprintf(g_gch_sort, sizeof(g_gch_sort), "newest");
                 g_gch_q[0] = '\0';
             }
             g_gch_is_filtered = json_get_bool(s, "is_filtered", 0);
@@ -4600,10 +4600,10 @@ static void dispatch_injected_click(int action, int arg) {
     case ACT_GCH_CYCLE_SORT: {
         void* owner = g_cur_gacha_beh;
         void* owner_cptr = g_cur_gacha_cptr;
-        if (strcmp(g_gch_sort, "default") == 0)      snprintf(g_gch_sort, sizeof(g_gch_sort), "newest");
-        else if (strcmp(g_gch_sort, "newest") == 0)  snprintf(g_gch_sort, sizeof(g_gch_sort), "oldest");
+        if (strcmp(g_gch_sort, "newest") == 0)       snprintf(g_gch_sort, sizeof(g_gch_sort), "oldest");
         else if (strcmp(g_gch_sort, "oldest") == 0)  snprintf(g_gch_sort, sizeof(g_gch_sort), "pinned");
-        else                                         snprintf(g_gch_sort, sizeof(g_gch_sort), "default");
+        else if (strcmp(g_gch_sort, "pinned") == 0)  snprintf(g_gch_sort, sizeof(g_gch_sort), "default");
+        else                                         snprintf(g_gch_sort, sizeof(g_gch_sort), "newest");
         g_gch_page = 1;
         g_gch_ver_picker_mode = 0;
         gacha_sync_state(0, 1, 0);

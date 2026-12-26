@@ -58,12 +58,12 @@ python3 tools/extract_api_schema.py --out out/api_catalog.json
 `tools/build_windows.py` 會在 Go 建置階段加上 `-trimpath`，並在 C 編譯階段加上 `-ffile-prefix-map` 與 `-fmacro-prefix-map`，確保輸出二進位不夾帶本機建置路徑。
 
 ```bash
-python3 tools/build_windows.py --release-version 6.0.4
+python3 tools/build_windows.py --release-version 6.0.5
 ```
 
 產物位於 `out/`：
 
-- `out/windows_v6.0.4/`：執行期工作目錄
+- `out/windows_v6.0.5/`：執行期工作目錄
 - `out/legeclo-win64-portable.zip`：免安裝版壓縮包
 - `out/legeclo-win64-setup.exe`：Inno Setup 6 安裝程式
 
@@ -74,7 +74,7 @@ python3 tools/build_windows.py --release-version 6.0.4
 ```bash
 LEGECLO_KEYSTORE_PATH=/path/to/release.jks \
 LEGECLO_KEYSTORE_PASS_FILE=/path/to/keystore.pass \
-python3 tools/build_apk.py --release-version 6.0.4 --version-code 186004
+python3 tools/build_apk.py --release-version 6.0.5 --version-code 186005
 ```
 
 產物位於 `out/`：
@@ -86,14 +86,14 @@ python3 tools/build_apk.py --release-version 6.0.4 --version-code 186004
 
 ```bash
 # 快速發版（x.y.z 修補版 .z）：建置 APK 可加 --fast（或未改 android_console 時加 --skip-gradle），僅驗關鍵產物、版號、簽章、權限與隱私閘門
-python3 tools/verify_release.py --release-version 6.0.4 --fast
+python3 tools/verify_release.py --release-version 6.0.5 --fast
 
 # 完整驗證（升級 .y 版本或調整 Master／翻譯層／資源包時執行全部 7 項回歸）
-python3 tools/verify_release.py --release-version 6.0.4
+python3 tools/verify_release.py --release-version 6.0.5
 
 # 產出主程式 SHA256SUMS.txt 與繁體中文 Release Notes 草稿
-python3 tools/prepare_release.py --release-version 6.0.4 --out-dir out
+python3 tools/prepare_release.py --release-version 6.0.5 --out-dir out
 
 # 若同時備妥 22 包 .lcpack，可一併驗證並產出 SHA256SUMS-assets.txt
-python3 tools/prepare_release.py --release-version 6.0.4 --assets-dir /path/to/lcpacks --out-dir out
+python3 tools/prepare_release.py --release-version 6.0.5 --assets-dir /path/to/lcpacks --out-dir out
 ```

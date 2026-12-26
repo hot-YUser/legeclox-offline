@@ -277,7 +277,7 @@ def _render_release_notes(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Prepare release checksums, preflight checks, and release notes draft.")
-    ap.add_argument("--release-version", default="6.0.4", help="Release version (default: 6.0.4)")
+    ap.add_argument("--release-version", default="6.0.5", help="Release version (default: 6.0.5)")
     ap.add_argument("--assets-dir", default=None, help="Optional directory containing the 22 .lcpack files")
     ap.add_argument("--out-dir", default="out", help="Directory containing release artifacts (default: out)")
     ap.add_argument("--notes-out", default=None, help="Output path for Release Notes markdown draft")
