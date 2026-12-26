@@ -1120,14 +1120,49 @@ def verify_security_and_privacy_gate(release_version: str, skip_apks: bool = Fal
     print(f"  PASS: {scanned} binary artifact(s) clean (0 local path/PII leaks), asset_tag == {EXPECTED_ASSET_TAG}")
 
 
+def verify_windows_fast(release_version: str):
+    print("[fast 1/3] Verifying Windows release deliverables & hook version...")
+    win_dir = REPO / "out" / f"windows_v{release_version}"
+    src_dll = REPO / "windows_hook" / "version.dll"
+    out_dll = win_dir / "version.dll"
+    out_exe = win_dir / "offline" / "LegecloOffline.exe"
+    portable_zip = REPO / "out" / "legeclo-win64-portable.zip"
+    setup_exe = REPO / "out" / "legeclo-win64-setup.exe"
+    for p in (src_dll, out_dll, out_exe):
+        assert p.is_file() and p.stat().st_size > 0, f"Missing/empty Windows binary: {p}"
+    for p in (portable_zip, setup_exe):
+        assert p.is_file() and p.stat().st_size > 50_000_000, f"Missing/invalid Windows release artifact: {p}"
+    _assert_hook_binary_version("windows_hook/version.dll", src_dll.read_bytes(), release_version)
+    _assert_hook_binary_version(f"out/windows_v{release_version}/version.dll", out_dll.read_bytes(), release_version)
+    print(
+        f"  PASS: Windows v{release_version} deliverables ready "
+        f"(portable={portable_zip.stat().st_size:,} B, setup={setup_exe.stat().st_size:,} B)"
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.4)")
     ap.add_argument("--archive-dir", default=None, help="Optional archive directory for live HTTP test")
     ap.add_argument("--skip-apks", action="store_true")
+    ap.add_argument(
+        "--fast",
+        action="store_true",
+        help="Patch release (.z) fast gate: verify deliverables, hook versions, APK signing/permissions, and binary privacy only",
+    )
     args = ap.parse_args()
 
     release_version = args.release_version.strip()
+    if args.fast:
+        verify_windows_fast(release_version)
+        if not args.skip_apks:
+            verify_apks(release_version)
+        else:
+            print("[fast 2/3] Skipped APK checks (--skip-apks)")
+        verify_security_and_privacy_gate(release_version, skip_apks=args.skip_apks)
+        print("\nFAST RELEASE GATE PASSED!")
+        return
+
     archive_dir = _resolve_archive_dir(args.archive_dir)
 
     verify_masters()

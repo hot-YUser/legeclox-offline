@@ -327,8 +327,10 @@ def _gradle_cmd_lines(
     console_win: str,
     release_version: str,
     version_code: int,
+    fast: bool = False,
 ) -> list[str]:
     jdk_home_slash = jdk_home.replace("\\", "/")
+    tasks = "assembleRelease --no-daemon" if fast else "detekt testDebugUnitTest assembleRelease --no-daemon"
     return [
         f'set "JAVA_HOME={jdk_home}"',
         f'set "ANDROID_HOME={sdk_win}"',
@@ -337,7 +339,7 @@ def _gradle_cmd_lines(
         (
             f'call "{gradle_bat}" "-Dorg.gradle.java.home={jdk_home_slash}" '
             f'-PlegecloVersionName={release_version} -PlegecloVersionCode={version_code} '
-            "detekt testDebugUnitTest assembleRelease --no-daemon"
+            f"{tasks}"
         ),
     ]
 
@@ -346,15 +348,16 @@ def build_android_console_apk(
     skip_gradle: bool = False,
     release_version: str = DEFAULT_RELEASE_VERSION,
     version_code: int = DEFAULT_VERSION_CODE,
+    fast: bool = False,
 ) -> Path:
-    """Run Phase 4 Gradle gate (detekt + Konsist tests + R8 release APK) for android_console/."""
+    """Run Gradle build for android_console/ (full detekt+tests+release by default; assembleRelease only with --fast)."""
     if not skip_gradle:
         gradle_bat = _find_win_gradle_bat()
         jdk_home = _find_win_jdk_home()
         sdk_win = to_win_path(ANDROID_SDK)
         console_win = to_win_path(CONSOLE_DIR)
         _run_win_cmd_script(
-            _gradle_cmd_lines(gradle_bat, jdk_home, sdk_win, console_win, release_version, version_code),
+            _gradle_cmd_lines(gradle_bat, jdk_home, sdk_win, console_win, release_version, version_code, fast=fast),
             timeout=300,
         )
     if not CONSOLE_RELEASE_APK.is_file():
@@ -1006,6 +1009,7 @@ def main():
     parser.add_argument("--version-code", type=int, default=DEFAULT_VERSION_CODE, help="Android versionCode (default: 186004)")
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--skip-gradle", action="store_true", help="Reuse existing android_console release APK")
+    parser.add_argument("--fast", action="store_true", help="Patch release fast lane: Gradle assembleRelease only (skip detekt & unit tests)")
     args = parser.parse_args()
 
     release_version = args.release_version.strip()
@@ -1022,6 +1026,7 @@ def main():
         skip_gradle=args.skip_gradle,
         release_version=release_version,
         version_code=version_code,
+        fast=args.fast,
     )
 
     base_dir = WORK_ROOT / "base"

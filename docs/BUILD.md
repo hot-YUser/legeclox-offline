@@ -85,7 +85,10 @@ python3 tools/build_apk.py --release-version 6.0.4 --version-code 186004
 ## 發行驗證與雜湊產出
 
 ```bash
-# 執行 7 項回歸、產物完整性與隱私閘門驗證
+# 快速發版（x.y.z 修補版 .z）：建置 APK 可加 --fast（或未改 android_console 時加 --skip-gradle），僅驗關鍵產物、版號、簽章、權限與隱私閘門
+python3 tools/verify_release.py --release-version 6.0.4 --fast
+
+# 完整驗證（升級 .y 版本或調整 Master／翻譯層／資源包時執行全部 7 項回歸）
 python3 tools/verify_release.py --release-version 6.0.4
 
 # 產出主程式 SHA256SUMS.txt 與繁體中文 Release Notes 草稿
