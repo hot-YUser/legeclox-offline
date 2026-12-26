@@ -54,7 +54,7 @@ LANG_SLOT_INDEX = {
 #   table_rel_path -> (key_columns_tuple, text_columns_tuple)
 # Tables NOT listed here are pure numeric/logic/ID tables and remain 100% JP 5.1.0 untouched.
 TABLE_RULES = {
-    "AbyssalMaze/AbyssalMaze.csv": (("AbyssalMazeId",), ("RewardObtainmentText",)),
+    "AbyssalMaze/AbyssalMaze.csv": (("AbyssalMazeId",), ("SpecialBoostedDescription", "RewardObtainmentText")),
     "AbyssalMaze/BuffEffectCategory.csv": (("BuffEffectCategoryGroupId",), ("BuffEffectCategoryText",)),
     "AbyssalMaze/TenmeiBuff.csv": (("SeasonId",), ("DisplayText",)),
     "BattleCommon/Terrain.csv": (("Id",), ("Name",)),
@@ -62,7 +62,8 @@ TABLE_RULES = {
     "BattleCondition/LoseCondition.csv": (("BattleID", "Index"), ("Explanation",)),
     "BattleCondition/TrialCondition.csv": (("BattleID", "Index"), ("Explanation",)),
     "BattleCondition/WinCondition.csv": (("BattleID", "Index"), ("Explanation",)),
-    "BoardGame/BoardGameCampaign.csv": (("CampaignId",), ("Description",)),
+    "BoardGame/BoardGameCampaign.csv": (("CampaignId",), ("Name", "Description")),
+    "BoardGame/BoardGameData.csv": (("BoardGameId",), ("BoardGameName",)),
     "BoardGame/BoardGameEventData.csv": (("InvokedEventId",), ("Name", "Text")),
     "Character/Character.csv": (("CharacterID",), ("CharacterName", "Explanation")),
     "Character/CharacterProfileText.csv": (("CharacterID", "Index"), ("ProfileText",)),
@@ -76,6 +77,7 @@ TABLE_RULES = {
     "EquipmentEnchant/Enchant.csv": (("EnchantID",), ("Name",)),
     "Event/Event.csv": (("EventId",), ("EventName",)),
     "Event/ReEventGroup.csv": (("EventId",), ("ReleaseDateText", "Summary", "ReleaseGroupDateText")),
+    "FooterCategoryNotice/FooterCategoryNotice.csv": (("Id",), ("Text",)),
     "ForceType/ForceType.csv": (("ForceType",), ("Name", "Description")),
     "ForceType/SupportType.csv": (("SupportType",), ("Name", "Description")),
     "ForceType/TenmeiType.csv": (("TenmeiType",), ("Name", "Description")),
@@ -101,7 +103,7 @@ TABLE_RULES = {
     "OracleLiberator/OracleAdmission.csv": (("OracleAdmissionID",), ("OracleAdmissionText",)),
     "OracleLiberator/OracleBattleEffect.csv": (("OracleBattleEffectID",), ("OracleBattleEffectText",)),
     "OracleLiberator/OracleEffectGroup.csv": (("OracleEffectID",), ("OracleText",)),
-    "Quest/Album.csv": (("QuestId",), ("Title", "Summary")),
+    "Quest/Album.csv": (("QuestId",), ("SctionId", "Title", "Summary")),
     "Quest/ClassChallengeQuest.csv": (("QuestId",), ("Name",)),
     "Quest/EventQuest.csv": (("QuestId",), ("Name",)),
     "Quest/GuildQuest.csv": (("QuestId",), ("Name",)),
@@ -127,6 +129,7 @@ TABLE_RULES = {
     "ReleaseTagCondition/EngageCondition.csv": (("EngageCondition", "ReleaseType", "ReleaseTag"), ("ReleaseConditionText",)),
     "ReleaseTagCondition/FavoriteCondition.csv": (("FavoriteCondition", "DefaultUnitType", "Rarity", "Lv"), ("ReleaseConditionText",)),
     "ReleaseTagCondition/LvUpCondition.csv": (("LvUpCondition", "Lv", "ReleaseType", "ReleaseTag"), ("ReleaseConditionText",)),
+    "Service/Service.csv": (("ServiceId",), ("Name", "Description")),
     "Shop/ServiceTable.csv": (("ServiceId",), ("Name", "Description")),
     "ShopStone/ShopProductList.csv": (("GoodsId",), ("GoodsName", "GoodsDescription")),
     "ShopStone/StoneServiceTable.csv": (("ServiceId",), ("Name", "Description")),

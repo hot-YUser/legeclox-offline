@@ -1065,7 +1065,7 @@ type masterTableRule struct {
 }
 
 var masterTableRules = map[string]masterTableRule{
-	"AbyssalMaze/AbyssalMaze.csv":                         {[]string{"AbyssalMazeId"}, []string{"RewardObtainmentText"}},
+	"AbyssalMaze/AbyssalMaze.csv":                         {[]string{"AbyssalMazeId"}, []string{"SpecialBoostedDescription", "RewardObtainmentText"}},
 	"AbyssalMaze/BuffEffectCategory.csv":                  {[]string{"BuffEffectCategoryGroupId"}, []string{"BuffEffectCategoryText"}},
 	"AbyssalMaze/TenmeiBuff.csv":                          {[]string{"SeasonId"}, []string{"DisplayText"}},
 	"BattleCommon/Terrain.csv":                            {[]string{"Id"}, []string{"Name"}},
@@ -1073,7 +1073,8 @@ var masterTableRules = map[string]masterTableRule{
 	"BattleCondition/LoseCondition.csv":                   {[]string{"BattleID", "Index"}, []string{"Explanation"}},
 	"BattleCondition/TrialCondition.csv":                  {[]string{"BattleID", "Index"}, []string{"Explanation"}},
 	"BattleCondition/WinCondition.csv":                    {[]string{"BattleID", "Index"}, []string{"Explanation"}},
-	"BoardGame/BoardGameCampaign.csv":                     {[]string{"CampaignId"}, []string{"Description"}},
+	"BoardGame/BoardGameCampaign.csv":                     {[]string{"CampaignId"}, []string{"Name", "Description"}},
+	"BoardGame/BoardGameData.csv":                         {[]string{"BoardGameId"}, []string{"BoardGameName"}},
 	"BoardGame/BoardGameEventData.csv":                    {[]string{"InvokedEventId"}, []string{"Name", "Text"}},
 	"Character/Character.csv":                             {[]string{"CharacterID"}, []string{"CharacterName", "Explanation"}},
 	"Character/CharacterProfileText.csv":                  {[]string{"CharacterID", "Index"}, []string{"ProfileText"}},
@@ -1087,6 +1088,7 @@ var masterTableRules = map[string]masterTableRule{
 	"EquipmentEnchant/Enchant.csv":                        {[]string{"EnchantID"}, []string{"Name"}},
 	"Event/Event.csv":                                     {[]string{"EventId"}, []string{"EventName"}},
 	"Event/ReEventGroup.csv":                              {[]string{"EventId"}, []string{"ReleaseDateText", "Summary", "ReleaseGroupDateText"}},
+	"FooterCategoryNotice/FooterCategoryNotice.csv":       {[]string{"Id"}, []string{"Text"}},
 	"ForceType/ForceType.csv":                             {[]string{"ForceType"}, []string{"Name", "Description"}},
 	"ForceType/SupportType.csv":                           {[]string{"SupportType"}, []string{"Name", "Description"}},
 	"ForceType/TenmeiType.csv":                            {[]string{"TenmeiType"}, []string{"Name", "Description"}},
@@ -1112,7 +1114,7 @@ var masterTableRules = map[string]masterTableRule{
 	"OracleLiberator/OracleAdmission.csv":                 {[]string{"OracleAdmissionID"}, []string{"OracleAdmissionText"}},
 	"OracleLiberator/OracleBattleEffect.csv":              {[]string{"OracleBattleEffectID"}, []string{"OracleBattleEffectText"}},
 	"OracleLiberator/OracleEffectGroup.csv":               {[]string{"OracleEffectID"}, []string{"OracleText"}},
-	"Quest/Album.csv":                                     {[]string{"QuestId"}, []string{"Title", "Summary"}},
+	"Quest/Album.csv":                                     {[]string{"QuestId"}, []string{"SctionId", "Title", "Summary"}},
 	"Quest/ClassChallengeQuest.csv":                       {[]string{"QuestId"}, []string{"Name"}},
 	"Quest/EventQuest.csv":                                {[]string{"QuestId"}, []string{"Name"}},
 	"Quest/GuildQuest.csv":                                {[]string{"QuestId"}, []string{"Name"}},
@@ -1138,6 +1140,7 @@ var masterTableRules = map[string]masterTableRule{
 	"ReleaseTagCondition/EngageCondition.csv":             {[]string{"EngageCondition", "ReleaseType", "ReleaseTag"}, []string{"ReleaseConditionText"}},
 	"ReleaseTagCondition/FavoriteCondition.csv":           {[]string{"FavoriteCondition", "DefaultUnitType", "Rarity", "Lv"}, []string{"ReleaseConditionText"}},
 	"ReleaseTagCondition/LvUpCondition.csv":               {[]string{"LvUpCondition", "Lv", "ReleaseType", "ReleaseTag"}, []string{"ReleaseConditionText"}},
+	"Service/Service.csv":                                 {[]string{"ServiceId"}, []string{"Name", "Description"}},
 	"Shop/ServiceTable.csv":                               {[]string{"ServiceId"}, []string{"Name", "Description"}},
 	"ShopStone/ShopProductList.csv":                       {[]string{"GoodsId"}, []string{"GoodsName", "GoodsDescription"}},
 	"ShopStone/StoneServiceTable.csv":                     {[]string{"ServiceId"}, []string{"Name", "Description"}},
@@ -1224,8 +1227,11 @@ var shortNameCols = map[string]bool{
 	"GoodsName":                true,
 	"PeriodText":               true,
 	"BannerText":               true,
-	"ReleaseDateText":          true,
-	"ReleaseGroupDateText":     true,
+	"ReleaseDateText":           true,
+	"ReleaseGroupDateText":      true,
+	"SctionId":                  true,
+	"SpecialBoostedDescription": true,
+	"BoardGameName":             true,
 }
 
 // ClassifyMasterAIMarker returns the AI badge style for a Master CSV cell.
@@ -1254,6 +1260,9 @@ func ClassifyMasterAIMarker(csvRel, colName, skillSettingType string, source Ove
 		return MarkNone
 	}
 	if shortNameCols[colName] {
+		return MarkNone
+	}
+	if rel == "FooterCategoryNotice/FooterCategoryNotice.csv" && colName == "Text" {
 		return MarkNone
 	}
 	if (rel == "Engage/EngageSkill.csv" || rel == "EngageSkill/EngageSkill.csv") && colName == "EffectDescription" {
