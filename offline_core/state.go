@@ -33,7 +33,26 @@ const (
 	ReleaseVersion = "6.0.1"
 	// DefaultCommunityTransURL points to the public rolling community zh-TW translation pack release.
 	DefaultCommunityTransURL = "https://github.com/hot-YUser/legeclox-translations/releases/download/community-latest/community_zh_tw.lctrans.gz"
+	// DefaultCommunityTransURLEn points to the public rolling community en translation pack release.
+	DefaultCommunityTransURLEn = "https://github.com/hot-YUser/legeclox-translations/releases/download/community-latest/community_en.lctrans.gz"
 )
+
+// DefaultCommunityTransURLForLang returns the built-in community translation pack URL for lang ("zh-TW" or "en"), or "" otherwise.
+func DefaultCommunityTransURLForLang(lang string) string {
+	switch normalizeLang(lang) {
+	case "zh-TW":
+		return DefaultCommunityTransURL
+	case "en":
+		return DefaultCommunityTransURLEn
+	default:
+		return ""
+	}
+}
+
+func isDefaultCommunityTransURL(u string) bool {
+	t := strings.TrimSpace(u)
+	return t == DefaultCommunityTransURL || t == DefaultCommunityTransURLEn
+}
 
 type Config struct {
 	Language            string   `json:"language"`                        // "ja", "zh-TW", "en"
@@ -53,7 +72,7 @@ type Config struct {
 	GachaPinnedIDs           []string `json:"gacha_pinned_ids,omitempty"`            // ordered pinned gacha_group_id list
 	GachaJumpTargetID        string   `json:"gacha_jump_target_id,omitempty"`        // one-shot jump target set by console, consumed on entering Gacha page
 	TranslationMode          string   `json:"translation_mode,omitempty"`            // "", "official", "community", "ai"
-	CommunityTransURL        string   `json:"community_trans_url"`                   // remote URL for community_<lang>.lctrans.gz (empty when cleared or non-zh-TW)
+	CommunityTransURL        string   `json:"community_trans_url"`                   // remote URL for community_<lang>.lctrans.gz (empty when cleared or ja)
 	CommunityTransURLCleared bool     `json:"community_trans_url_cleared,omitempty"` // true when user explicitly cleared community_trans_url
 }
 
@@ -66,10 +85,7 @@ func DefaultConfig(sysLang, sysConsoleLang string) Config {
 	if norm := normalizeConsoleLang(sysConsoleLang); norm != "" && sysConsoleLang != "" {
 		cl = "auto"
 	}
-	commURL := ""
-	if gl == "zh-TW" {
-		commURL = DefaultCommunityTransURL
-	}
+	commURL := DefaultCommunityTransURLForLang(gl)
 	return Config{
 		Language:            gl,
 		ConsoleLang:         cl,
@@ -398,8 +414,10 @@ func NewGameState(opts Options) (*GameState, error) {
 		_ = json.Unmarshal(b, &gs.Cfg)
 		gs.Cfg.Language = gs.langKey(gs.Cfg.Language)
 		gs.Cfg.CommunityTransURL = strings.TrimSpace(gs.Cfg.CommunityTransURL)
-		if gs.Cfg.Language == "zh-TW" && gs.Cfg.CommunityTransURL == "" && !gs.Cfg.CommunityTransURLCleared {
-			gs.Cfg.CommunityTransURL = DefaultCommunityTransURL
+		if defURL := DefaultCommunityTransURLForLang(gs.Cfg.Language); defURL != "" && !gs.Cfg.CommunityTransURLCleared {
+			if gs.Cfg.CommunityTransURL == "" || isDefaultCommunityTransURL(gs.Cfg.CommunityTransURL) {
+				gs.Cfg.CommunityTransURL = defURL
+			}
 		}
 		if gs.Cfg.SaveMode != "fresh" && gs.Cfg.SaveMode != "part1_clear" {
 			gs.Cfg.SaveMode = "full_max"

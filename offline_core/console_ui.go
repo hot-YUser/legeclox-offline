@@ -2139,6 +2139,10 @@ async function cancelDownload(){
 
 async function saveConfig(patch){
   const cur = Object.assign({}, ST ? ST.config : {}, patch);
+  if (!Object.prototype.hasOwnProperty.call(patch, 'community_trans_url')) {
+    delete cur.community_trans_url;
+    delete cur.community_trans_url_cleared;
+  }
   const {status, data, networkError} = await apiPost('/console/api/config', cur);
   if (status === 200){
     snack(t('msg_saved'));

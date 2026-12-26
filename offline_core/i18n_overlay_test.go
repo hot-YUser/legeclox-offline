@@ -1022,8 +1022,8 @@ func TestConsoleTranslationsAPIsAndLayerGuard(t *testing.T) {
 	if got := DefaultConfig("ja", "ja").CommunityTransURL; got != "" {
 		t.Fatalf("DefaultConfig(ja) CommunityTransURL=%q, want empty", got)
 	}
-	if got := DefaultConfig("en", "en").CommunityTransURL; got != "" {
-		t.Fatalf("DefaultConfig(en) CommunityTransURL=%q, want empty", got)
+	if got := DefaultConfig("en", "en").CommunityTransURL; got != DefaultCommunityTransURLEn {
+		t.Fatalf("DefaultConfig(en) CommunityTransURL=%q, want %q", got, DefaultCommunityTransURLEn)
 	}
 
 	// 2. POST /console/api/translations/sync with explicitly cleared URL -> 400 COMMUNITY_URL_NOT_CONFIGURED
@@ -1295,5 +1295,346 @@ with zipfile.ZipFile(sys.argv[1], "r") as zf:
 		if len(pAI.Scenarios) == 0 || len(pComm.Scenarios) == 0 {
 			t.Fatalf("smoke packs missing scenario entries")
 		}
+	}
+}
+
+func TestEnglishCommunityTransURLSwitchAndClear(t *testing.T) {
+	if got := DefaultCommunityTransURLForLang("zh-TW"); got != DefaultCommunityTransURL {
+		t.Fatalf("DefaultCommunityTransURLForLang(zh-TW)=%q, want %q", got, DefaultCommunityTransURL)
+	}
+	if got := DefaultCommunityTransURLForLang("en"); got != DefaultCommunityTransURLEn {
+		t.Fatalf("DefaultCommunityTransURLForLang(en)=%q, want %q", got, DefaultCommunityTransURLEn)
+	}
+	if got := DefaultCommunityTransURLForLang("ja"); got != "" {
+		t.Fatalf("DefaultCommunityTransURLForLang(ja)=%q, want empty", got)
+	}
+	if got := DefaultConfig("en", "en").CommunityTransURL; got != DefaultCommunityTransURLEn {
+		t.Fatalf("DefaultConfig(en) CommunityTransURL=%q, want %q", got, DefaultCommunityTransURLEn)
+	}
+
+	gs, coreDir, saveDir := makeMinimalOverlayWorkspace(t, "zh-TW")
+	h := gs.NewHandler()
+
+	// 1. zh-TW (default URL) -> en switches to DefaultCommunityTransURLEn even if caller sends old default URL
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config",
+		strings.NewReader(`{"language":"en","community_trans_url":"`+DefaultCommunityTransURL+`"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("switch zh-TW->en failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if gs.Cfg.CommunityTransURL != DefaultCommunityTransURLEn {
+		t.Fatalf("expected DefaultCommunityTransURLEn after zh-TW->en, got %q", gs.Cfg.CommunityTransURL)
+	}
+
+	// 2. en -> zh-TW switches back to DefaultCommunityTransURL when only language is sent
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config",
+		strings.NewReader(`{"language":"zh-TW"}`)))
+	if rec.Code != http.StatusOK || gs.Cfg.CommunityTransURL != DefaultCommunityTransURL {
+		t.Fatalf("expected DefaultCommunityTransURL after en->zh-TW, code=%d url=%q", rec.Code, gs.Cfg.CommunityTransURL)
+	}
+
+	// 3. Reload config.json with language="en" and old default zh-TW URL -> auto-updates to DefaultCommunityTransURLEn
+	_ = gs.Close()
+	cfgPath := filepath.Join(saveDir, "config.json")
+	staleCfg := `{"language":"en","community_trans_url":"` + DefaultCommunityTransURL + `","translation_mode":"ai"}`
+	if err := os.WriteFile(cfgPath, []byte(staleCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gs2, err := NewGameState(Options{
+		Platform:       "winr",
+		Port:           18590,
+		CoreDataSource: coreDir,
+		SaveDir:        saveDir,
+		SysGameLang:    "en",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gs2.Close()
+	if gs2.Cfg.CommunityTransURL != DefaultCommunityTransURLEn {
+		t.Fatalf("expected stale zh-TW default URL to update to EN default on load, got %q", gs2.Cfg.CommunityTransURL)
+	}
+	h2 := gs2.NewHandler()
+
+	// 4. Custom URL is preserved across en <-> zh-TW switches
+	customURL := "https://example.com/my_custom_pack.lctrans.gz"
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/config",
+		strings.NewReader(`{"community_trans_url":"`+customURL+`"}`)))
+	if rec.Code != http.StatusOK || gs2.Cfg.CommunityTransURL != customURL {
+		t.Fatalf("custom URL set failed: %d %q", rec.Code, gs2.Cfg.CommunityTransURL)
+	}
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config",
+		strings.NewReader(`{"language":"zh-TW"}`)))
+	if rec.Code != http.StatusOK || gs2.Cfg.CommunityTransURL != customURL {
+		t.Fatalf("custom URL overwritten on en->zh-TW: code=%d url=%q", rec.Code, gs2.Cfg.CommunityTransURL)
+	}
+
+	// 5. Explicit clear is NOT refilled when switching zh-TW -> en
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/config",
+		strings.NewReader(`{"community_trans_url":""}`)))
+	if rec.Code != http.StatusOK || !gs2.Cfg.CommunityTransURLCleared || gs2.Cfg.CommunityTransURL != "" {
+		t.Fatalf("clear failed: code=%d url=%q cleared=%v", rec.Code, gs2.Cfg.CommunityTransURL, gs2.Cfg.CommunityTransURLCleared)
+	}
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config",
+		strings.NewReader(`{"language":"en"}`)))
+	if rec.Code != http.StatusOK || gs2.Cfg.CommunityTransURL != "" || !gs2.Cfg.CommunityTransURLCleared {
+		t.Fatalf("cleared URL was refilled on zh-TW->en: code=%d url=%q cleared=%v", rec.Code, gs2.Cfg.CommunityTransURL, gs2.Cfg.CommunityTransURLCleared)
+	}
+
+	// 6. Full-config POST from ja with carried-over empty community_trans_url must auto-fill (not mark cleared)
+	for _, tc := range []struct {
+		target string
+		want   string
+	}{
+		{"en", DefaultCommunityTransURLEn},
+		{"zh-TW", DefaultCommunityTransURL},
+	} {
+		gsJA, _, _ := makeMinimalOverlayWorkspace(t, "ja")
+		hJA := gsJA.NewHandler()
+		rec = httptest.NewRecorder()
+		hJA.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config",
+			strings.NewReader(`{"language":"`+tc.target+`","community_trans_url":""}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ja->%s full POST failed: %d %s", tc.target, rec.Code, rec.Body.String())
+		}
+		if gsJA.Cfg.CommunityTransURL != tc.want || gsJA.Cfg.CommunityTransURLCleared {
+			t.Fatalf("ja->%s full POST with empty URL must auto-fill: url=%q want=%q cleared=%v",
+				tc.target, gsJA.Cfg.CommunityTransURL, tc.want, gsJA.Cfg.CommunityTransURLCleared)
+		}
+
+		// Explicitly clearing non-empty URL via /console/api/config MUST set CommunityTransURLCleared=true and stay empty
+		rec = httptest.NewRecorder()
+		hJA.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config",
+			strings.NewReader(`{"language":"`+tc.target+`","community_trans_url":""}`)))
+		if rec.Code != http.StatusOK || gsJA.Cfg.CommunityTransURL != "" || !gsJA.Cfg.CommunityTransURLCleared {
+			t.Fatalf("explicit clear on %s via /console/api/config failed: code=%d url=%q cleared=%v",
+				tc.target, rec.Code, gsJA.Cfg.CommunityTransURL, gsJA.Cfg.CommunityTransURLCleared)
+		}
+
+		// Returning to ja and switching back with empty URL must preserve CommunityTransURLCleared=true
+		rec = httptest.NewRecorder()
+		hJA.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config",
+			strings.NewReader(`{"language":"ja","community_trans_url":""}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("switch back to ja failed: %d %s", rec.Code, rec.Body.String())
+		}
+		rec = httptest.NewRecorder()
+		hJA.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/config",
+			strings.NewReader(`{"language":"`+tc.target+`","community_trans_url":""}`)))
+		if rec.Code != http.StatusOK || gsJA.Cfg.CommunityTransURL != "" || !gsJA.Cfg.CommunityTransURLCleared {
+			t.Fatalf("previously cleared URL was refilled on ja->%s: code=%d url=%q cleared=%v",
+				tc.target, rec.Code, gsJA.Cfg.CommunityTransURL, gsJA.Cfg.CommunityTransURLCleared)
+		}
+		_ = gsJA.Close()
+	}
+
+	// 7. Sanity check embedded console UI strips unchanged community_trans_url in saveConfig
+	recUI := httptest.NewRecorder()
+	h2.ServeHTTP(recUI, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18590/", nil))
+	if recUI.Code != http.StatusOK || !strings.Contains(recUI.Body.String(), "delete cur.community_trans_url;") {
+		t.Fatalf("console UI saveConfig missing delete cur.community_trans_url guard (code=%d)", recUI.Code)
+	}
+}
+
+func TestEnglishSingleFileImportAndCommunityOnlyStatus(t *testing.T) {
+	gs, coreDir, saveDir := makeMinimalOverlayWorkspace(t, "en")
+
+	// Prepare EN official baseline master ZIP and master_load_en.json (4.5+ rows untranslated JP)
+	enMaster := buildTestMasterZip(t, map[string][][]string{
+		"Character/Character.csv": {
+			{"バージョン", "ID", "名前", "説明"},
+			{"Version", "CharacterID", "CharacterName", "Explanation"},
+			{"1.0.0", "Ch000100101", "Allen (Master)", "Youth from the windmill village"},
+			{"4.5.0", "Ch016802106", "イゾルデ", "異界より来たりし騎士"},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(coreDir, "generated", "master", "master_en.zip"), enMaster, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	masterLoadEN := `{
+  "result": {
+    "master_gacha": {
+      "gacha_group": [
+        {"gacha_group_id": "NPick00297", "name": "イゾルデピックアップ", "description": "新キャラ登場！", "gacha_tab_name": "イゾルデタブ", "button_id": "btn_297", "button_setting": {"cost": 3000}}
+      ],
+      "first_basic_table": [
+        {"sheet_type": 2, "reward_item_id": "Ch016802106", "name": "イゾルデ"}
+      ]
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(coreDir, "generated", "seed", "master_load_en.json"), []byte(masterLoadEN), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if gs.Cfg.TranslationMode != "ai" {
+		t.Fatalf("expected default TranslationMode=ai, got %q", gs.Cfg.TranslationMode)
+	}
+	h := gs.NewHandler()
+
+	// 1. Direct mergeSingleTransIntoPack preference check (EN prefers speaker_en/en over speaker_tw/tw)
+	directPack := &TranslationPack{Schema: "legeclo_pack_v1", Layer: "human", Lang: "en"}
+	cnt, err := mergeSingleTransIntoPack(directPack, &singleTransFile{
+		Schema:   "legeclo_trans_v1",
+		Layer:    "community",
+		Lang:     "en",
+		Category: "scenario",
+		FileID:   "sc_pref",
+		Entries: map[string]json.RawMessage{
+			"0": json.RawMessage(`{"ord":0,"speaker_tw":"TW名","speaker_en":"EN Name","tw":"TW文","en":"EN Line"}`),
+			"1": json.RawMessage(`{"ord":1,"speaker_tw":"TW名","speaker_en":"","tw":"TW文","en":""}`),
+			"2": json.RawMessage(`{"ord":2,"s":"ShortSpk","t":"ShortText"}`),
+		},
+	})
+	if err != nil || cnt != 3 {
+		t.Fatalf("mergeSingleTransIntoPack failed: cnt=%d err=%v", cnt, err)
+	}
+	if *directPack.Scenarios["sc_pref"]["0"].Speaker != "EN Name" || *directPack.Scenarios["sc_pref"]["0"].Text != "EN Line" {
+		t.Fatalf("EN fields should win over TW: %+v", directPack.Scenarios["sc_pref"]["0"])
+	}
+	if *directPack.Scenarios["sc_pref"]["1"].Speaker != "" || *directPack.Scenarios["sc_pref"]["1"].Text != "" {
+		t.Fatalf("explicit empty speaker_en/en should not fall back to TW: %+v", directPack.Scenarios["sc_pref"]["1"])
+	}
+	if *directPack.Scenarios["sc_pref"]["2"].Speaker != "ShortSpk" || *directPack.Scenarios["sc_pref"]["2"].Text != "ShortText" {
+		t.Fatalf("short keys s/t fallback failed: %+v", directPack.Scenarios["sc_pref"]["2"])
+	}
+
+	// 2. HTTP import of scenario, master, and gacha legeclo_trans_v1 JSONs for lang="en"
+	imports := []string{
+		`{
+  "schema": "legeclo_trans_v1",
+  "layer": "community",
+  "lang": "en",
+  "category": "scenario",
+  "file_id": "sc_en_01",
+  "entries": {
+    "evsc:sc_en_01#0000": {
+      "ord": 0,
+      "speaker_en": "Isolde",
+      "en": "Watch your step ahead!"
+    }
+  }
+}`,
+		`{
+  "schema": "legeclo_trans_v1",
+  "layer": "community",
+  "lang": "en",
+  "category": "master",
+  "entries": {
+    "m1": {
+      "csv_rel": "Character/Character.csv",
+      "row_key": "Ch016802106",
+      "col_name": "CharacterName",
+      "en": "Isolde"
+    },
+    "m2": {
+      "csv_rel": "Character/Character.csv",
+      "row_key": "Ch016802106",
+      "col_name": "Explanation",
+      "en": "A knight from another world"
+    }
+  }
+}`,
+		`{
+  "schema": "legeclo_trans_v1",
+  "layer": "community",
+  "lang": "en",
+  "category": "gacha",
+  "entries": {
+    "g1": {
+      "gacha_group_id": "NPick00297",
+      "field": "name",
+      "en": "Isolde Pickup"
+    },
+    "g2": {
+      "gacha_group_id": "NPick00297",
+      "field": "description",
+      "en": "A new knight arrives!"
+    },
+    "g3": {
+      "gacha_group_id": "NPick00297",
+      "field": "gacha_tab_name",
+      "en": "Isolde Tab"
+    }
+  }
+}`,
+	}
+	for i, body := range imports {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18590/console/api/translations/import?layer=community", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("EN import #%d failed: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	commFile := filepath.Join(saveDir, "translations", "community_en.lctrans.gz")
+	if _, err := os.Stat(commFile); err != nil {
+		t.Fatalf("expected community_en.lctrans.gz to exist: %v", err)
+	}
+
+	// 3. Status check with TranslationMode="ai", community_en installed, no AI pack
+	st := gs.TranslationStatus()
+	if !st.Supported || st.Language != "en" || st.CommunityURL != DefaultCommunityTransURLEn {
+		t.Fatalf("unexpected EN status header: %+v", st)
+	}
+	if !st.CommunityPack.Installed || st.CommunityPack.Source != "local" || st.AIPack.Installed {
+		t.Fatalf("expected community installed & ai uninstalled: %+v", st)
+	}
+	if st.CommunityPack.ScenarioLines != 1 || st.CommunityPack.MasterCells != 2 || st.CommunityPack.GachaFields != 3 {
+		t.Fatalf("unexpected EN community pack counts: %+v", st.CommunityPack)
+	}
+	if st.Coverage.HumanEntries != 6 || st.Coverage.AIEntries != 0 {
+		t.Fatalf("unexpected EN coverage counts: %+v", st.Coverage)
+	}
+
+	// 4. Verify ResolveScenarioOverrides, ResolveMasterOverrides, and applyMasterLoadOverlayToRoot (zero [AI機翻])
+	scOv := gs.I18n.ResolveScenarioOverrides("en", "ai", "sc_en_01")
+	if scOv == nil || scOv[0].Speaker != "Isolde" || scOv[0].Text != "Watch your step ahead!" || scOv[0].Source != SourceHuman {
+		t.Fatalf("ResolveScenarioOverrides(en) mismatch: %+v", scOv)
+	}
+
+	mOv, effMode, mHash := gs.I18n.ResolveMasterOverrides("en", "ai")
+	if effMode != "ai" || mHash == "" {
+		t.Fatalf("ResolveMasterOverrides(en) unexpected mode=%q hash=%q", effMode, mHash)
+	}
+	if cell := mOv["Character/Character.csv"]["Ch016802106"]["Explanation"]; cell.Value != "A knight from another world" || cell.Source != SourceHuman {
+		t.Fatalf("ResolveMasterOverrides(en) cell mismatch: %+v", cell)
+	}
+	// Apply to real EN master CSV and confirm zero [AI機翻]
+	builtEN, applied, err := BuildOverlayMasterZip(enMaster, nil, mOv)
+	if err != nil || applied != 2 {
+		t.Fatalf("BuildOverlayMasterZip(en) failed: applied=%d err=%v", applied, err)
+	}
+	if len(builtEN) == 0 {
+		t.Fatalf("BuildOverlayMasterZip(en) returned empty zip")
+	}
+	if ApplyMasterAIMarker("Character/Character.csv", "Explanation", "", "A knight from another world", SourceHuman) != "A knight from another world" {
+		t.Fatalf("human master marker must not append AI badge")
+	}
+
+	var root map[string]any
+	if err := json.Unmarshal([]byte(masterLoadEN), &root); err != nil {
+		t.Fatal(err)
+	}
+	_, _, gachaOv, charNames := gs.I18n.resolveMasterLoadOverrides("en", "ai")
+	if !gs.I18n.applyMasterLoadOverlayToRoot(root, gachaOv, charNames) {
+		t.Fatalf("applyMasterLoadOverlayToRoot(en) returned false")
+	}
+	mg := root["result"].(map[string]any)["master_gacha"].(map[string]any)
+	g0 := mg["gacha_group"].([]any)[0].(map[string]any)
+	if g0["name"] != "Isolde Pickup" || g0["description"] != "A new knight arrives!" || g0["gacha_tab_name"] != "Isolde Tab" {
+		t.Fatalf("master_load EN gacha mismatch or unexpected AI badge: %+v", g0)
+	}
+	if strings.Contains(g0["description"].(string), "[AI機翻]") {
+		t.Fatalf("community EN gacha description must not contain [AI機翻]: %q", g0["description"])
+	}
+	fb0 := mg["first_basic_table"].([]any)[0].(map[string]any)
+	if fb0["name"] != "Isolde" {
+		t.Fatalf("master_load EN first_basic_table mismatch: %+v", fb0)
 	}
 }

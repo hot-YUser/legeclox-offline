@@ -208,15 +208,20 @@ func (gs *GameState) handleConsoleAPI(w http.ResponseWriter, r *http.Request) {
 			if _, hasCommURL := rawFields["community_trans_url"]; hasCommURL {
 				nc.CommunityTransURL = strings.TrimSpace(nc.CommunityTransURL)
 				if nc.CommunityTransURL == "" {
-					nc.CommunityTransURLCleared = true
+					switchingFromEmptyJA := base.Language == "ja" && strings.TrimSpace(base.CommunityTransURL) == "" && nc.Language != "ja" && !base.CommunityTransURLCleared
+					if !switchingFromEmptyJA {
+						nc.CommunityTransURLCleared = true
+					}
 				} else {
 					nc.CommunityTransURLCleared = false
 				}
 			} else {
 				nc.CommunityTransURL = strings.TrimSpace(nc.CommunityTransURL)
 			}
-			if nc.Language == "zh-TW" && nc.CommunityTransURL == "" && !nc.CommunityTransURLCleared {
-				nc.CommunityTransURL = DefaultCommunityTransURL
+			if defURL := DefaultCommunityTransURLForLang(nc.Language); defURL != "" && !nc.CommunityTransURLCleared {
+				if nc.CommunityTransURL == "" || isDefaultCommunityTransURL(nc.CommunityTransURL) {
+					nc.CommunityTransURL = defURL
+				}
 			}
 			return nc, nil
 		}

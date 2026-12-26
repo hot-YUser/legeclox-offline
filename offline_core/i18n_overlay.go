@@ -2305,6 +2305,24 @@ type singleTransFile struct {
 	Entries   map[string]json.RawMessage `json:"entries"`
 }
 
+func firstNonNilStrPtr(ptrs ...*string) *string {
+	for _, p := range ptrs {
+		if p != nil {
+			return p
+		}
+	}
+	return nil
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func mergeSingleTransIntoPack(target *TranslationPack, doc *singleTransFile) (int, error) {
 	if target.Scenarios == nil {
 		target.Scenarios = map[string]map[string]ScenarioLineOverlay{}
@@ -2315,6 +2333,12 @@ func mergeSingleTransIntoPack(target *TranslationPack, doc *singleTransFile) (in
 	if target.Gacha == nil {
 		target.Gacha = map[string]GachaGroupOverlay{}
 	}
+
+	effLang := normalizeLang(doc.Lang)
+	if effLang == "" {
+		effLang = normalizeLang(target.Lang)
+	}
+	preferEN := effLang == "en"
 
 	merged := 0
 	switch doc.Category {
@@ -2331,20 +2355,22 @@ func mergeSingleTransIntoPack(target *TranslationPack, doc *singleTransFile) (in
 			var rec struct {
 				Ord       *int    `json:"ord"`
 				SpeakerTW *string `json:"speaker_tw"`
+				SpeakerEN *string `json:"speaker_en"`
 				SpeakerS  *string `json:"s"`
 				TW        *string `json:"tw"`
+				EN        *string `json:"en"`
 				TextT     *string `json:"t"`
 			}
 			if err := json.Unmarshal(rawEntry, &rec); err != nil || rec.Ord == nil || *rec.Ord < 0 {
 				continue
 			}
-			spk := rec.SpeakerTW
-			if spk == nil {
-				spk = rec.SpeakerS
-			}
-			txt := rec.TW
-			if txt == nil {
-				txt = rec.TextT
+			var spk, txt *string
+			if preferEN {
+				spk = firstNonNilStrPtr(rec.SpeakerEN, rec.SpeakerTW, rec.SpeakerS)
+				txt = firstNonNilStrPtr(rec.EN, rec.TW, rec.TextT)
+			} else {
+				spk = firstNonNilStrPtr(rec.SpeakerTW, rec.SpeakerEN, rec.SpeakerS)
+				txt = firstNonNilStrPtr(rec.TW, rec.EN, rec.TextT)
 			}
 			if spk == nil && txt == nil {
 				continue
@@ -2362,14 +2388,17 @@ func mergeSingleTransIntoPack(target *TranslationPack, doc *singleTransFile) (in
 				RowKey  string `json:"row_key"`
 				ColName string `json:"col_name"`
 				TW      string `json:"tw"`
+				EN      string `json:"en"`
 				Val     string `json:"val"`
 			}
 			if err := json.Unmarshal(rawEntry, &rec); err != nil {
 				continue
 			}
-			val := rec.TW
-			if val == "" {
-				val = rec.Val
+			var val string
+			if preferEN {
+				val = firstNonEmptyStr(rec.EN, rec.TW, rec.Val)
+			} else {
+				val = firstNonEmptyStr(rec.TW, rec.EN, rec.Val)
 			}
 			if rec.CSVRel == "" || rec.RowKey == "" || rec.ColName == "" || val == "" {
 				continue
@@ -2394,21 +2423,28 @@ func mergeSingleTransIntoPack(target *TranslationPack, doc *singleTransFile) (in
 				GachaGroupID string `json:"gacha_group_id"`
 				Field        string `json:"field"`
 				TW           string `json:"tw"`
+				EN           string `json:"en"`
 			}
 			if err := json.Unmarshal(rawEntry, &rec); err != nil {
 				continue
 			}
-			if rec.GachaGroupID == "" || rec.Field == "" || rec.TW == "" {
+			var val string
+			if preferEN {
+				val = firstNonEmptyStr(rec.EN, rec.TW)
+			} else {
+				val = firstNonEmptyStr(rec.TW, rec.EN)
+			}
+			if rec.GachaGroupID == "" || rec.Field == "" || val == "" {
 				continue
 			}
 			g := target.Gacha[rec.GachaGroupID]
 			switch rec.Field {
 			case "name":
-				g.Name = rec.TW
+				g.Name = val
 			case "description":
-				g.Description = rec.TW
+				g.Description = val
 			case "gacha_tab_name", "tab_name":
-				g.TabName = rec.TW
+				g.TabName = val
 			default:
 				continue
 			}
