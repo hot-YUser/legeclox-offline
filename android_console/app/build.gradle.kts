@@ -7,11 +7,11 @@ plugins {
 val releaseVersionCode = (project.findProperty("legecloVersionCode") as? String)
     ?.trim()
     ?.toIntOrNull()
-    ?: 186003
+    ?: 186004
 val releaseVersionName = (project.findProperty("legecloVersionName") as? String)
     ?.trim()
     ?.ifEmpty { null }
-    ?: "6.0.3"
+    ?: "6.0.4"
 
 android {
     namespace = "com.legeclo.offline.console"

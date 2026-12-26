@@ -268,7 +268,7 @@ def _render_release_notes(
             "## 升級與使用提醒",
             "",
             "- Windows 安裝版與免安裝版雙擊 `legeclox_cl.exe` 或 `offline/LegecloOffline.exe` 即可開啟控制台；覆蓋更新免安裝版時請保留個人存檔目錄。",
-            "- Android 標準版與共存版可依需求二擇一或同時安裝，兩者共用外部唯讀資源包並各自隔離存檔。",
+            "- Android 標準版與共存版可依需求二擇一或同時安裝，兩者皆將資源與存檔獨立存放於各自的 App 內部私有目錄，免額外儲存權限且不影響系統相簿。",
             "",
         ]
     )
@@ -277,7 +277,7 @@ def _render_release_notes(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Prepare release checksums, preflight checks, and release notes draft.")
-    ap.add_argument("--release-version", default="6.0.3", help="Release version (default: 6.0.3)")
+    ap.add_argument("--release-version", default="6.0.4", help="Release version (default: 6.0.4)")
     ap.add_argument("--assets-dir", default=None, help="Optional directory containing the 22 .lcpack files")
     ap.add_argument("--out-dir", default="out", help="Directory containing release artifacts (default: out)")
     ap.add_argument("--notes-out", default=None, help="Output path for Release Notes markdown draft")

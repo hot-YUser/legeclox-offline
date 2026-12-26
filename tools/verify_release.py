@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PW = b"ajR%Lv3x-_6W$c@E"
-DEFAULT_RELEASE_VERSION = "6.0.3"
+DEFAULT_RELEASE_VERSION = "6.0.4"
 EXPECTED_ASSET_TAG = "v6.0-assets"
 
 
@@ -974,8 +974,26 @@ def verify_apks(release_version: str):
         assert m_vn and m_vn.group(1) == release_version, (
             f"{apk.name} versionName={m_vn.group(1) if m_vn else None!r} != expected {release_version!r}"
         )
+        res_perm = subprocess.run(
+            [str(AAPT2_EXE), "dump", "permissions", win_apk],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res_perm.returncode == 0, f"aapt2 dump permissions failed for {apk}: {res_perm.stderr}"
+        assert "android.permission.MANAGE_EXTERNAL_STORAGE" not in res_perm.stdout, (
+            f"{apk.name} must not declare android.permission.MANAGE_EXTERNAL_STORAGE"
+        )
         with zipfile.ZipFile(apk, "r") as zf:
             names = set(zf.namelist())
+            dex_names = sorted(n for n in names if n.startswith("classes") and n.endswith(".dex"))
+            assert len(dex_names) >= 3, f"{apk.name} expected >= 3 DEX files, got {dex_names}"
+            forbidden_dex_path = b"/sdcard/Download/LegecloOffline"
+            for dn in dex_names:
+                assert forbidden_dex_path not in zf.read(dn), (
+                    f"{apk.name}:{dn} must not contain legacy public path {forbidden_dex_path!r}"
+                )
             for req in (
                 "classes.dex",
                 "classes2.dex",
@@ -1104,7 +1122,7 @@ def verify_security_and_privacy_gate(release_version: str, skip_apks: bool = Fal
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.3)")
+    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.4)")
     ap.add_argument("--archive-dir", default=None, help="Optional archive directory for live HTTP test")
     ap.add_argument("--skip-apks", action="store_true")
     args = ap.parse_args()

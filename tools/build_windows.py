@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_RELEASE_VERSION = "6.0.3"
+DEFAULT_RELEASE_VERSION = "6.0.4"
 
 
 def _resolve_archive_dir() -> Path | None:
@@ -731,7 +731,7 @@ def build_windows_installer(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.3)")
+    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.4)")
     ap.add_argument("--skip-dll", action="store_true")
     ap.add_argument("--launcher-only", action="store_true")
     ap.add_argument("--skip-zip", action="store_true")

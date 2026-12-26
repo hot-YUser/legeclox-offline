@@ -2,13 +2,13 @@
 ; Encoded in UTF-8 with BOM (CRLF) for full Unicode CJK/JP wizard support.
 
 #ifndef AppVersion
-  #define AppVersion "6.0.3"
+  #define AppVersion "6.0.4"
 #endif
 #ifndef VersionInfoVersion
   #define VersionInfoVersion AppVersion + ".0"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\out\windows_v6.0.3"
+  #define SourceDir "..\out\windows_v6.0.4"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\out"

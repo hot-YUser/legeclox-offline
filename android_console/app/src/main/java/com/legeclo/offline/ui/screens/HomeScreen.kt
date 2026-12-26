@@ -14,14 +14,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -75,9 +73,6 @@ fun HomeScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        if (!st.hasStoragePermission) {
-            item(key = "perm") { PermissionWarningCard(uiState = uiState, onGrantStorage = host.onGrantStorage) }
-        }
         item(key = "launcher") {
             LauncherActionBar(
                 uiState = uiState,
@@ -97,34 +92,6 @@ fun HomeScreen(
                 uiState = uiState,
                 onAction = onAction,
             )
-        }
-    }
-}
-
-@Composable
-private fun PermissionWarningCard(uiState: ConsoleUiState, onGrantStorage: () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.errorContainer,
-            contentColor = MaterialTheme.colorScheme.onErrorContainer,
-        ),
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null)
-                Text(
-                    text = uiState.t("perm_required_title", "需要共用儲存存取權限"),
-                    style = MaterialTheme.typography.titleMedium,
-                )
-            }
-            Text(
-                text = uiState.t("perm_required_msg", "請先開啟「所有檔案存取權」以讀取離線資源包與存檔。"),
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Button(onClick = onGrantStorage) {
-                Text(uiState.t("btn_grant_storage", "授予存取權限"))
-            }
         }
     }
 }
@@ -246,9 +213,7 @@ private fun LauncherActionButtons(
         else -> LauncherDownloadButtons(
             uiState = uiState,
             editLabel = editLabel,
-            onDownloadClick = {
-                if (!st.hasStoragePermission) host.onGrantStorage() else onAction(ConsoleAction.StartPackDownload)
-            },
+            onDownloadClick = { onAction(ConsoleAction.StartPackDownload) },
             onOpenEditor = onOpenEditor,
         )
     }
@@ -265,7 +230,7 @@ private fun LauncherDownloadButtons(
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(
             onClick = onDownloadClick,
-            enabled = !st.hasStoragePermission || st.coreReady,
+            enabled = st.coreReady,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Icon(Icons.Rounded.CloudDownload, contentDescription = null)
@@ -334,7 +299,6 @@ private fun HomeScreenPreview() {
         loading = false,
         status = ConsoleStatus(
             coreReady = true,
-            hasStoragePermission = true,
             assetsReady = true,
             economyMode = "normal",
             rank = SAMPLE_RANK,
@@ -357,7 +321,7 @@ private fun HomeScreenPreview() {
             ),
         ),
     )
-    val dummyHost = ConsoleHostCallbacks({}, {}, {}, {}, {}, {}, {})
+    val dummyHost = ConsoleHostCallbacks({}, {}, {}, {}, {}, {})
     LegecloOfflineTheme(dynamicColor = false) {
         Surface {
             HomeScreen(uiState = sample, onAction = {}, host = dummyHost)

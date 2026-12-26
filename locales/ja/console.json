@@ -1,6 +1,6 @@
 {
   "app_title": "れじぇくろ！ X Offline",
-  "version_label": "v6.0.3",
+  "version_label": "v6.0.4",
   "tab_home": "ホーム",
   "tab_save": "セーブ",
   "tab_assets": "リソース",
@@ -19,9 +19,6 @@
   "lang_zh_cn": "简体中文",
   "lang_auto": "システムに従う",
   "section_quick_slots": "スロット切替",
-  "perm_required_title": "ストレージアクセス権限が必要です",
-  "perm_required_msg": "オフラインリソースとセーブを読むため「すべてのファイルへのアクセス」を許可してください。",
-  "btn_grant_storage": "アクセス権限を許可",
   "btn_cancel_download": "中止",
   "section_slots": "セーブスロット",
   "btn_new_slot": "新規スロット",

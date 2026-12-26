@@ -61,7 +61,6 @@ fun AssetsScreen(
     host: ConsoleHostCallbacks,
     modifier: Modifier = Modifier,
 ) {
-    val st = uiState.status
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -70,13 +69,7 @@ fun AssetsScreen(
         item(key = "game_assets") {
             GameAssetsPackCard(
                 uiState = uiState,
-                onStartDownload = {
-                    if (!st.hasStoragePermission) {
-                        host.onGrantStorage()
-                    } else {
-                        onAction(ConsoleAction.StartPackDownload)
-                    }
-                },
+                onStartDownload = { onAction(ConsoleAction.StartPackDownload) },
                 onCancelDownload = { onAction(ConsoleAction.CancelPackDownload) },
             )
         }
@@ -267,7 +260,7 @@ private fun AdvancedDiagnosticsCard(
 @Preview(name = "Assets Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
 @Composable
 private fun AssetsScreenPreview() {
-    val dummyHost = ConsoleHostCallbacks({}, {}, {}, {}, {}, {}, {})
+    val dummyHost = ConsoleHostCallbacks({}, {}, {}, {}, {}, {})
     LegecloOfflineTheme(dynamicColor = false) {
         Surface {
             AssetsScreen(
@@ -276,7 +269,7 @@ private fun AssetsScreenPreview() {
                     status = ConsoleStatus(
                         config = OfflineConfigData(language = "zh-TW"),
                         assetsReady = true,
-                        assetsRoot = "/sdcard/Download/LegecloOffline",
+                        assetsRoot = "/data/user/0/jp.co.dmm.dmmgames.legeclox/files/offline_assets",
                         translations = TranslationsStatus(
                             loaded = true,
                             language = "zh-TW",
@@ -285,7 +278,7 @@ private fun AssetsScreenPreview() {
                             aiPack = TranslationPackInfo(
                                 installed = true,
                                 source = "local",
-                                version = "v6.0.3",
+                                version = "v6.0.4",
                                 scenarioLines = SAMPLE_AI_SCENARIO_LINES,
                                 masterCells = SAMPLE_AI_MASTER_CELLS,
                                 gachaFields = SAMPLE_AI_GACHA_FIELDS,

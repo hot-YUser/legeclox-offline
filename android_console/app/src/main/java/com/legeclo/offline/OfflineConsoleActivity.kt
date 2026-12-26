@@ -4,7 +4,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Process
-import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -30,7 +29,6 @@ import java.util.Locale
 
 class OfflineConsoleActivity : ComponentActivity() {
     private val viewModel: ConsoleViewModel by viewModels()
-    private var lastStoragePerm: Boolean = false
     private var pendingExportSlotId: String = ""
     private var pendingImportSlotId: String = ""
 
@@ -69,7 +67,6 @@ class OfflineConsoleActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        lastStoragePerm = OfflineConfig.hasStorageAccess()
         viewModel.bootstrapAndRefresh(forceRestartCore = false)
 
         lifecycleScope.launch {
@@ -85,7 +82,6 @@ class OfflineConsoleActivity : ComponentActivity() {
         }
 
         val callbacks = ConsoleHostCallbacks(
-            onGrantStorage = ::openStoragePermissionSettings,
             onLaunchGame = ::launchUnityGame,
             onExportSlot = ::startExportSlot,
             onImportSlot = ::startImportSlot,
@@ -109,29 +105,7 @@ class OfflineConsoleActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        val curPerm = OfflineConfig.hasStorageAccess()
-        val permChanged = curPerm != lastStoragePerm
-        lastStoragePerm = curPerm
-        if (permChanged) {
-            viewModel.bootstrapAndRefresh(forceRestartCore = true)
-        } else {
-            viewModel.refreshQuietly()
-        }
-    }
-
-    private fun openStoragePermissionSettings() {
-        runCatching {
-            startActivity(
-                Intent(
-                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                    Uri.parse("package:$packageName"),
-                )
-            )
-        }.onFailure {
-            runCatching {
-                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-            }
-        }
+        viewModel.refreshQuietly()
     }
 
     private fun startExportSlot(slotId: String) {
@@ -176,10 +150,6 @@ class OfflineConsoleActivity : ComponentActivity() {
     private fun launchUnityGame() {
         val uiState = viewModel.state.value
         val st = uiState.status
-        if (!OfflineConfig.hasStorageAccess()) {
-            openStoragePermissionSettings()
-            return
-        }
         if (!st.coreReady || !st.assetsReady || st.packs.isActiveTransfer()) {
             Toast.makeText(
                 this,

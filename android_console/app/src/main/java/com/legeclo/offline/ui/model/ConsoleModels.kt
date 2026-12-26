@@ -121,7 +121,6 @@ data class TranslationsStatus(
 @Immutable
 data class ConsoleStatus(
     val coreReady: Boolean = false,
-    val hasStoragePermission: Boolean = true,
     val port: Int = DEFAULT_PORT,
     val resolvedConsoleLang: String = "zh-TW",
     val config: OfflineConfigData = OfflineConfigData(),
@@ -266,7 +265,6 @@ enum class ConsoleRoute { MAIN, SETTINGS, SAVE_EDITOR }
 
 @Immutable
 data class ConsoleHostCallbacks(
-    val onGrantStorage: () -> Unit,
     val onLaunchGame: () -> Unit,
     val onExportSlot: (String) -> Unit,
     val onImportSlot: (String) -> Unit,
@@ -323,7 +321,7 @@ data class ConsoleUiState(
 }
 
 internal object ConsoleJsonParser {
-    fun parseStatus(obj: JSONObject, hasPerm: Boolean): ConsoleStatus {
+    fun parseStatus(obj: JSONObject): ConsoleStatus {
         val cfgObj = obj.optJSONObject("config") ?: JSONObject()
         val cfg = OfflineConfigData(
             language = cfgObj.optString("language", "ja"),
@@ -340,7 +338,6 @@ internal object ConsoleJsonParser {
         )
         return ConsoleStatus(
             coreReady = true,
-            hasStoragePermission = hasPerm,
             port = obj.optInt("port", DEFAULT_PORT),
             resolvedConsoleLang = obj.optString("resolved_console_lang", "zh-TW"),
             config = cfg,

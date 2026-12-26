@@ -1,6 +1,6 @@
 {
   "app_title": "Legend Clover X Offline",
-  "version_label": "v6.0.3",
+  "version_label": "v6.0.4",
   "tab_home": "Home",
   "tab_save": "Saves",
   "tab_assets": "Assets",
@@ -19,9 +19,6 @@
   "lang_zh_cn": "简体中文",
   "lang_auto": "System Default",
   "section_quick_slots": "Quick Switch Save",
-  "perm_required_title": "Storage Access Required",
-  "perm_required_msg": "Grant All Files Access so the offline core can load shared packs and saves.",
-  "btn_grant_storage": "Grant Access",
   "btn_cancel_download": "Cancel",
   "section_slots": "Save Slots",
   "btn_new_slot": "New Save",

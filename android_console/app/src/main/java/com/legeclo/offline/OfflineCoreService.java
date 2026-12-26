@@ -30,12 +30,10 @@ public final class OfflineCoreService extends Service {
             return super.onTransact(code, data, reply, flags);
         }
     };
-    private volatile boolean startedWithPerm = false;
     private volatile boolean running = false;
 
     public synchronized void ensureCoreStarted(boolean forceRestart) {
-        boolean curPerm = OfflineConfig.hasStorageAccess();
-        if (running && !forceRestart && curPerm == startedWithPerm) {
+        if (running && !forceRestart) {
             return;
         }
         if (running) {
@@ -60,8 +58,7 @@ public final class OfflineCoreService extends Service {
                 sysGameLang,
                 sysConsoleLang);
         running = ok;
-        startedWithPerm = curPerm;
-        Log.i(TAG, "Core service start ok=" + ok + " port=" + port + " perm=" + curPerm + " save=" + saveDir);
+        Log.i(TAG, "Core service start ok=" + ok + " port=" + port + " save=" + saveDir);
     }
 
     @Override

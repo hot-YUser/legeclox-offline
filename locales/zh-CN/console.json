@@ -1,6 +1,6 @@
 {
   "app_title": "传奇四叶草 X Offline",
-  "version_label": "v6.0.3",
+  "version_label": "v6.0.4",
   "tab_home": "首页",
   "tab_save": "存档",
   "tab_assets": "资源",
@@ -19,9 +19,6 @@
   "lang_zh_cn": "简体中文",
   "lang_auto": "跟随系统",
   "section_quick_slots": "快速切换存档",
-  "perm_required_title": "需要共享存储访问权限",
-  "perm_required_msg": "请先开启“所有文件访问权限”以读取离线资源包与存档。",
-  "btn_grant_storage": "授予访问权限",
   "btn_cancel_download": "取消下载",
   "section_slots": "存档管理",
   "btn_new_slot": "新建存档",

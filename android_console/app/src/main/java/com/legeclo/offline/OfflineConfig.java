@@ -2,7 +2,6 @@ package com.legeclo.offline;
 
 import android.content.Context;
 import android.os.Build;
-import android.os.Environment;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -15,39 +14,18 @@ public final class OfflineConfig {
         return pkg.endsWith(".offline") ? 18593 : 18592;
     }
 
-    public static boolean hasStorageAccess() {
-        return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
-    }
-
     public static File resolveSharedRoot(Context ctx) {
-        if (hasStorageAccess()) {
-            File dl = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "LegecloOffline");
-            if (!dl.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                dl.mkdirs();
-            }
-            if (dl.exists() && dl.canRead()) {
-                return dl;
-            }
-        }
-        File ext = ctx.getExternalFilesDir(null);
-        return ext != null ? ext : ctx.getFilesDir();
+        File dir = new File(ctx.getFilesDir(), "offline_assets");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        return dir;
     }
 
     public static File resolveSaveDir(Context ctx) {
-        String sub = ctx.getPackageName().endsWith(".offline")
-                ? "LegecloOffline/save_offline"
-                : "LegecloOffline/save_std";
-        if (hasStorageAccess()) {
-            File dl = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), sub);
-            if ((dl.exists() || dl.mkdirs()) && dl.canWrite()) {
-                return dl;
-            }
-        }
-        File fallback = new File(ctx.getFilesDir(), "offline_save");
+        File dir = new File(ctx.getFilesDir(), "offline_save");
         //noinspection ResultOfMethodCallIgnored
-        fallback.mkdirs();
-        return fallback;
+        dir.mkdirs();
+        return dir;
     }
 
     public static String detectSystemGameLang() {

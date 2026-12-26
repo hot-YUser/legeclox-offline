@@ -422,7 +422,7 @@ private fun SaveManageScreenPreview() {
             ),
         ),
     )
-    val dummyHost = ConsoleHostCallbacks({}, {}, {}, {}, {}, {}, {})
+    val dummyHost = ConsoleHostCallbacks({}, {}, {}, {}, {}, {})
     LegecloOfflineTheme(dynamicColor = false) {
         Surface {
             SaveManageScreen(uiState = sample, onAction = {}, host = dummyHost)

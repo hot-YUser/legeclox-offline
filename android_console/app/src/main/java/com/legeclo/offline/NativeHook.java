@@ -38,7 +38,7 @@ public final class NativeHook {
             armUnityInit(
                     port,
                     lang != null ? lang : "ja",
-                    extDir != null ? extDir : "/sdcard/Download/LegecloOffline",
+                    extDir != null ? extDir : "",
                     hideRedDots ? 1 : 0,
                     skipOpeningMovie ? 1 : 0,
                     il2cppPath != null ? il2cppPath : "",

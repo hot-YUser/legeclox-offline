@@ -174,7 +174,7 @@ internal fun GameAssetsPackCard(
                     else -> GameAssetsIncompleteBody(
                         uiState = uiState,
                         packs = packs,
-                        downloadEnabled = !st.hasStoragePermission || st.coreReady,
+                        downloadEnabled = st.coreReady,
                         onStartDownload = onStartDownload,
                     )
                 }

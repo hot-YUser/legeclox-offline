@@ -1,6 +1,9 @@
 package com.legeclo.offline
 
+import android.content.ContextWrapper
 import com.legeclo.offline.ui.isActiveTransfer
+import com.legeclo.offline.ui.model.ConsoleHostCallbacks
+import com.legeclo.offline.ui.model.ConsoleStatus
 import com.legeclo.offline.ui.model.ConsoleUiState
 import com.legeclo.offline.ui.model.PacksStatus
 import com.legeclo.offline.ui.model.SlotSummary
@@ -17,9 +20,15 @@ import com.legeclo.offline.ui.screens.resolveRemainingBytes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class ConsolePackContractTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     @Test
     fun `isActiveTransfer recognizes downloading verifying and extracting`() {
@@ -113,4 +122,44 @@ class ConsolePackContractTest {
         )
         assertEquals("ai", TranslationsStatus().mode)
     }
+
+    @Test
+    fun `OfflineConfig resolves app-private filesDir subdirectories without storage permission gates`() {
+        val stdFilesDir = tempFolder.newFolder("std_files")
+        val offlineFilesDir = tempFolder.newFolder("offline_files")
+        val stdCtx = fakeFilesContext("jp.co.dmm.dmmgames.legeclox", stdFilesDir)
+        val offlineCtx = fakeFilesContext("jp.co.dmm.dmmgames.legeclox.offline", offlineFilesDir)
+
+        assertEquals(18592, OfflineConfig.resolvePort(stdCtx))
+        assertEquals(18593, OfflineConfig.resolvePort(offlineCtx))
+
+        val stdAssets = OfflineConfig.resolveSharedRoot(stdCtx)
+        val stdSave = OfflineConfig.resolveSaveDir(stdCtx)
+        assertEquals(File(stdFilesDir, "offline_assets"), stdAssets)
+        assertEquals(File(stdFilesDir, "offline_save"), stdSave)
+        assertTrue(stdAssets.isDirectory)
+        assertTrue(stdSave.isDirectory)
+
+        val offAssets = OfflineConfig.resolveSharedRoot(offlineCtx)
+        val offSave = OfflineConfig.resolveSaveDir(offlineCtx)
+        assertEquals(File(offlineFilesDir, "offline_assets"), offAssets)
+        assertEquals(File(offlineFilesDir, "offline_save"), offSave)
+        assertTrue(offAssets.isDirectory)
+        assertTrue(offSave.isDirectory)
+
+        val configMethods = OfflineConfig::class.java.declaredMethods.map { it.name }
+        assertTrue(configMethods.none { it.contains("Storage", ignoreCase = true) })
+
+        val statusFields = ConsoleStatus::class.java.declaredFields.map { it.name }
+        assertTrue(statusFields.none { it.contains("Permission", ignoreCase = true) })
+
+        val callbackFields = ConsoleHostCallbacks::class.java.declaredFields.map { it.name }
+        assertTrue(callbackFields.none { it.contains("Storage", ignoreCase = true) })
+    }
+
+    private fun fakeFilesContext(pkg: String, filesDir: File): ContextWrapper =
+        object : ContextWrapper(null) {
+            override fun getPackageName(): String = pkg
+            override fun getFilesDir(): File = filesDir
+        }
 }

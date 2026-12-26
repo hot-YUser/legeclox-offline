@@ -18,8 +18,8 @@ from pathlib import Path
 ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_RELEASE_VERSION = "6.0.3"
-DEFAULT_VERSION_CODE = 186003
+DEFAULT_RELEASE_VERSION = "6.0.4"
+DEFAULT_VERSION_CODE = 186004
 
 
 def _resolve_archive_dir() -> Path | None:
@@ -801,12 +801,6 @@ def inject_assets_and_libs(
 def patch_manifest(manifest_path: Path, pkg_name: str, app_label: str):
     xml = manifest_path.read_text(encoding="utf-8")
     xml = xml.replace('android:installLocation="preferExternal"', 'android:installLocation="internalOnly"')
-    if "MANAGE_EXTERNAL_STORAGE" not in xml:
-        xml = xml.replace(
-            '<uses-permission android:name="android.permission.INTERNET"/>',
-            '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>',
-            1,
-        )
 
     if "android:usesCleartextTraffic" not in xml:
         xml = xml.replace("<application ", '<application android:usesCleartextTraffic="true" ', 1)
@@ -1008,8 +1002,8 @@ def build_variant(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release versionName (default: 6.0.3)")
-    parser.add_argument("--version-code", type=int, default=DEFAULT_VERSION_CODE, help="Android versionCode (default: 186003)")
+    parser.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release versionName (default: 6.0.4)")
+    parser.add_argument("--version-code", type=int, default=DEFAULT_VERSION_CODE, help="Android versionCode (default: 186004)")
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--skip-gradle", action="store_true", help="Reuse existing android_console release APK")
     args = parser.parse_args()

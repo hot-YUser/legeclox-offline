@@ -48,18 +48,17 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     fun bootstrapAndRefresh(forceRestartCore: Boolean = false) {
         viewModelScope.launch {
             val ctx = getApplication<Application>()
-            val hasPerm = OfflineConfig.hasStorageAccess()
             _state.update { it.copy(loading = true) }
             withContext(Dispatchers.IO) {
                 OfflineBootstrap.bindCoreService(ctx, forceRestartCore)
                 OfflineBootstrap.ensureCoreReady(ctx, CORE_READY_TIMEOUT_MS)
             }
-            refreshInternal(hasPerm)
+            refreshInternal()
         }
     }
 
     fun refreshQuietly() {
-        viewModelScope.launch { refreshInternal(OfflineConfig.hasStorageAccess()) }
+        viewModelScope.launch { refreshInternal() }
     }
 
     fun clearSnackbar() {
@@ -87,7 +86,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                         stateFlow = _state,
                         events = _events,
                         repo = repo,
-                        onRefresh = { refreshInternal(OfflineConfig.hasStorageAccess()) },
+                        onRefresh = { refreshInternal() },
                     ),
                     action = action,
                 )
@@ -159,24 +158,24 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                     false
                 }
             }
-            refreshInternal(OfflineConfig.hasStorageAccess())
+            refreshInternal()
             _state.update {
                 it.copy(busy = false, snackbarMessage = if (ok) it.t("msg_import_ok") else it.t("msg_import_err"))
             }
         }
     }
 
-    private suspend fun refreshInternal(hasPerm: Boolean) {
+    private suspend fun refreshInternal() {
         try {
-            val (parsed, i18n) = withContext(Dispatchers.IO) { repo.fetchStatusAndI18n(hasPerm) }
+            val (parsed, i18n) = withContext(Dispatchers.IO) { repo.fetchStatusAndI18n() }
             _state.update { it.copy(loading = false, status = parsed, i18n = i18n) }
             managePackPolling(parsed.packs)
         } catch (e: IOException) {
             Log.w(TAG, "refreshInternal io error: ${e.message}")
-            _state.update { it.copy(loading = false, status = it.status.copy(hasStoragePermission = hasPerm)) }
+            _state.update { it.copy(loading = false) }
         } catch (e: JSONException) {
             Log.w(TAG, "refreshInternal json error: ${e.message}")
-            _state.update { it.copy(loading = false, status = it.status.copy(hasStoragePermission = hasPerm)) }
+            _state.update { it.copy(loading = false) }
         }
     }
 
@@ -273,7 +272,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
                     e.message ?: "Error"
                 }
             }
-            refreshInternal(OfflineConfig.hasStorageAccess())
+            refreshInternal()
             _state.update { cur ->
                 val base = if (err == null && action != null) applyPostActionState(cur, action) else cur
                 val msg = resolveActionSnackbar(base, err, action, resolvedKey ?: defaultSuccessKey)

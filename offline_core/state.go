@@ -30,7 +30,7 @@ import (
 
 const (
 	// ReleaseVersion is the public release version shared by offline_core and launchers.
-	ReleaseVersion = "6.0.3"
+	ReleaseVersion = "6.0.4"
 	// DefaultCommunityTransURL points to the public rolling community zh-TW translation pack release.
 	DefaultCommunityTransURL = "https://github.com/hot-YUser/legeclox-translations/releases/download/community-latest/community_zh_tw.lctrans.gz"
 	// DefaultCommunityTransURLEn points to the public rolling community en translation pack release.

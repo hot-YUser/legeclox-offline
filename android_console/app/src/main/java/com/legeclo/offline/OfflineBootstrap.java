@@ -273,7 +273,7 @@ public final class OfflineBootstrap {
     }
 
     public static void seedRootManifest(Context app, File sharedRoot) {
-        if (!OfflineConfig.hasStorageAccess()) return;
+        if (app == null || sharedRoot == null) return;
         try {
             File[] cands = new File[] {
                     new File(new File(sharedRoot, "dgs"), "dgs"),
@@ -309,7 +309,7 @@ public final class OfflineBootstrap {
     }
 
     public static void purgeStaleCachedOverlayFiles(Context app, File sharedRoot, String normLang) {
-        if (app == null || sharedRoot == null || !OfflineConfig.hasStorageAccess()) return;
+        if (app == null || sharedRoot == null) return;
         try {
             File marker = new File(new File(sharedRoot, "dgs"), ".invalidate_cache.txt");
             if (!marker.isFile() || !marker.canRead()) return;

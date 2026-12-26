@@ -21,14 +21,14 @@ private const val EXPORT_TIMEOUT_MS = 15_000
 
 internal class ConsoleRepository(private val port: Int) {
 
-    fun fetchStatusAndI18n(hasPerm: Boolean): Pair<ConsoleStatus, Map<String, String>> {
+    fun fetchStatusAndI18n(): Pair<ConsoleStatus, Map<String, String>> {
         val st = CoreApiClient.getJson(port, "/console/api/status")
         val cl = st.optJSONObject("config")?.optString("console_lang", "auto") ?: "auto"
         val loc = CoreApiClient.getJson(
             port,
             "/console/api/locales?lang=" + URLEncoder.encode(cl, "UTF-8"),
         )
-        var parsed = ConsoleJsonParser.parseStatus(st, hasPerm)
+        var parsed = ConsoleJsonParser.parseStatus(st)
         val needTransFetch = !parsed.translations.loaded ||
             parsed.translations.language != parsed.config.language
         if (needTransFetch) {
