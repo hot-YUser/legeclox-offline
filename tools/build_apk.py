@@ -18,8 +18,8 @@ from pathlib import Path
 ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_RELEASE_VERSION = "6.0.2"
-DEFAULT_VERSION_CODE = 186002
+DEFAULT_RELEASE_VERSION = "6.0.3"
+DEFAULT_VERSION_CODE = 186003
 
 
 def _resolve_archive_dir() -> Path | None:
@@ -1008,8 +1008,8 @@ def build_variant(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release versionName (default: 6.0.2)")
-    parser.add_argument("--version-code", type=int, default=DEFAULT_VERSION_CODE, help="Android versionCode (default: 186002)")
+    parser.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release versionName (default: 6.0.3)")
+    parser.add_argument("--version-code", type=int, default=DEFAULT_VERSION_CODE, help="Android versionCode (default: 186003)")
     parser.add_argument("--keep-work", action="store_true")
     parser.add_argument("--skip-gradle", action="store_true", help="Reuse existing android_console release APK")
     args = parser.parse_args()

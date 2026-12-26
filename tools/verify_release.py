@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PW = b"ajR%Lv3x-_6W$c@E"
-DEFAULT_RELEASE_VERSION = "6.0.2"
+DEFAULT_RELEASE_VERSION = "6.0.3"
 EXPECTED_ASSET_TAG = "v6.0-assets"
 
 
@@ -124,6 +124,7 @@ def _assert_hook_binary_version(label: str, data: bytes, release_version: str):
     cstr_marker = b"\x00" + ver_b + b"\x00"
     assert log_marker in data, f"{label} missing version log marker {log_marker!r}"
     assert cstr_marker in data, f"{label} missing null-terminated version string {cstr_marker!r}"
+    assert b"Hooked TitleUseCase.HasPlayerAccount" in data, f"{label} missing HasPlayerAccount naming hook"
     if release_version != "6.0.0":
         assert b"-> 6.0.0" not in data, f"{label} still contains stale version log marker b'-> 6.0.0'"
 
@@ -1103,7 +1104,7 @@ def verify_security_and_privacy_gate(release_version: str, skip_apks: bool = Fal
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.2)")
+    ap.add_argument("--release-version", default=DEFAULT_RELEASE_VERSION, help="Release version (default: 6.0.3)")
     ap.add_argument("--archive-dir", default=None, help="Optional archive directory for live HTTP test")
     ap.add_argument("--skip-apks", action="store_true")
     args = ap.parse_args()

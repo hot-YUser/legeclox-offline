@@ -15,7 +15,7 @@
 #include <time.h>
 
 #ifndef LEGECLO_APP_VERSION
-#define LEGECLO_APP_VERSION "6.0.2"
+#define LEGECLO_APP_VERSION "6.0.3"
 #endif
 
 // ---- 0. Cross-Platform Synchronization & Safe Config Copy ----

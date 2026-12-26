@@ -285,7 +285,7 @@ private fun AssetsScreenPreview() {
                             aiPack = TranslationPackInfo(
                                 installed = true,
                                 source = "local",
-                                version = "v6.0.2",
+                                version = "v6.0.3",
                                 scenarioLines = SAMPLE_AI_SCENARIO_LINES,
                                 masterCells = SAMPLE_AI_MASTER_CELLS,
                                 gachaFields = SAMPLE_AI_GACHA_FIELDS,
