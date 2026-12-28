@@ -12,10 +12,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -24,7 +24,8 @@ jobs:
         run: go vet ./offline_core/...
 
       - name: Run offline_core unit tests
-        run: go test ./offline_core/...
+        # The restored Go cache also holds test results; -count=1 runs the tests anyway.
+        run: go test -race -count=1 ./offline_core/...
 
       - name: Verify locale key alignment
         run: |

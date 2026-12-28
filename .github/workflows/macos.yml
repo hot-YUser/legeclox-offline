@@ -33,7 +33,8 @@ jobs:
         run: go vet ./cmd/win_launcher
 
       - name: Run launcher tests
-        run: go test -race ./cmd/win_launcher
+        # The restored Go cache also holds test results; -count=1 runs the tests anyway.
+        run: go test -race -count=1 ./cmd/win_launcher
 
       - name: Build and check the DMG
         if: github.event_name == 'workflow_dispatch'
