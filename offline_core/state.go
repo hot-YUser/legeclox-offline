@@ -217,6 +217,7 @@ type GameState struct {
 	LaunchGameFn      func(exe string) (pid int, waitFn func(), killFn func() error, err error)
 	host              HostOptions
 	csrfToken         string
+	closed            bool
 
 	launchTickets   map[string]time.Time
 	launchTicketTTL time.Duration
@@ -455,7 +456,12 @@ func NewGameState(opts Options) (*GameState, error) {
 	return gs, nil
 }
 
+// Close ends the background work, but not a running game. When that game ends later, its save folder may already
+// be deleted or used by another core, so nothing is written to it anymore.
 func (gs *GameState) Close() error {
+	gs.mu.Lock() // waits for a write in progress
+	gs.closed = true
+	gs.mu.Unlock()
 	if gs.Packs != nil {
 		gs.Packs.CancelDownload()
 	}
@@ -1504,7 +1510,7 @@ func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool,
 		gs.gameProcMu.Unlock()
 
 		gs.mu.Lock()
-		if gs.Slots != nil {
+		if gs.Slots != nil && !gs.closed {
 			gs.refreshActiveSlotSummaryLocked()
 			_ = gs.saveSlotsIndexLocked()
 		}

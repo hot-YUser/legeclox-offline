@@ -160,6 +160,32 @@ func TestHostLaunchErrorLeavesGameStopped(t *testing.T) {
 	}
 }
 
+func TestGameExitAfterCloseDoesNotWriteSave(t *testing.T) {
+	end, exited := make(chan struct{}), make(chan struct{})
+	gs := newHostGameState(t, HostOptions{}, func(string) (int, func(), func() error, error) {
+		return 4242, func() { <-end }, func() error { return nil }, nil
+	})
+	gs.OnGameExited = func() { close(exited) }
+	seedCompleteWinrAssetsForTest(t, gs)
+	if _, _, _, err := gs.LaunchOrRestartGame(false); err != nil {
+		t.Fatal(err)
+	}
+
+	gs.Close()
+	if err := os.RemoveAll(gs.SaveDir); err != nil {
+		t.Fatal(err)
+	}
+	close(end)
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the core did not notice the end of the game")
+	}
+	if _, err := os.Stat(gs.SaveDir); !os.IsNotExist(err) {
+		t.Fatalf("the save folder was written to after Close (stat error: %v)", err)
+	}
+}
+
 type hostPackFixture struct {
 	gs        *GameState
 	payload   []byte
