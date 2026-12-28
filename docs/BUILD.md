@@ -110,16 +110,19 @@ python3 tools/build_macos.py
 
 ### 在 GitHub Actions 上建置
 
-`.github/workflows/macos.yml` 使用 macOS 27 的 runner：
+`.github/workflows/macos.yml` 只能手動執行，推送與 PR 都不會觸發。在 Actions 頁面選擇「macOS」並按「Run workflow」，便會測試 Mac 啟動器，再建置並檢查 DMG。完成後可從該次執行頁面的 Artifacts 下載，檔案保留 7 天。
 
-- 推送到 `main` 或對它開 PR 時，檢查並測試 Mac 啟動器。
-- 在 Actions 頁面選擇「macOS」並按「Run workflow」時，另外建置並檢查 DMG。完成後可從該次執行頁面的 Artifacts 下載。
+預設使用 macOS 26 的 Intel 機器，也可以在選單中改用其他機器。App 只能在 Apple Silicon 與 macOS 27 以上執行，但打包沒有這個限制，而 GitHub 的 Apple Silicon 機器經常不足。
 
-手動建置前請確認：
+CI 不會自動檢查 Mac 啟動器，修改後請先在 Mac 上執行「前置檢查與測試」中的啟動器測試。
+
+執行前請確認：
 
 - workflow 檔案已經在預設分支，否則不會出現「Run workflow」。
 - 同版號的 Windows 免安裝版已經發佈，而且 `tools/release_base.py` 已更新為該版本。
 - 使用 fork 時，已在 Actions 頁面啟用 workflow。
+
+如果出現 `The job was not acquired by Runner of type hosted`，代表 GitHub 當時沒有可用的機器，請重跑，或改選其他機器。
 
 CI 無法確認遊戲能否執行。請先在 Mac 上安裝並實際遊玩，再將 DMG 加入發行版：
 
