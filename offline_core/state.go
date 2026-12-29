@@ -1490,7 +1490,13 @@ func (gs *GameState) LaunchOrRestartGame(restart bool) (pid int, restarted bool,
 				return
 			case <-time.After(delay):
 			}
-			onStarted(p)
+			// doneCh is closed only after the exit has been saved, which can take longer than the delay.
+			gs.gameProcMu.Lock()
+			running := gs.gameDoneCh == doneCh
+			gs.gameProcMu.Unlock()
+			if running {
+				onStarted(p)
+			}
 		}(newPID, done)
 	}
 

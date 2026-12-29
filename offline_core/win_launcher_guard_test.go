@@ -410,18 +410,24 @@ func TestWinLauncherGuardRestartAndConcurrencyRaces(t *testing.T) {
 		t.Fatalf("expected OnGameExited=2 after failed restart so launcher wakes, got %d", exitedEvents.Load())
 	}
 
-	// 5. Instant exit (< OnGameStarted delay) must NOT fire OnGameStarted after exit
+	// 5. Instant exit (< OnGameStarted delay) must NOT fire OnGameStarted after exit, even if saving the exit is slow
 	startedBefore := startedEvents.Load()
 	exitedBefore := exitedEvents.Load()
 	gs.mu.Lock()
 	gs.LaunchGameFn = func(exe string) (int, func(), func() error, error) {
+		// The exit is saved under this lock, so the save now outlasts the OnGameStarted delay.
+		gs.mu.Lock()
+		time.AfterFunc(50*time.Millisecond, gs.mu.Unlock)
 		return 8888, func() {}, func() error { return nil }, nil
 	}
 	gs.mu.Unlock()
 	if _, _, _, err := gs.LaunchOrRestartGame(false); err != nil {
 		t.Fatalf("instant exit launch err: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	deadline = time.Now().Add(5 * time.Second)
+	for exitedEvents.Load() == exitedBefore && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if exitedEvents.Load() != exitedBefore+1 {
 		t.Fatalf("expected OnGameExited to fire on instant exit, got %d", exitedEvents.Load()-exitedBefore)
 	}
