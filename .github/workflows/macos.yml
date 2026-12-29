@@ -1,0 +1,51 @@
+name: macOS
+
+on:
+  # Only started by hand: the DMG needs the published Windows ZIP of the same version, so not every commit can be built.
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Machine to use. Choose another one if GitHub has none of this kind available.
+        type: choice
+        options: [macos-26-intel, macos-26, xcode-27]
+        default: macos-26-intel
+
+permissions:
+  contents: read
+
+jobs:
+  launcher-and-dmg:
+    # The app needs Apple Silicon and macOS 27 to run, but not to be built. GitHub is often short of Apple Silicon
+    # machines, so the default is an Intel one. xcode-27 is the only one that runs macOS 27.
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # The build compares the sources with the tag of the base release.
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          # The app ships with the Go runtime, and the version in go.mod no longer gets security fixes.
+          go-version: stable
+
+      - name: Run go vet
+        run: go vet ./cmd/win_launcher
+
+      - name: Run launcher tests
+        # The restored Go cache also holds test results; -count=1 runs the tests anyway.
+        run: go test -race -count=1 ./cmd/win_launcher
+
+      - name: Build and check the DMG
+        run: python3 tools/build_macos.py
+
+      - name: Upload the DMG
+        uses: actions/upload-artifact@v7
+        with:
+          path: out/legeclo-macos-arm64.dmg
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
