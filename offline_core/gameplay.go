@@ -3055,44 +3055,25 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 	case "character/break_limit":
 		// Exact BreakLimitCharacterApi contract:
 		// Req:  {"characterId", "isMainCharacter", "fragmentId", "requestCount"}
+		//       Raises one stage. requestCount is the number of fragments it costs, not a number of stages.
 		// Resp: {"result": {main_character, support_character, player_all_asset, MissionProgressList, limited_mission_progress_list}}
 		var mainOut any = map[string]any{}
 		var suppOut any = map[string]any{}
-		step := intField(body, 1, "requestCount", "count")
-		if step < 1 {
-			step = 1
-		}
 		reqFragID := strField(body, "fragmentId", "fragment_id")
 		if ch, isSupp := gs.findCharLocked(cid, uid); ch != nil {
-			curBL := toInt(ch["break_limit"], 1)
-			targetBL := curBL + step
-			if targetBL > 6 {
-				targetBL = 6
+			if curBL := toInt(ch["break_limit"], 1); curBL < 6 {
+				fid, cost := gs.characterBreakLimitCostLocked(ch, isSupp, curBL+1)
+				if reqFragID != "" {
+					fid = reqFragID
+				}
+				if !gs.consumeItemLocked(fid, cost) {
+					gs.mu.Unlock()
+					writeGameAPIError(w, 2001, "insufficient fragment: "+fid)
+					gs.addLog(r.Method, "/v1/"+p+" [insufficient "+fid+"]", 200)
+					return
+				}
+				ch["break_limit"] = curBL + 1
 			}
-			if gs.isFreshModeLocked() && targetBL > curBL {
-				needFrags := map[string]int{}
-				for nbl := curBL + 1; nbl <= targetBL; nbl++ {
-					fid, cost := gs.characterBreakLimitCostLocked(ch, isSupp, nbl)
-					if reqFragID != "" {
-						fid = reqFragID
-					}
-					if fid != "" && cost > 0 {
-						needFrags[fid] += cost
-					}
-				}
-				for fid, need := range needFrags {
-					if gs.itemAmountLocked(fid) < need {
-						gs.mu.Unlock()
-						writeGameAPIError(w, 2001, "insufficient fragment: "+fid)
-						gs.addLog(r.Method, "/v1/"+p+" [insufficient "+fid+"]", 200)
-						return
-					}
-				}
-				for fid, need := range needFrags {
-					gs.consumeItemLocked(fid, need)
-				}
-			}
-			ch["break_limit"] = targetBL
 			gs.recalcCharStatusLocked(ch, isSupp)
 			if isSupp {
 				suppOut = ch
@@ -3116,7 +3097,8 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 
 	case "character/break_limit_bulk":
 		// Exact BreakLimitCharacterBulkApi contract:
-		// Req:  {"bulkInfoList": [...]}
+		// Req:  {"bulkInfoList": [{characterId, fragmentId, requestCount}]}
+		//       requestCount is the total number of fragments for all stages the character is raised.
 		// Resp: {"result": {main_characters, support_characters, player_all_asset, MissionProgressList, limited_mission_progress_list}}
 		mainChars := []any{}
 		suppChars := []any{}
@@ -3127,27 +3109,25 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 		}
 		var blPlans []blPlan
 		needFrags := map[string]int{}
-		collectBL := func(targetCID string, targetUID int, step int, reqFragID string) {
-			if step < 1 {
-				step = 1
-			}
+		collectBL := func(targetCID string, targetUID int, fragments int, reqFragID string) {
 			ch, isSupp := gs.findCharLocked(targetCID, targetUID)
 			if ch == nil {
 				return
 			}
-			curBL := toInt(ch["break_limit"], 1)
-			targetBL := curBL + step
-			if targetBL > 6 {
-				targetBL = 6
-			}
-			for nbl := curBL + 1; nbl <= targetBL; nbl++ {
-				fid, cost := gs.characterBreakLimitCostLocked(ch, isSupp, nbl)
+			targetBL := toInt(ch["break_limit"], 1)
+			for targetBL < 6 {
+				fid, cost := gs.characterBreakLimitCostLocked(ch, isSupp, targetBL+1)
+				if cost > fragments {
+					break
+				}
+				fragments -= cost
 				if reqFragID != "" {
 					fid = reqFragID
 				}
 				if fid != "" && cost > 0 {
 					needFrags[fid] += cost
 				}
+				targetBL++
 			}
 			blPlans = append(blPlans, blPlan{ch: ch, isSupp: isSupp, targetBL: targetBL})
 		}
@@ -3157,13 +3137,13 @@ func (gs *GameState) handleCharacterMutationV2(w http.ResponseWriter, r *http.Re
 					collectBL(
 						strField(bm, "characterId", "master_character_id"),
 						intField(bm, 0, "userCharacterId"),
-						intField(bm, 1, "requestCount", "count"),
+						intField(bm, 0, "requestCount", "count"),
 						strField(bm, "fragmentId", "fragment_id"),
 					)
 				}
 			}
 		} else if cid != "" || uid > 0 {
-			collectBL(cid, uid, intField(body, 1, "requestCount", "count"), strField(body, "fragmentId", "fragment_id"))
+			collectBL(cid, uid, intField(body, 0, "requestCount", "count"), strField(body, "fragmentId", "fragment_id"))
 		}
 		if gs.isFreshModeLocked() {
 			for fid, need := range needFrags {
